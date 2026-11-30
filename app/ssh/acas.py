@@ -116,7 +116,7 @@ class AcasPrep(SSHSession):
             if DEBUG:
                 print("      DEBUG acas: cz-configd not restarted (nothing changed); no wait", file=sys.stderr)
             return text
-        # Clamped here too: config.py can be edited by hand, past menu C's 1-600 check.
+        # Clamped here too: config.py can be edited by hand, past menu S's 1-600 check.
         wait = min(600, max(1, int(ACAS_CZCONFIGD_WAIT)))
         poll = min(wait, max(1, int(ACAS_CZCONFIGD_POLL)))
         # The loop can run one poll past the wait, so the read waits for that too.

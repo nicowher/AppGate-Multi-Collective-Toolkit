@@ -81,3 +81,96 @@ def step(text: str, stream=None) -> str:
 def dim(text: str, stream=None) -> str:
     """Dim menu descriptions, so the choice name reads first and the hint second."""
     return paint(text, DIM, stream=stream)
+
+
+def good(text: str, stream=None) -> str:
+    """Green (not bold) for a value that is fine: a right that is present, a secret that is set."""
+    return paint(text, GREEN, stream=stream)
+
+
+def bad(text: str, stream=None) -> str:
+    """Red (not bold) for a value that will stop a run: a missing right, a failed count."""
+    return paint(text, RED, stream=stream)
+
+
+def caution(text: str, stream=None) -> str:
+    """Yellow (not bold) for a value to look at: unknown, unsaved, or not for production."""
+    return paint(text, YELLOW, stream=stream)
+
+
+def note(text: str, stream=None) -> str:
+    """Cyan (not bold) for neutral counts such as "4 would change"."""
+    return paint(text, CYAN, stream=stream)
+
+
+def health(label: str, stream=None) -> str:
+    """Color an appliance health label: healthy green, warning/busy yellow, error/offline red, unknown dim."""
+    key = (label or "").strip().lower()
+    if key == "healthy":
+        return good(label, stream=stream)
+    if key in ("warning", "busy"):
+        return caution(label, stream=stream)
+    if key in ("error", "offline", "not active"):
+        return bad(label, stream=stream)
+    if key in ("—", "-", "n/a", "unknown", ""):
+        return dim(label, stream=stream)
+    return label
+
+
+# Line prefixes (after leading spaces) colored as a whole line by LineColorStream.
+_LINE_PREFIXES = (
+    ("WARNING", (BOLD, YELLOW)),
+    ("Note:", (YELLOW,)),
+    ("DEBUG ", (DIM,)),
+    ("Details:", (DIM,)),
+)
+
+
+class LineColorStream:
+    """Wraps stdout/stderr and colors whole lines by their prefix: WARNING yellow, Note: yellow, DEBUG and Details: dim.
+
+    Why at the stream: WARNING, Note and DEBUG lines are printed from dozens of
+    places; coloring each call site would be a large edit and easy to miss in
+    new code. Only lines that start at a line start are matched, a line that
+    already holds a color code is left alone, and nothing changes when color is
+    off (not a terminal, or NO_COLOR), so logs and redirected output stay plain.
+    Every other attribute is the wrapped stream's.
+    """
+
+    def __init__(self, base) -> None:
+        """Keep the real stream; start at a line start."""
+        self._base = base
+        self._at_start = True
+
+    def write(self, text: str) -> int:
+        """Color each complete or partial line that begins with a known prefix, then pass it on."""
+        if not text or not enabled(self._base):
+            if text:
+                self._at_start = text.endswith("\n")
+            return self._base.write(text)
+        out = []
+        for piece in text.splitlines(keepends=True):
+            body = piece[:-1] if piece.endswith("\n") else piece
+            tail = piece[len(body):]
+            if self._at_start and "\033[" not in body:
+                head = body.lstrip(" ")
+                for prefix, codes in _LINE_PREFIXES:
+                    if head.startswith(prefix):
+                        lead = body[: len(body) - len(head)]
+                        body = lead + "".join(codes) + head + RESET
+                        break
+            out.append(body + tail)
+            self._at_start = piece.endswith("\n")
+        return self._base.write("".join(out))
+
+    def __getattr__(self, name):
+        """flush, isatty, encoding, reconfigure and the rest come from the real stream."""
+        return getattr(self._base, name)
+
+
+def install_line_colors() -> None:
+    """Wrap sys.stdout and sys.stderr once (menu start). Safe to call twice."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if not isinstance(stream, LineColorStream):
+            setattr(sys, name, LineColorStream(stream))

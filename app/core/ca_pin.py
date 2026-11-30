@@ -195,7 +195,7 @@ def _write_converted_pem(source: str, pem: str) -> str:
 def install_ca_file(host: str, source: str) -> str:
     """Copy an exported Controller CA into certs/ under the name login looks for. Returns the new path.
 
-    Menu S offers this so an operator does not have to learn the file naming.
+    Menu C offers this so an operator does not have to learn the file naming.
     The source is checked with the same rules login uses (a real CA, RSA 3072+
     or P-384+, no private key, not MD5/SHA-1) before anything is written, so a
     leaf or a key file is refused here instead of at the next login. The bytes

@@ -1,4 +1,4 @@
-"""Menu C: edit common knobs in config.py (DEBUG, LAB_MODE, SSH timeouts).
+"""Menu S: edit common knobs in config.py (DEBUG, LAB_MODE, SSH timeouts).
 
 Why a dedicated editor: operators on air-gap hosts should not hand-edit
 Python. LAB_MODE derived knobs (SSH host-key check and SNMP min passphrase)
@@ -121,8 +121,23 @@ def _parse_int(raw: str, current: int, name: str = "") -> int:
     return n
 
 
+# Settings that should be off in production (True is yellow), and on (False is yellow).
+_OFF_IN_PRODUCTION = ("DEBUG", "LAB_MODE", "INSECURE_API", "DRY_RUN")
+_ON_IN_PRODUCTION = ("CNSA_STRICT",)
+
+
+def _value_text(name: str, value) -> str:
+    """The value as the menu shows it, yellow when it is not the production setting, so it is noticed before a save."""
+    from core.color import caution
+
+    text = repr(value)
+    if (name in _OFF_IN_PRODUCTION and value is True) or (name in _ON_IN_PRODUCTION and value is False):
+        return caution(text)
+    return text
+
+
 def main() -> bool:
-    """Menu C: edit config.py values. INSECURE_API and LAB_MODE need an extra confirm before saving."""
+    """Menu S: edit config.py values. INSECURE_API and LAB_MODE need an extra confirm before saving."""
     # print(f"DEBUG settings: path={CONFIG_PATH} DEBUG={config.DEBUG} LAB_MODE={config.LAB_MODE}")
     print("Configure config.py (Enter keeps the current value).")
     print("SSH_STRICT_HOST_KEY follows LAB_MODE. INSECURE_API does not.")
@@ -130,7 +145,7 @@ def main() -> bool:
     values = {name: getattr(config, name) for name, _t, _h in EDITABLE}
     while True:
         for i, (name, _t, help_txt) in enumerate(EDITABLE, 1):
-            print(f"  {i:2d}) {name} = {values[name]!r}  ({help_txt})")
+            print(f"  {i:2d}) {name} = {_value_text(name, values[name])}  ({help_txt})")
         print("   S) Save to config.py")
         print("   Q) Cancel")
         raw = input("Select number, S, or Q: ").strip().lower()

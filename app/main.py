@@ -1,7 +1,7 @@
 """AppGate Multi-Collective Toolkit — CLI menu.
 
 OS launchers only run this file so menu/args stay in one place (not duplicated
-in .bat/.sh). ``cli()`` shows the menu or dispatches 1-6/s/c/d/u/q.
+in .bat/.sh). ``cli()`` shows the menu or dispatches 1-6/c/s/d/u/q (c credentials, s settings).
 
 Why a menu here, not in each launcher: Windows .bat, Linux .sh, and macOS
 .command stay thin wrappers. HaltError from a tool returns to this menu
@@ -91,11 +91,11 @@ def _sigint_confirm_cancel(signum, frame) -> None:
 
 def _menu_select_hint() -> str:
     """A release zip has no D/U menu, so the hint must not offer it."""
-    return "1, 2, 3, 4, 5, 6, S, C, or Q" if IS_RELEASE else "1, 2, 3, 4, 5, 6, S, C, D, U, or Q"
+    return "1, 2, 3, 4, 5, 6, C, S, or Q" if IS_RELEASE else "1, 2, 3, 4, 5, 6, C, S, D, U, or Q"
 
 
 def _normalize_menu_choice(raw: str) -> str:
-    """Map user/argv token to 1|2|3|4|5|6|s|c|d|u|q (empty if unknown)."""
+    """Map user/argv token to 1|2|3|4|5|6|c|s|d|u|q (empty if unknown). c = credentials, s = settings."""
     choice = MENU_CHOICE_ALIASES.get((raw or "").strip().lower(), "")
     if IS_RELEASE and choice in ("d", "u"):
         return ""
@@ -114,8 +114,8 @@ def _prompt_menu_choice() -> str:
     print(f"  {step('4)')} Update cz SSH password")
     print(f"  {step('5)')} NTP servers           {dim('(Controller API)')}")
     print(f"  {step('6)')} Allowed sources       {dim('(who can reach this box)')}")
-    print(f"  {step('S)')} Set up credentials    {dim('(edit credentials.json)')}")
-    print(f"  {step('C)')} Configure             {dim('(DEBUG, LAB_MODE, timeouts)')}")
+    print(f"  {step('C)')} Credentials           {dim('(set up credentials.json)')}")
+    print(f"  {step('S)')} Settings              {dim('(DEBUG, LAB_MODE, timeouts)')}")
     if not IS_RELEASE:
         print(f"  {step('D)')} Download deps         {dim('(prefetch vendor wheels)')}")
         print(f"  {step('U)')} Update deps           {dim('(reinstall pinned set)')}")
@@ -155,12 +155,12 @@ def _dispatch_tool(choice: str) -> int:
         from tools.allowed_sources import main as allow_main
         allow_main()
         return 0
-    if choice == "s":
-        # Like menu C: 0 after a save (the toolkit exits so the next launch reads
-        # the new file), -1 when nothing was saved (back to the menu).
+    if choice == "c":
+        # Credentials, like settings: 0 after a save (the toolkit exits so the next
+        # launch reads the new file), -1 when nothing was saved (back to the menu).
         from tools.credentials_editor import main as editor_main
         return 0 if editor_main() else -1
-    if choice == "c":
+    if choice == "s":
         from tools.settings import main as settings_main
         return 0 if settings_main() else -1
     if choice == "d":
@@ -269,7 +269,7 @@ def cli(argv: Optional[List[str]] = None) -> None:
     """Entry for OS launchers.
 
     No args  → interactive menu (return to menu after each tool).
-    First arg 1-6|s|c|d|u|walk|acas|ntp|setup|deps → run that tool once; remaining args go to Python.
+    First arg 1-6|c|s|d|u|walk|acas|ntp|setup|settings|deps → run that tool once; remaining args go to Python.
 
     Closed input (Ctrl+D, Ctrl+Z then Enter on Windows, or an empty pipe) ends the
     toolkit with a message. No later prompt can be answered, so it is a cancel, and
@@ -290,7 +290,7 @@ def cli(argv: Optional[List[str]] = None) -> None:
 
 
 def _offer_setup(choice: str) -> str:
-    """No credentials.json yet: offer menu S before a tool. Returns "s" on yes, else the tool choice.
+    """No credentials.json yet: offer menu C before a tool. Returns "c" on yes, else the tool choice.
 
     Answering no keeps the old behaviour (the tool asks for each value as it
     goes), so nothing is forced on an operator who prefers that.
@@ -301,12 +301,31 @@ def _offer_setup(choice: str) -> str:
     if os.path.isfile(path):
         return choice
     try:
-        answer = input(f"      No {CREDENTIALS_FILENAME} yet. Set one up now in menu S? [Y/n]: ").strip().lower()
+        answer = input(f"      No {CREDENTIALS_FILENAME} yet. Set one up now in menu C? [Y/n]: ").strip().lower()
     except KeyboardInterrupt:
         print()
         return choice
     # print(f"DEBUG cli: offer setup answer={answer!r}")
-    return choice if answer in NO_ANSWERS else "s"
+    return choice if answer in NO_ANSWERS else "c"
+
+
+def _startup_setup() -> bool:
+    """No credentials.json at launch: open menu C straight away. True when it saved (the toolkit then exits).
+
+    Every tool needs the file, so a first launch goes to the editor instead of
+    a menu whose tools would each ask for the same values. Q in the editor
+    leaves it for later and shows the main menu.
+    """
+    from config import CREDENTIALS_FILENAME
+
+    if os.path.isfile(os.path.join(os.path.dirname(_APP_DIR), CREDENTIALS_FILENAME)):
+        return False
+    print(f"      No {CREDENTIALS_FILENAME} found. Opening C) Credentials to set one up (Q there to skip).")
+    # print("DEBUG cli: startup opens menu C")
+    code = _run_selected_tool("c", [])
+    while code == -2:
+        code = _run_selected_tool("c", [])
+    return code == 0
 
 
 def _cli(argv: Optional[List[str]] = None) -> None:
@@ -316,6 +335,8 @@ def _cli(argv: Optional[List[str]] = None) -> None:
         print(f"Invalid choice. Use {_menu_select_hint()}.", file=sys.stderr)
         sys.exit(2)
     noninteractive = bool(args) and bool(_normalize_menu_choice(args[0]))
+    if not noninteractive and _startup_setup():
+        return
     while True:
         try:
             if noninteractive:

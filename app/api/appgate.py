@@ -207,7 +207,7 @@ class _DebugHttp:
 
 
 def _http():
-    """requests itself, or a CNSA-only session when CNSA_STRICT is on. Read per call so menu C applies at once.
+    """requests itself, or a CNSA-only session when CNSA_STRICT is on. Read per call so menu S applies at once.
 
     With DEBUG, the choice is wrapped so every request prints one line.
     """
@@ -816,7 +816,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                 )
             self.headers["Authorization"] = f"Bearer {token}"
             # The admin's privileges, when the Controller lists them in the login
-            # reply (user.privileges). Menu S reads Edit rights from here: Edit
+            # reply (user.privileges). Menu C reads Edit rights from here: Edit
             # cannot be probed without a real change. None when not listed.
             user_info = data.get("user")
             privs = user_info.get("privileges") if isinstance(user_info, dict) else None

@@ -231,14 +231,16 @@ MENU_CHOICE_ALIASES = {
     "allowed": "6",
     "allowed-sources": "6",
     "allow-sources": "6",
-    "s": "s",
-    "setup": "s",
-    "setup-credentials": "s",
-    "edit-credentials": "s",
+    # C = credentials (menu C, credentials.json), S = settings (menu S, config.py).
     "c": "c",
-    "config": "c",
-    "configure-settings": "c",
-    "settings": "c",
+    "creds": "c",
+    "setup": "c",
+    "setup-credentials": "c",
+    "edit-credentials": "c",
+    "s": "s",
+    "config": "s",
+    "configure-settings": "s",
+    "settings": "s",
     "d": "d",
     "deps": "d",
     "download": "d",
@@ -323,7 +325,7 @@ SNMP_WALK_OID = "1.3.6.1.2.1.1"
 SNMPWALK_PROBE_TIMEOUT = 4
 SNMPWALK_RETRIES = 1
 CREDENTIALS_FILENAME = "credentials.json"
-# Menu S copies the old credentials.json here before each save (project root,
+# Menu C copies the old credentials.json here before each save (project root,
 # owner-only, gitignored). Each copy holds every secret, so only the newest
 # CREDENTIALS_BACKUP_KEEP are kept.
 CREDENTIALS_BACKUP_DIR = "Old credentials"

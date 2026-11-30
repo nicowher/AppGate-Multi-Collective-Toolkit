@@ -526,8 +526,11 @@ def prompt_exclusions(targets: List[Target]) -> List[Target]:
         return "      " + "  ".join(out)
 
     print("\n" + _line(heads))
+    from core.color import health as color_health
+
     for row in rows:
-        print(_line(row))
+        # Health is the last cell, so its color cannot shift the columns.
+        print(_line(row[:5] + (color_health(row[5], stream=sys.stdout),)))
     host_counts = Counter(t.hostname.lower() for t in targets)
 
     def _row_keys(i: int, t: Target) -> set:

@@ -488,7 +488,7 @@ def _check_lockout(
             "E20",
             "Replace would lock this computer out",
             *blocked,
-            "Add this computer's IP, use Add instead of Replace, or turn off lockout in Configure.",
+            "Add this computer's IP, use Add instead of Replace, or turn off lockout in Settings (menu S).",
         )
 
 

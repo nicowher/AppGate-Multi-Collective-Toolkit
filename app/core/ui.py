@@ -78,6 +78,23 @@ def boxes(n: int) -> str:
     return f"{n} box" if n == 1 else f"{n} boxes"
 
 
+def _count_color(part: str) -> str:
+    """Color one summary count by meaning: OK green, failed red, not reached yellow, would change cyan. A zero stays plain."""
+    from core.color import bad, caution, good, note
+
+    if part.startswith("0 "):
+        return part
+    if part.endswith(" OK"):
+        return good(part, stream=sys.stdout)
+    if part.endswith(" failed"):
+        return bad(part, stream=sys.stdout)
+    if part.endswith(" not reached"):
+        return caution(part, stream=sys.stdout)
+    if part.endswith(" would change"):
+        return note(part, stream=sys.stdout)
+    return part
+
+
 def run_summary(targets: Iterable, *, preview: bool, list_failed: bool = True) -> None:
     """End of a menu run: one counts line, then one line per failed box with its code.
 
@@ -112,7 +129,7 @@ def run_summary(targets: Iterable, *, preview: bool, list_failed: bool = True) -
     shown = [parts[0]] + [p for p in parts[1:] if not p.startswith("0 ")]
     print()
     print(dim("-" * SUMMARY_WIDTH))
-    print(f"{heading(head + ':')} " + ", ".join(shown))
+    print(f"{heading(head + ':')} " + ", ".join(_count_color(p) for p in shown))
     if not list_failed:
         return
     for t in items:

@@ -700,7 +700,7 @@ class SSHSession:
             return False
 
     def check_login(self, host: Any) -> str:
-        """Log in once and run `id -un`; returns the remote user name (menu S test login).
+        """Log in once and run `id -un`; returns the remote user name (menu C test login).
 
         No sudo and no change on the box. A wrong password fails without the
         retry prompt (the operator is editing that password), so a test costs

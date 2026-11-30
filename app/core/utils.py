@@ -103,7 +103,7 @@ def print_unexpected_error(exc: BaseException) -> None:
 
     The message alone rarely says which file or line failed. The traceback goes
     through redact_preview, so a secret quoted in an exception text is hidden
-    the same way it is in error replies. Read DEBUG at call time (menu C).
+    the same way it is in error replies. Read DEBUG at call time (menu S).
     """
     import config as _config
 
@@ -130,6 +130,11 @@ def make_output_safe() -> None:
         except (AttributeError, ValueError, OSError):
             # Not a text stream that can be reconfigured (a test capture, a wrapper).
             pass
+    # WARNING / Note / DEBUG / Details lines get their color at the stream, so
+    # every print site is covered. Plain text when color is off.
+    from core.color import install_line_colors
+
+    install_line_colors()
 
 
 def run_tool(main_fn: Callable[[], None]) -> None:
@@ -358,7 +363,7 @@ def ntp_key_error(host: str, key_type: str, key_no: str, key: str) -> str:
     - A key needs a keyType (unless LAB_MODE) and a keyNo, or chrony cannot use it.
     The key value itself is never part of the message.
     """
-    import config as _config  # read at call time so a menu C change applies
+    import config as _config  # read at call time so a menu S change applies
 
     lab = bool(getattr(_config, "LAB_MODE", False))
     key_type = (key_type or "").strip()

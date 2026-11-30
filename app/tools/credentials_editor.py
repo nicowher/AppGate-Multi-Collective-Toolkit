@@ -1,4 +1,4 @@
-"""Menu S: create or edit credentials.json from the menu instead of a text editor.
+"""Menu C: create or edit credentials.json from the menu instead of a text editor.
 
 Why a menu: the file holds every Controller, API, SSH and SNMP secret plus the
 NTP and allowed-sources lists, and a typo in it used to surface only when a
@@ -45,6 +45,7 @@ from config import (  # noqa: E402
     SNMP_NAME_RE,
     STIG_PASSWORD_MIN_LEN,
 )
+from core.color import bad, caution, dim, good  # noqa: E402
 from core.fileperm import FilePermError, require_private_file, restrict_to_owner  # noqa: E402
 from core.utils import (  # noqa: E402
     HaltError,
@@ -105,14 +106,14 @@ _BACKUP_RE = re.compile(r"^credentials-(\d{4}-\d{2}-\d{2}_\d{4})(?:_(\d+))?\.jso
 
 
 class EditorError(RuntimeError):
-    """credentials.json cannot be opened or saved by menu S (E24). The message names the reason, never a value."""
+    """credentials.json cannot be opened or saved by menu C (E24). The message names the reason, never a value."""
 
 
 # ---------------------------------------------------------------- file I/O
 
 
 def file_digest(path: str) -> Optional[str]:
-    """SHA-256 of the file bytes, or None when it does not exist. Used to spot an edit made elsewhere while menu S was open."""
+    """SHA-256 of the file bytes, or None when it does not exist. Used to spot an edit made elsewhere while menu C was open."""
     if not os.path.isfile(path):
         return None
     with open(path, "rb") as fh:
@@ -411,7 +412,7 @@ def ask_secret(label: str) -> Optional[str]:
         again = getpass(f"      {label} again: ").strip()
         if first == again:
             return first
-        print("      The two entries did not match. Try again.", file=sys.stderr)
+        print(bad("      The two entries did not match. Try again.", stream=sys.stderr), file=sys.stderr)
 
 
 def ask_value(label: str) -> Optional[str]:
@@ -429,7 +430,24 @@ def _pick(prompt: str, valid: List[str]) -> str:
         answer = _ask(prompt).lower()
         if answer in allowed:
             return answer
-        print(f"      Choose one of: {', '.join(valid)}.", file=sys.stderr)
+        print(bad(f"      Choose one of: {', '.join(valid)}.", stream=sys.stderr), file=sys.stderr)
+
+
+def _color_change(line: str) -> str:
+    """Color one review line after its path: added/set green, removed/cleared red, a changed value yellow.
+
+    Done at print time so describe_changes stays plain text (tests and logs).
+    """
+    path, sep, rest = line.partition(": ")
+    if not sep:
+        return line
+    if rest.startswith(("added", "set ")):
+        rest = good(rest)
+    elif rest.startswith(("removed", "cleared")):
+        rest = bad(rest)
+    else:
+        rest = caution(rest)
+    return f"{path}{sep}{rest}"
 
 
 # ---------------------------------------------------------------- the editor
@@ -461,19 +479,21 @@ class CredentialsEditor:
         return describe_changes(self.original, self.doc)
 
     @staticmethod
-    def _display(bucket: Dict[str, Any], key: str, secret: bool) -> str:
-        """Value as shown on a page: secrets only set/empty."""
+    def _display(bucket: Dict[str, Any], key: str, secret: bool, *, colored: bool = True) -> str:
+        """Value as shown on a page: secrets only set/empty. Set secrets green, empty dim (last column, so color cannot shift it)."""
         value = bucket.get(key)
         if not isinstance(value, str) or not value.strip():
-            return "empty"
-        return "set (hidden)" if secret else clean_for_terminal(value)[:60]
+            return dim("empty") if colored else "empty"
+        if secret:
+            return good("set (hidden)") if colored else "set (hidden)"
+        return clean_for_terminal(value)[:60]
 
     def _display_override(self, col: Dict[str, Any], key: str, secret: bool) -> str:
-        """A collective field: its own value, or what it inherits from Global."""
+        """A collective field: its own value, or (dimmed) what it inherits from Global."""
         own = col.get(key)
         if isinstance(own, str) and own.strip():
             return self._display(col, key, secret)
-        return f"inherits global ({self._display(self.doc, key, secret)})"
+        return dim(f"inherits global ({self._display(self.doc, key, secret, colored=False)})")
 
     def edit_field(self, bucket: Dict[str, Any], key: str, label: str, secret: bool, *, collective: bool) -> None:
         """Ask for one field until the value passes its check, or the operator keeps or clears it.
@@ -497,7 +517,7 @@ class CredentialsEditor:
                 return
             problem = field_error(key, value, bucket, self.doc)
             if problem:
-                print(f"      {label}: {problem}. Try again.", file=sys.stderr)
+                print(bad(f"      {label}: {problem}. Try again.", stream=sys.stderr), file=sys.stderr)
                 continue
             bucket[key] = value
             if key in ("snmp_auth", "snmp_priv") and bucket.get("snmp_auth") and bucket.get("snmp_auth") == bucket.get("snmp_priv"):
@@ -652,7 +672,7 @@ class CredentialsEditor:
                 if first == getpass("      Key again: ").strip():
                     key = first
                     break
-                print("      The two entries did not match. Try again.", file=sys.stderr)
+                print(bad("      The two entries did not match. Try again.", stream=sys.stderr), file=sys.stderr)
         problem = ntp_key_error(host, key_type, key_no, key)
         if problem:
             print(f"      {problem}. Server not saved.", file=sys.stderr)
@@ -789,7 +809,7 @@ class CredentialsEditor:
             try:
                 return normalize_allow_source({"address": addr, "netmask": mask, "nic": nic})
             except ValueError as exc:
-                print(f"      {exc}. Try again, or press Ctrl+C to go back.", file=sys.stderr)
+                print(bad(f"      {exc}. Try again, or press Ctrl+C to go back.", stream=sys.stderr), file=sys.stderr)
 
     # ----- collectives
 
@@ -998,7 +1018,8 @@ class CredentialsEditor:
         print(f"\n      Test login, collective {number} ({clean_for_terminal(fqdn)})")
         api_ok = self._test_api(eff)
         ssh_ok = self._test_ssh(number, eff)
-        print(f"      Result: API {'OK' if api_ok else 'FAILED'}, SSH {'OK' if ssh_ok else 'FAILED'}.")
+        word = {True: good("OK"), False: bad("FAILED")}
+        print(f"      Result: API {word[api_ok]}, SSH {word[ssh_ok]}.")
         return api_ok and ssh_ok
 
     def _test_api(self, eff: Dict[str, Any]) -> bool:
@@ -1051,7 +1072,8 @@ class CredentialsEditor:
         all_ok = True
         print("      Admin rights the tools need:")
         for item in rights:
-            mark = {True: "OK     ", False: "MISSING", None: "?      "}[item["ok"]]
+            # Padded before coloring so the right names stay in one column.
+            mark = {True: good("OK     "), False: bad("MISSING"), None: caution("?      ")}[item["ok"]]
             note = f"  {item['note']}" if item["note"] else ""
             print(f"        {mark} {item['right']}{note}")
             if item["ok"] is False:
@@ -1103,12 +1125,12 @@ class CredentialsEditor:
         lines = self.changes()
         print("\n  Changes not saved yet:" if lines else "\n  No changes.")
         for line in lines:
-            print(f"      {line}")
+            print(f"      {_color_change(line)}")
 
     def save(self) -> bool:
         """Show every change, confirm, then back up and write. True when the file was written.
 
-        Stops without writing when credentials.json changed on disk since menu S
+        Stops without writing when credentials.json changed on disk since menu C
         opened it, so an edit made in another program is never overwritten.
         """
         lines = self.changes()
@@ -1122,8 +1144,8 @@ class CredentialsEditor:
             print("      Not saved.")
             return False
         if file_digest(self.path) != self.digest:
-            print_error("E24", f"{CREDENTIALS_FILENAME} changed on disk since menu S opened it. Nothing was written.",
-                        "Reopen menu S to edit the current file.")
+            print_error("E24", f"{CREDENTIALS_FILENAME} changed on disk since menu C opened it. Nothing was written.",
+                        "Reopen menu C to edit the current file.")
             raise EditorError("changed on disk")
         try:
             backup = backup_file(self.path, BACKUP_FOLDER, CREDENTIALS_BACKUP_KEEP) if self.digest else ""
@@ -1149,7 +1171,7 @@ class CredentialsEditor:
         while True:
             try:
                 pending = len(self.changes())
-                print("\n  Set up credentials" + (f"  ({pending} unsaved change(s))" if pending else ""))
+                print("\n  Set up credentials" + (caution(f"  ({pending} unsaved change(s))") if pending else ""))
                 print("   1) Global defaults")
                 print("   2) Collectives")
                 print("   V) Review changes   S) Save   Q) Quit")
@@ -1171,14 +1193,14 @@ class CredentialsEditor:
                 if not self.changes():
                     return False
                 try:
-                    if prompt_yes("      Discard your unsaved changes and leave menu S? [y/N]: "):
+                    if prompt_yes("      Discard your unsaved changes and leave menu C? [y/N]: "):
                         return False
                 except KeyboardInterrupt:
                     return False
 
 
 def main() -> bool:
-    """Menu S entry. True after a save (main.py then exits: relaunch to use the new file)."""
+    """Menu C entry. True after a save (main.py then exits: relaunch to use the new file)."""
     if DEBUG:
         # Paths and counts only: never a value from the file.
         print(f"      DEBUG creds editor: file={CREDENTIALS_PATH} exists={os.path.isfile(CREDENTIALS_PATH)}", file=sys.stderr)

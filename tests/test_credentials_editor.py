@@ -1,4 +1,4 @@
-"""Menu S (tools/credentials_editor.py): the parts that must not regress.
+"""Menu C (tools/credentials_editor.py): the parts that must not regress.
 
 Backup naming and rotation, the keep / clear / double-entry rules for typed
 values, keeping unknown keys, the admin_* -> api_* rename, hidden secrets in
