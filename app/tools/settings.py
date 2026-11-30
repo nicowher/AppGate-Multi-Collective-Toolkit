@@ -126,14 +126,17 @@ _OFF_IN_PRODUCTION = ("DEBUG", "LAB_MODE", "INSECURE_API", "DRY_RUN")
 _ON_IN_PRODUCTION = ("CNSA_STRICT",)
 
 
-def _value_text(name: str, value) -> str:
-    """The value as the menu shows it, yellow when it is not the production setting, so it is noticed before a save."""
+def _not_production(name: str, value) -> bool:
+    """True when this setting is not at its production value (DEBUG on, CNSA_STRICT off, ...)."""
+    return (name in _OFF_IN_PRODUCTION and value is True) or (name in _ON_IN_PRODUCTION and value is False)
+
+
+def _setting_line(i: int, name: str, value, help_txt: str) -> str:
+    """One menu line; the whole line is yellow when the value is not the production setting, so it is noticed before a save."""
     from core.color import caution
 
-    text = repr(value)
-    if (name in _OFF_IN_PRODUCTION and value is True) or (name in _ON_IN_PRODUCTION and value is False):
-        return caution(text)
-    return text
+    line = f"  {i:2d}) {name} = {value!r}  ({help_txt})"
+    return caution(line) if _not_production(name, value) else line
 
 
 def main() -> bool:
@@ -145,7 +148,7 @@ def main() -> bool:
     values = {name: getattr(config, name) for name, _t, _h in EDITABLE}
     while True:
         for i, (name, _t, help_txt) in enumerate(EDITABLE, 1):
-            print(f"  {i:2d}) {name} = {_value_text(name, values[name])}  ({help_txt})")
+            print(_setting_line(i, name, values[name], help_txt))
         print("   S) Save to config.py")
         print("   Q) Cancel")
         raw = input("Select number, S, or Q: ").strip().lower()

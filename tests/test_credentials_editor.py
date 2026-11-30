@@ -5,6 +5,7 @@ values, keeping unknown keys, the admin_* -> api_* rename, hidden secrets in
 the change list, the field checks, and the owner-only atomic write. Temporary
 folders and scripted input only: no credentials.json, Controller or SSH host.
 """
+import io
 import json
 import os
 import shutil
@@ -143,8 +144,8 @@ class ChangeListTests(unittest.TestCase):
         self.assertIn("api_password: changed (hidden)", text)
         self.assertIn("ssh_password: set (hidden)", text)
         self.assertIn("snmp_auth: cleared (hidden)", text)
-        self.assertIn("ntp_servers[1].key: set (hidden)", text)
-        self.assertIn("ntp_servers[1].hostname: added '192.0.2.1'", text)
+        self.assertIn("192.0.2.1: added (key set, no key type)", text)
+        self.assertTrue(text.startswith("Global:"))
 
     def test_no_changes_is_empty(self) -> None:
         """An identical document gives no lines."""
@@ -270,6 +271,98 @@ class RightsTests(unittest.TestCase):
         with mock.patch.object(appgate, "_http", lambda: http), mock.patch.object(client, "_verify", lambda: True):
             edit = [r for r in client.check_rights() if r["right"] == "Edit Appliance"][0]
         self.assertIsNone(edit["ok"])
+
+
+class ReviewTreeTests(unittest.TestCase):
+    """The review matches items by identity or name, not position, and reads as a tree."""
+
+    def test_removing_first_collective(self) -> None:
+        """Deleting collective 1 of 2 reads as that one removed; the other is untouched."""
+        a = {"collectives": [{"fqdn": "a.example", "agip": "192.0.2.1"},
+                             {"fqdn": "b.example", "agip": "192.0.2.2", "api_password": "x"}]}
+        b = {"collectives": [{"fqdn": "b.example", "agip": "192.0.2.2", "api_password": "x"}]}
+        self.assertEqual(ce.describe_changes(a, b), ["Collectives:", "  a.example: removed"])
+        self.assertEqual(ce.describe_changes(a, b, [1]), ["Collectives:", "  a.example: removed"])
+
+    def test_rename_by_identity(self) -> None:
+        """With the editor's identity map, an FQDN edit is one change on that collective, not remove + add."""
+        a = {"collectives": [{"fqdn": "a.example"}]}
+        b = {"collectives": [{"fqdn": "x.example"}]}
+        self.assertEqual(ce.describe_changes(a, b, [0]),
+                         ["Collectives:", "  x.example:", "    fqdn: 'a.example' -> 'x.example'"])
+
+    def test_ntp_and_allow_by_name(self) -> None:
+        """Removing the first NTP server or allow row names only that one."""
+        a = {"ntp_servers": ["192.0.2.1", "192.0.2.2"],
+             "allowed_sources": {"all": {"ssh": [{"address": "192.0.2.0", "netmask": 24},
+                                                 {"address": "198.51.100.0", "netmask": 24}]}}}
+        b = {"ntp_servers": ["192.0.2.2"],
+             "allowed_sources": {"all": {"ssh": [{"address": "198.51.100.0", "netmask": 24}]}}}
+        self.assertEqual(ce.describe_changes(a, b), [
+            "Global:", "  NTP servers:", "    192.0.2.1: removed",
+            "  Allowed sources:", "    all > ssh: removed 192.0.2.0/24 on Any"])
+
+    def test_change_count_ignores_headings(self) -> None:
+        """Only real changes are counted for the unsaved-changes badge."""
+        self.assertEqual(ce.change_count(["Global:", "  a: set (hidden)", "Collectives:", "  x: removed"]), 2)
+
+
+class EditorLayoutTests(unittest.TestCase):
+    """Old single-Controller files and Quit from a sub-page."""
+
+    def test_single_controller_moved(self) -> None:
+        """Top-level fqdn/agip become collective 1 and the review shows the move."""
+        doc = {"fqdn": "ctrl.example.com", "agip": "192.0.2.10", "api_username": "x"}
+        before = json.loads(json.dumps(doc))
+        self.assertEqual(ce.move_single_controller(doc), ["top-level Controller ctrl.example.com -> collective 1"])
+        self.assertEqual(doc["collectives"], [{"fqdn": "ctrl.example.com", "agip": "192.0.2.10"}])
+        self.assertNotIn("fqdn", doc)
+        text = " | ".join(ce.describe_changes(before, doc))
+        self.assertIn("fqdn: removed (was 'ctrl.example.com')", text)
+        self.assertIn("ctrl.example.com: added", text)
+        self.assertEqual(ce.move_single_controller({"collectives": [{"fqdn": "a"}], "fqdn": "b"}), [])
+
+    def test_quit_from_subpage(self) -> None:
+        """Q on the Global page leaves menu C (no changes, so no question)."""
+        ed = ce.CredentialsEditor.__new__(ce.CredentialsEditor)
+        ed.doc = {"collectives": []}
+        ed.original = {"collectives": []}
+        ed._origin = {}
+        ed.renamed = []
+        with mock.patch("builtins.input", side_effect=["1", "q"]), mock.patch("sys.stdout", io.StringIO()):
+            self.assertFalse(ed.run())
+
+    def test_review_from_subpage(self) -> None:
+        """V on a sub-page prints the review and stays on the page."""
+        ed = ce.CredentialsEditor.__new__(ce.CredentialsEditor)
+        ed.doc = {"ssh_username": "admin", "collectives": []}
+        ed.original = {"ssh_username": "cz", "collectives": []}
+        ed._origin = {}
+        out = io.StringIO()
+        with mock.patch("builtins.input", side_effect=["v", "b"]), mock.patch("sys.stdout", out):
+            ed.fields_page(ed.doc, "Global defaults", collective=False)
+        self.assertIn("ssh_username: 'cz' -> 'admin'", out.getvalue())
+
+
+class IdentityReuseTests(unittest.TestCase):
+    """A collective added after a delete is never mistaken for the deleted one."""
+
+    def test_delete_then_add_is_not_a_rename(self) -> None:
+        """Python may reuse a freed object's id(); the editor keeps the originals alive so it cannot."""
+        folder = tempfile.mkdtemp()
+        try:
+            path = os.path.join(folder, "credentials.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"collectives": [{"fqdn": "a.example"}, {"fqdn": "b.example"}]}, fh)
+            ed = ce.CredentialsEditor(path)
+            ed.collectives().remove(ed.collectives()[0])
+            for i in range(50):
+                ed.collectives().append({"fqdn": f"n{i}.example"})
+                ed.collectives().pop()
+            ed.collectives().append({"fqdn": "c.example"})
+            self.assertEqual(ed.changes(), ["Collectives:", "  c.example: added", "  a.example: removed"])
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 if __name__ == "__main__":

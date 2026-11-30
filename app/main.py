@@ -310,17 +310,40 @@ def _offer_setup(choice: str) -> str:
 
 
 def _startup_setup() -> bool:
-    """No credentials.json at launch: open menu C straight away. True when it saved (the toolkit then exits).
+    """No credentials.json at launch: welcome, then set it up now (menu C) or skip to the main menu.
 
-    Every tool needs the file, so a first launch goes to the editor instead of
-    a menu whose tools would each ask for the same values. Q in the editor
-    leaves it for later and shows the main menu.
+    True when menu C saved (the toolkit then exits for a relaunch). Skipping,
+    or Q in the editor, shows the main menu; the tools still ask as they run.
     """
     from config import CREDENTIALS_FILENAME
 
     if os.path.isfile(os.path.join(os.path.dirname(_APP_DIR), CREDENTIALS_FILENAME)):
         return False
-    print(f"      No {CREDENTIALS_FILENAME} found. Opening C) Credentials to set one up (Q there to skip).")
+    from core.color import dim, heading, step
+
+    # A first launch gets a short welcome and a clear choice, not two bare lines
+    # and a menu. Skipping is a real option: every tool can still ask for its
+    # values as it runs.
+    print(heading("=" * 60))
+    print(heading(" Welcome to the AppGate Multi-Collective Toolkit"))
+    print(heading("=" * 60))
+    print(f" No {CREDENTIALS_FILENAME} was found. It holds your Controllers and the")
+    print(" API, SSH and SNMP logins every tool uses (owner-only, never committed).")
+    print()
+    print(f"   {step('1)')} Set up credentials now  {dim('(recommended)')}")
+    print(f"   {step('2)')} Skip to the main menu   {dim('(each tool asks for what it needs)')}")
+    while True:
+        try:
+            answer = input("Select 1 or 2 [1]: ").strip().lower()
+        except KeyboardInterrupt:
+            print()
+            return False
+        if answer in ("", "1"):
+            break
+        if answer in ("2", "q", "s", "skip"):
+            # print("DEBUG cli: first run skipped to the main menu")
+            return False
+        print("      Choose 1 or 2.")
     # print("DEBUG cli: startup opens menu C")
     code = _run_selected_tool("c", [])
     while code == -2:

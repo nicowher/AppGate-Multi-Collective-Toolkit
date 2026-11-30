@@ -206,6 +206,10 @@ def install_ca_file(host: str, source: str) -> str:
 
     with open(source, "rb") as fh:
         raw = fh.read(1024 * 1024)
+    # Whole-file check, same as require_ca_file: the per-certificate checks below
+    # only see certificate blocks, so a bundle with a key block would pass them.
+    if b"PRIVATE KEY" in raw:
+        raise CaPinError(f"{source} contains a private key. Export the CA certificate only.", fatal=True)
     if b"BEGIN CERTIFICATE" in raw:
         _parse_pem(source, raw.decode("utf-8", errors="replace"))
     else:

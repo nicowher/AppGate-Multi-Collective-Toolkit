@@ -168,9 +168,13 @@ def _save_passwords(
     """
     # print(f"DEBUG czpw save: applied={[t.label() for t in selected if t.status == STATUS_OK]}")
     applied = [t for t in selected if t.status == STATUS_OK]
-    if not applied or any(t.status == STATUS_FAILED for t in selected):
+    # Each collective is judged on its own below (all of its boxes changed, or
+    # it is reported as partial). A failed box in one collective used to stop
+    # the save for every collective, so a collective whose boxes all took the
+    # new password kept the old one in the file and its next run failed login.
+    if not applied:
         print(
-            "      credentials.json left unchanged. Not every box took the new password.",
+            "      credentials.json left unchanged. No box took the new password.",
             file=sys.stderr,
         )
         return

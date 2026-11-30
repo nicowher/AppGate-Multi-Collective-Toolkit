@@ -538,11 +538,13 @@ def _print_summary(
 ) -> None:
     """End-of-run table per collective: preview, ok or failed, with the engine ID."""
     print("\n" + "=" * SUMMARY_WIDTH)
-    print("DRY-RUN Preview" if dry_run else "Configuration Summary")
+    # dry_run here means "the preview pass". The DRY_RUN setting is a separate
+    # switch; naming it on every preview read as if that setting were on.
+    print("Preview (nothing applied yet)" if dry_run else "Configuration Summary")
     print("=" * SUMMARY_WIDTH)
     print(f"User:     {user}")
-    if dry_run:
-        print("Mode:     DRY_RUN (no changes applied)")
+    if dry_run and DRY_RUN:
+        print("Mode:     DRY_RUN setting is on (apply will not be offered)")
     if rouser_line:
         print(f"Read-Only: {rouser_line}")
     current_col: Optional[int] = None

@@ -36,6 +36,7 @@ if _APP_DIR not in sys.path:
 
 import config  # noqa: E402 - read at call time so LAB_MODE / CNSA_STRICT are current
 from config import (  # noqa: E402
+    ALLOW_SOURCES_SLOT_PARENT,
     APPLIANCE_FUNCTION_NAMES,
     CREDENTIALS_BACKUP_DIR,
     CREDENTIALS_BACKUP_KEEP,
@@ -100,9 +101,15 @@ def allow_slots(kind: str) -> Tuple[str, ...]:
 
 
 NTP_KEY_CHOICES = ("SHA512", "SHA384", "SHA256")
+# The appliance SSH user on AppGate boxes; offered when the Global field is empty.
+DEFAULT_SSH_USER = "cz"
 CLEAR_WORD = "clear"
 DELETE_WORD = "delete"
 _BACKUP_RE = re.compile(r"^credentials-(\d{4}-\d{2}-\d{2}_\d{4})(?:_(\d+))?\.json$")
+
+
+class _QuitEditor(Exception):
+    """Q on any page: unwind to the top loop, which asks before discarding."""
 
 
 class EditorError(RuntimeError):
@@ -167,10 +174,37 @@ def rename_legacy(doc: Dict[str, Any]) -> List[str]:
             if old not in bucket:
                 continue
             value = bucket.pop(old)
-            if not str(bucket.get(new) or "").strip() and isinstance(value, str):
+            if not isinstance(value, str):
+                # Not text, so it cannot be a user name or password; say it was dropped.
+                done.append(f"{where}: {old} dropped (not text)")
+                continue
+            if not str(bucket.get(new) or "").strip():
                 bucket[new] = value
             done.append(f"{where}: {old} -> {new}")
     return done
+
+
+def move_single_controller(doc: Dict[str, Any]) -> List[str]:
+    """Old layout (fqdn/agip at the top level, no collectives list) -> collectives[0]. Returns what moved.
+
+    The tools still read that layout as collective 1. Moving it keeps the same
+    meaning (every other top-level value stays global, which is what that one
+    collective used) and lets the editor show and edit it like any other
+    collective. Without the move, adding a collective made the tools ignore
+    the top-level Controller.
+    """
+    cols = doc.get("collectives")
+    fqdn = doc.get("fqdn") or doc.get("hostname")
+    if (isinstance(cols, list) and cols) or not isinstance(fqdn, str) or not fqdn.strip():
+        return []
+    row: Dict[str, Any] = {"fqdn": fqdn.strip()}
+    agip = doc.get("agip")
+    if isinstance(agip, str) and agip.strip():
+        row["agip"] = agip.strip()
+    for key in ("fqdn", "hostname", "agip"):
+        doc.pop(key, None)
+    doc["collectives"] = [row]
+    return [f"top-level Controller {fqdn.strip()} -> collective 1"]
 
 
 def backup_name(mtime: float, existing: set) -> str:
@@ -278,43 +312,194 @@ def _show(value: Any) -> str:
     return clean_for_terminal(repr(value))[:80]
 
 
-def describe_changes(before: Dict[str, Any], after: Dict[str, Any]) -> List[str]:
-    """Every difference between two documents as one line each. Secrets show only set / changed / cleared.
+def _flat_changes(before: Dict[str, Any], after: Dict[str, Any]) -> List[str]:
+    """Position-by-position differences of two nested values, one line each. Secrets show only set / changed / cleared.
 
-    Empty lists and objects are skipped as their own lines, so adding the first
-    NTP server shows the server, not also "ntp_servers: [] removed".
+    Used only for values the review has no better key for (unknown keys, a
+    malformed list). Empty lists and objects are skipped as their own lines.
     """
     old = {p: v for p, v in _flatten(before) if v not in ([], {})}
     new = {p: v for p, v in _flatten(after) if v not in ([], {})}
     lines: List[str] = []
     for path in list(new) + [p for p in old if p not in new]:
-        secret = _leaf_name(path) in SECRET_KEYS
         a, b = old.get(path, None), new.get(path, None)
         if path in old and path in new and a == b:
             continue
-        if secret:
-            if path not in old or a in ("", None):
-                what = "set" if b not in ("", None) else None
-            elif path not in new or b in ("", None):
-                what = "cleared"
-            else:
-                what = "changed"
-            if what:
-                lines.append(f"{path}: {what} (hidden)")
-            continue
-        if path not in old:
-            if b in ("", None):
-                continue
-            lines.append(f"{path}: added {_show(b)}")
-        elif path not in new:
-            lines.append(f"{path}: removed (was {_show(a)})")
-        else:
-            lines.append(f"{path}: {_show(a)} -> {_show(b)}")
+        line = _scalar_change(path, a, b, secret=_leaf_name(path) in SECRET_KEYS, existed=path in old)
+        if line:
+            lines.append(line)
     return lines
 
 
-# ---------------------------------------------------------------- checks and hints
+def _scalar_change(name: str, a: Any, b: Any, *, secret: bool, existed: bool = True) -> str:
+    """One field's change as "name: ...", or "" when nothing changed. A secret shows only set / changed / cleared."""
+    if a == b:
+        return ""
+    a_empty, b_empty = a in ("", None), b in ("", None)
+    if a_empty and b_empty:
+        return ""
+    if secret:
+        what = "set" if a_empty else "cleared" if b_empty else "changed"
+        return f"{name}: {what} (hidden)"
+    if a_empty:
+        return f"{name}: added {_show(b)}" if not existed or a is None else f"{name}: {_show(a)} -> {_show(b)}"
+    if b_empty:
+        return f"{name}: removed (was {_show(a)})"
+    return f"{name}: {_show(a)} -> {_show(b)}"
 
+
+def _ntp_rows_by_host(rows: Any) -> Dict[str, Dict[str, Any]]:
+    """NTP rows keyed by lower-case hostname (a bare string row becomes {"hostname": ...}); a second row for the same host gets #2."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        item = {"hostname": row} if isinstance(row, str) else row if isinstance(row, dict) else None
+        if item is None:
+            continue
+        key = str(item.get("hostname") or "").strip().lower() or "(no hostname)"
+        name, n = key, 2
+        while name in out:
+            name, n = f"{key} #{n}", n + 1
+        out[name] = item
+    return out
+
+
+def _ntp_changes(before: Any, after: Any) -> List[str]:
+    """NTP servers matched by hostname, so removing the first server does not read as every server changing."""
+    old, new = _ntp_rows_by_host(before), _ntp_rows_by_host(after)
+    lines: List[str] = []
+    for key in list(new) + [k for k in old if k not in new]:
+        a, b = old.get(key), new.get(key)
+        label = clean_for_terminal(str((b or a or {}).get("hostname") or key))
+        if a is None:
+            kt = str(b.get("keyType") or "")
+            if kt:
+                detail = f" ({canonical_ntp_key_type(kt)} key {b.get('keyNo') or '?'}, key {'set' if b.get('key') else 'missing'})"
+            else:
+                detail = " (key set, no key type)" if b.get("key") else " (no key)"
+            lines.append(f"{label}: added{detail}")
+        elif b is None:
+            lines.append(f"{label}: removed")
+        else:
+            parts = [p for p in (
+                _scalar_change("keyType", a.get("keyType"), b.get("keyType"), secret=False),
+                _scalar_change("keyNo", str(a.get("keyNo") or ""), str(b.get("keyNo") or ""), secret=False),
+                _scalar_change("key", a.get("key"), b.get("key"), secret=True),
+            ) if p]
+            if parts:
+                lines.append(f"{label}: " + "; ".join(parts))
+    return lines
+
+
+def _allow_row_label(row: Any) -> str:
+    """address/netmask on NIC (or Any) as written in the file, for matching and display."""
+    if not isinstance(row, dict):
+        return clean_for_terminal(repr(row))[:60]
+    nic = str(row.get("nic") or "").strip() or "Any"
+    return clean_for_terminal(f"{row.get('address')}/{row.get('netmask')} on {nic}")
+
+
+def _allow_changes(before: Any, after: Any) -> List[str]:
+    """Allowed-sources rows matched by type, slot and address/netmask/NIC: added and removed rows, one line each."""
+    a_src = before if isinstance(before, dict) else {}
+    b_src = after if isinstance(after, dict) else {}
+    lines: List[str] = []
+    for kind in list(b_src) + [k for k in a_src if k not in b_src]:
+        a_block = a_src.get(kind) if isinstance(a_src.get(kind), dict) else {}
+        b_block = b_src.get(kind) if isinstance(b_src.get(kind), dict) else {}
+        for slot in list(b_block) + [s for s in a_block if s not in b_block]:
+            a_rows = [_allow_row_label(r) for r in (a_block.get(slot) or []) if isinstance(a_block.get(slot), list)]
+            b_rows = [_allow_row_label(r) for r in (b_block.get(slot) or []) if isinstance(b_block.get(slot), list)]
+            where = f"{clean_for_terminal(str(kind))} > {clean_for_terminal(str(slot))}"
+            lines += [f"{where}: added {r}" for r in b_rows if r not in a_rows]
+            lines += [f"{where}: removed {r}" for r in a_rows if r not in b_rows]
+    return lines
+
+
+_SECTIONED = ("collectives", "ntp_servers", "allowed_sources")
+
+
+def _bucket_changes(before: Dict[str, Any], after: Dict[str, Any], indent: str) -> List[str]:
+    """One bucket (Global or a collective): its fields, then NTP servers and Allowed sources as sub-sections."""
+    lines: List[str] = []
+    for key in list(after) + [k for k in before if k not in after]:
+        if key in _SECTIONED:
+            continue
+        a, b = before.get(key), after.get(key)
+        if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
+            sub_a = {key: a} if key in before else {}
+            sub_b = {key: b} if key in after else {}
+            lines += [indent + line for line in _flat_changes(sub_a, sub_b)]
+            continue
+        line = _scalar_change(str(key), a, b, secret=key in SECRET_KEYS, existed=key in before)
+        if line:
+            lines.append(indent + line)
+    ntp = _ntp_changes(before.get("ntp_servers"), after.get("ntp_servers"))
+    if ntp:
+        lines += [f"{indent}NTP servers:"] + [f"{indent}  {line}" for line in ntp]
+    allow = _allow_changes(before.get("allowed_sources"), after.get("allowed_sources"))
+    if allow:
+        lines += [f"{indent}Allowed sources:"] + [f"{indent}  {line}" for line in allow]
+    return lines
+
+
+def describe_changes(
+    before: Dict[str, Any], after: Dict[str, Any], col_origin: Optional[List[Optional[int]]] = None
+) -> List[str]:
+    """Every difference as an indented tree (Global, then Collectives by FQDN). Secrets show only set / changed / cleared.
+
+    Collectives are matched by identity when col_origin is given (for each
+    row in after, its index in before, or None for a new row; the editor
+    knows this exactly), else by FQDN. NTP servers are matched by hostname and
+    allowed-sources rows by address. Position no longer decides, so removing
+    the first collective reads as that collective removed, not as the next
+    one renamed with its password cleared.
+    """
+    lines: List[str] = []
+    glob = _bucket_changes(before, after, "  ")
+    if glob:
+        lines += ["Global:"] + glob
+    a_cols = before.get("collectives") if isinstance(before.get("collectives"), list) else []
+    b_cols = after.get("collectives") if isinstance(after.get("collectives"), list) else []
+    pairs: List[Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]] = []
+    used = set()
+    for j, b in enumerate(b_cols):
+        if not isinstance(b, dict):
+            continue
+        i: Optional[int] = None
+        if col_origin is not None and j < len(col_origin):
+            i = col_origin[j]
+        elif col_origin is None:
+            key = str(b.get("fqdn") or "").strip().lower()
+            i = next((n for n, a in enumerate(a_cols) if isinstance(a, dict) and n not in used
+                      and key and str(a.get("fqdn") or "").strip().lower() == key), None)
+        if i is not None and i < len(a_cols) and isinstance(a_cols[i], dict):
+            used.add(i)
+            pairs.append((a_cols[i], b))
+        else:
+            pairs.append((None, b))
+    for n, a in enumerate(a_cols):
+        if isinstance(a, dict) and n not in used:
+            pairs.append((a, None))
+    col_lines: List[str] = []
+    for a, b in pairs:
+        label = clean_for_terminal(str((b or a or {}).get("fqdn") or "(no FQDN)"))
+        if a is None:
+            col_lines.append(f"  {label}: added")
+            col_lines += _bucket_changes({"fqdn": b.get("fqdn")}, b, "    ")
+        elif b is None:
+            col_lines.append(f"  {label}: removed")
+        else:
+            inner = _bucket_changes(a, b, "    ")
+            if inner:
+                col_lines += [f"  {label}:"] + inner
+    if col_lines:
+        lines += ["Collectives:"] + col_lines
+    return lines
+
+
+def change_count(lines: List[str]) -> int:
+    """Changed items in a review: every line except the section headings (which end in ":")."""
+    return sum(1 for line in lines if not line.rstrip().endswith(":"))
 
 def _lab() -> bool:
     """LAB_MODE as set now, so the editor checks exactly what the tools will."""
@@ -376,6 +561,13 @@ def field_error(key: str, value: str, bucket: Dict[str, Any], doc: Dict[str, Any
             return f"needs at least {_snmp_min()} characters"
         if any(ch.isspace() for ch in value):
             return "must not contain spaces"
+        # DISA SNMPv3 wants distinct auth and priv secrets. The editor has both
+        # values from credentials.json, so it can refuse a match here; LAB_MODE
+        # keeps the old warning only.
+        other = "snmp_priv" if key == "snmp_auth" else "snmp_auth"
+        current_other = str(bucket.get(other) or doc.get(other) or "")
+        if not _lab() and current_other and value == current_other:
+            return f"must differ from the {'priv' if other == 'snmp_priv' else 'auth'} passphrase (LAB_MODE off)"
     if key == "ssh_password_new":
         current = str(bucket.get("ssh_password") or doc.get("ssh_password") or "")
         if current and value == current:
@@ -430,7 +622,8 @@ def _pick(prompt: str, valid: List[str]) -> str:
         answer = _ask(prompt).lower()
         if answer in allowed:
             return answer
-        print(bad(f"      Choose one of: {', '.join(valid)}.", stream=sys.stderr), file=sys.stderr)
+        shown = ", ".join(v.upper() for v in valid)  # as the menu shows them (V, S, Q)
+        print(bad(f"      Choose one of: {shown}.", stream=sys.stderr), file=sys.stderr)
 
 
 def _color_change(line: str) -> str:
@@ -440,7 +633,7 @@ def _color_change(line: str) -> str:
     """
     path, sep, rest = line.partition(": ")
     if not sep:
-        return line
+        return line  # a section heading such as "Global:" or "  ctrl.example.com:"
     if rest.startswith(("added", "set ")):
         rest = good(rest)
     elif rest.startswith(("removed", "cleared")):
@@ -461,10 +654,31 @@ class CredentialsEditor:
         self.path = path
         self.doc, self.digest = load_document(path)
         self.original = copy.deepcopy(self.doc)
+        # Which original collective each row object is (by identity), so the
+        # review can tell an edit from a remove-and-add even after a delete
+        # shifts the list. Rows added later are not in this map.
+        start_cols = self.doc.get("collectives") if isinstance(self.doc.get("collectives"), list) else []
+        # The row objects themselves are kept too: once a deleted row is freed,
+        # Python can give its id() to a newly added row, which then read as a
+        # rename of the deleted collective.
+        self._origin_rows = [row for row in start_cols if isinstance(row, dict)]
+        self._origin = {id(row): i for i, row in enumerate(start_cols) if isinstance(row, dict)}
         self.renamed = rename_legacy(self.doc)
+        self.renamed += move_single_controller(self.doc)
         self.saved = False
 
     # ----- shared helpers
+
+    NAV_LINE = "   V) Review changes   Q) Quit menu C"
+
+    def nav(self, choice: str) -> bool:
+        """V and Q on every page. True when the choice was one of them (V prints the review; Q unwinds to the top)."""
+        if choice == "v":
+            self.review()
+            return True
+        if choice == "q":
+            raise _QuitEditor()
+        return False
 
     def collectives(self) -> List[Dict[str, Any]]:
         """The collectives list in the document, created when missing. Rows that are not objects are left alone and not shown."""
@@ -475,13 +689,19 @@ class CredentialsEditor:
         return cols
 
     def changes(self) -> List[str]:
-        """Lines describing everything that differs from the file as opened."""
-        return describe_changes(self.original, self.doc)
+        """The review tree: everything that differs from the file as opened."""
+        cols = self.doc.get("collectives") if isinstance(self.doc.get("collectives"), list) else []
+        origin = [self._origin.get(id(row)) for row in cols]
+        return describe_changes(self.original, self.doc, origin)
 
     @staticmethod
     def _display(bucket: Dict[str, Any], key: str, secret: bool, *, colored: bool = True) -> str:
         """Value as shown on a page: secrets only set/empty. Set secrets green, empty dim (last column, so color cannot shift it)."""
         value = bucket.get(key)
+        if value is not None and not isinstance(value, str):
+            # true/false or a number: the tools stop on it (E21), so it must not read as empty.
+            text = f"not text ({type(value).__name__}); tools stop with E21, enter a value"
+            return caution(text) if colored else text
         if not isinstance(value, str) or not value.strip():
             return dim("empty") if colored else "empty"
         if secret:
@@ -504,8 +724,15 @@ class CredentialsEditor:
         hint = field_hint(key)
         if hint:
             print(f"      {hint}")
+        # The appliance SSH user is almost always cz: an empty Global field takes
+        # it on Enter. A collective keeps "Enter = inherit global" instead.
+        default_user = key == "ssh_username" and not collective and not str(bucket.get(key) or "").strip()
+        if default_user:
+            print(f"      Enter takes the usual appliance user: {DEFAULT_SSH_USER}.")
         while True:
             value = ask_secret(label) if secret else ask_value(label)
+            if value == "" and default_user:
+                value = DEFAULT_SSH_USER
             if value == "":
                 return
             if value is None:
@@ -515,13 +742,28 @@ class CredentialsEditor:
                     bucket[key] = ""
                 print(f"      {label}: {'inherits global' if collective else 'cleared'}.")
                 return
+            if value == bucket.get(key):
+                # Without this, re-typing the stored value looked like a change that
+                # the review then did not list.
+                print(f"      {label}: same as the current value; nothing changed.")
+                return
             problem = field_error(key, value, bucket, self.doc)
             if problem:
                 print(bad(f"      {label}: {problem}. Try again.", stream=sys.stderr), file=sys.stderr)
                 continue
             bucket[key] = value
             if key in ("snmp_auth", "snmp_priv") and bucket.get("snmp_auth") and bucket.get("snmp_auth") == bucket.get("snmp_priv"):
+                # Only reachable in LAB_MODE: field_error refuses a match otherwise.
                 print("      WARNING: SNMP auth and priv are the same. DISA SNMPv3 wants distinct secrets.", file=sys.stderr)
+            if key in ("ssh_password", "api_password") and not _lab():
+                # Not refused: this is the password the boxes use today. Flag it so
+                # it is rotated later (menu 4 for the cz password).
+                from core.prompts import stig_password_errors
+
+                gaps = stig_password_errors(value)
+                if gaps:
+                    print(f"      WARNING: {label} does not meet the STIG rules (needs {', '.join(gaps)}). "
+                          "Kept as entered; change it later.", file=sys.stderr)
             return
 
     # ----- field pages (Global and a collective's Overrides)
@@ -540,9 +782,12 @@ class CredentialsEditor:
             print(f"  {len(FIELDS) + 1:>2}) {'NTP servers >':<30} {ntp_note}")
             print(f"  {len(FIELDS) + 2:>2}) {'Allowed sources >':<30} {allow_note}")
             print("   B) Back")
-            choice = _ask("Select a number or B: ").lower()
+            print(self.NAV_LINE)
+            choice = _ask("Select a number, B, V or Q: ").lower()
             if choice == "b":
                 return
+            if self.nav(choice):
+                continue
             if not choice.isdigit() or not 1 <= int(choice) <= len(FIELDS) + 2:
                 print("      Invalid choice.", file=sys.stderr)
                 continue
@@ -589,9 +834,12 @@ class CredentialsEditor:
             for n, row in enumerate(rows, 1):
                 print(f"  {n:>2}) {self._ntp_line(row)}")
             print("   A) Add   E) Edit   D) Delete   B) Back")
-            choice = _pick("Select A, E, D or B: ", ["a", "e", "d", "b"])
+            print(self.NAV_LINE)
+            choice = _pick("Select A, E, D, B, V or Q: ", ["a", "e", "d", "b", "v", "q"])
             if choice == "b":
                 return
+            if self.nav(choice):
+                continue
             if choice == "a":
                 row = self._ntp_form({})
                 if row:
@@ -635,8 +883,13 @@ class CredentialsEditor:
         cur_no = str(start.get("keyNo") or "")
         cur_key = str(start.get("key") or "")
         while True:
-            host = _ask(f"      Hostname or IP [{cur_host or 'required'}]: ") or cur_host
-            if host and not _has_control(host) and is_valid_host(host):
+            host = _ask(f"      Hostname or IP [{cur_host or 'Enter cancels'}]: ") or cur_host
+            if not host:
+                # Enter on an empty required field cancels the form; Ctrl+C would
+                # offer to discard every unsaved change instead.
+                print("      Not added.")
+                return None
+            if not _has_control(host) and is_valid_host(host):
                 break
             print("      Enter an IP address or FQDN (for example ntp.example.com).", file=sys.stderr)
         print(f"      {field_hint('keyType')}")
@@ -656,7 +909,10 @@ class CredentialsEditor:
             if key_type == "SHA384":
                 print(f"      Note: SHA384 needs a v{NTP_SHA384_MIN_PEER} Controller; test login checks it.")
             while True:
-                key_no = _ask(f"      Key number 1-{NTP_KEY_NO_MAX} [{cur_no or 'required'}]: ") or cur_no
+                key_no = _ask(f"      Key number 1-{NTP_KEY_NO_MAX} [{cur_no or 'Enter cancels'}]: ") or cur_no
+                if not key_no:
+                    print("      Not saved.")
+                    return None
                 if ntp_key_no_ok(key_no):
                     key_no = str(int(key_no))
                     break
@@ -667,8 +923,9 @@ class CredentialsEditor:
                     key = cur_key
                     break
                 if not first:
-                    print("      A key type needs a key.", file=sys.stderr)
-                    continue
+                    # A key type needs a key; Enter with nothing typed cancels the form.
+                    print("      A key type needs a key. Not saved.")
+                    return None
                 if first == getpass("      Key again: ").strip():
                     key = first
                     break
@@ -716,9 +973,12 @@ class CredentialsEditor:
                 count = self._allow_count({kind: block}) if isinstance(block, dict) else 0
                 print(f"  {n:>2}) {kind:<20} {count} row(s)")
             print("   B) Back")
-            choice = _ask("Select a number or B: ").lower()
+            print(self.NAV_LINE)
+            choice = _ask("Select a number, B, V or Q: ").lower()
             if choice == "b":
                 return
+            if self.nav(choice):
+                continue
             if not choice.isdigit() or not 1 <= int(choice) <= len(ALLOW_TYPES):
                 print("      Invalid choice.", file=sys.stderr)
                 continue
@@ -727,18 +987,31 @@ class CredentialsEditor:
 
     def allow_slots_page(self, src: Dict[str, Any], kind: str, title: str) -> None:
         """Level 2: the slots that exist for this type (SSH, SPA, Admin, HTTPS, Ping, SNMP)."""
-        slots = allow_slots(kind)
+        standard = allow_slots(kind)
         while True:
             key = self._type_key(src, kind)
             block = src.get(key) if isinstance(src.get(key), dict) else {}
+            # A slot already in the file with rows is listed even when it is not a
+            # GUI slot for this type: menu 6 still applies it (or ignores an
+            # unknown name), so it must be visible here to be reviewed or deleted.
+            extra = [s for s, rows in block.items()
+                     if s not in standard and isinstance(rows, list) and rows]
+            slots = list(standard) + extra
             print(f"\n  {title} > Allowed sources > {kind}")
             for n, slot in enumerate(slots, 1):
                 rows = block.get(slot)
-                print(f"  {n:>2}) {slot:<8} {len(rows) if isinstance(rows, list) else 0} row(s)")
+                note = ""
+                if slot in extra:
+                    note = ("  (not a standard slot for this type)" if slot in ALLOW_SOURCES_SLOT_PARENT
+                            else "  (unknown slot; menu 6 ignores it)")
+                print(f"  {n:>2}) {clean_for_terminal(str(slot)):<8} {len(rows) if isinstance(rows, list) else 0} row(s){note}")
             print("   B) Back")
-            choice = _ask("Select a number or B: ").lower()
+            print(self.NAV_LINE)
+            choice = _ask("Select a number, B, V or Q: ").lower()
             if choice == "b":
                 return
+            if self.nav(choice):
+                continue
             if not choice.isdigit() or not 1 <= int(choice) <= len(slots):
                 print("      Invalid choice.", file=sys.stderr)
                 continue
@@ -757,9 +1030,12 @@ class CredentialsEditor:
             for n, row in enumerate(rows, 1):
                 print(f"  {n:>2}) {self._allow_line(row)}")
             print("   A) Add   E) Edit   D) Delete   B) Back")
-            choice = _pick("Select A, E, D or B: ", ["a", "e", "d", "b"])
+            print(self.NAV_LINE)
+            choice = _pick("Select A, E, D, B, V or Q: ", ["a", "e", "d", "b", "v", "q"])
             if choice == "b":
                 return
+            if self.nav(choice):
+                continue
             if choice == "a":
                 row = self._allow_form({})
                 if row:
@@ -801,7 +1077,10 @@ class CredentialsEditor:
         cur_nic = str(start.get("nic") or "")
         print("      Address: IPv4 or IPv6 network (example 192.0.2.0). Netmask: prefix length (example 24).")
         while True:
-            addr = _ask(f"      Address [{cur_addr or 'required'}]: ") or cur_addr
+            addr = _ask(f"      Address [{cur_addr or 'Enter cancels'}]: ") or cur_addr
+            if not addr:
+                print("      Not added.")
+                return None
             mask = _ask(f"      Netmask [{cur_mask or 'required'}]: ") or cur_mask
             nic = _ask(f"      NIC (Enter = {cur_nic or 'Any'}, '-' = Any): ") or cur_nic
             if nic == "-":
@@ -809,20 +1088,24 @@ class CredentialsEditor:
             try:
                 return normalize_allow_source({"address": addr, "netmask": mask, "nic": nic})
             except ValueError as exc:
-                print(bad(f"      {exc}. Try again, or press Ctrl+C to go back.", stream=sys.stderr), file=sys.stderr)
+                print(bad(f"      {exc}. Try again (Enter on an empty address cancels).", stream=sys.stderr), file=sys.stderr)
 
     # ----- collectives
 
     def collectives_page(self) -> None:
         """1) View configured, 2) Add, B) Back."""
         while True:
+            count = len(self._rows())
             print("\n  Collectives")
-            print("   1) View configured")
+            print(f"   1) View configured ({count} collective{'s' if count != 1 else ''})")
             print("   2) Add")
             print("   B) Back")
-            choice = _pick("Select 1, 2 or B: ", ["1", "2", "b"])
+            print(self.NAV_LINE)
+            choice = _pick("Select 1, 2, B, V or Q: ", ["1", "2", "b", "v", "q"])
             if choice == "b":
                 return
+            if self.nav(choice):
+                continue
             if choice == "1":
                 self.view_collectives()
             else:
@@ -855,9 +1138,12 @@ class CredentialsEditor:
                 agip = clean_for_terminal(str(col.get("agip") or ""))[:18]
                 print(f"   {i:>2}  {fqdn:<32} {agip:<18} {self._overrides(col)}")
             print("   T) Test login on all   B) Back")
-            choice = _ask("Select a number, T or B: ").lower()
+            print(self.NAV_LINE)
+            choice = _ask("Select a number, T, B, V or Q: ").lower()
             if choice == "b":
                 return
+            if self.nav(choice):
+                continue
             if choice == "t":
                 for i, col in rows:
                     self.test_login(i, col)
@@ -876,13 +1162,12 @@ class CredentialsEditor:
         return False
 
     def _ask_fqdn(self, current: str, skip: Optional[Dict[str, Any]]) -> str:
-        """FQDN prompt with the host check and the duplicate check. Enter keeps current (when there is one)."""
+        """FQDN prompt with the host check and the duplicate check. Enter keeps current; with no current value it returns "" (cancel)."""
         print(f"      {field_hint('fqdn')}")
         while True:
-            value = _ask(f"      Controller FQDN [{current or 'required'}]: ") or current
+            value = _ask(f"      Controller FQDN [{current or 'Enter cancels'}]: ") or current
             if not value:
-                print("      The FQDN is required.", file=sys.stderr)
-                continue
+                return ""
             problem = field_error("fqdn", value, {}, self.doc)
             if problem:
                 print(f"      FQDN: {problem}.", file=sys.stderr)
@@ -910,6 +1195,9 @@ class CredentialsEditor:
         """New collective: FQDN (required, unique) and IP. Everything else inherits Global until set."""
         print("\n  Add a collective")
         fqdn = self._ask_fqdn("", None)
+        if not fqdn:
+            print("      Not added.")
+            return
         agip = self._ask_agip("")
         row: Dict[str, Any] = {"fqdn": fqdn}
         if agip:
@@ -927,9 +1215,12 @@ class CredentialsEditor:
             print(f"   3) Overrides >          {self._overrides(col)}")
             print(f"   4) Controller CA file   {self._ca_status(col)}")
             print("   T) Test login   D) Delete this collective   B) Back")
-            choice = _pick("Select 1-4, T, D or B: ", ["1", "2", "3", "4", "t", "d", "b"])
+            print(self.NAV_LINE)
+            choice = _pick("Select 1-4, T, D, B, V or Q: ", ["1", "2", "3", "4", "t", "d", "b", "v", "q"])
             if choice == "b":
                 return
+            if self.nav(choice):
+                continue
             if choice == "1":
                 col["fqdn"] = self._ask_fqdn(str(col.get("fqdn") or ""), col)
             elif choice == "2":
@@ -997,11 +1288,12 @@ class CredentialsEditor:
         """The values a tool would use for this collective: its own, else Global. Same rule as the loader."""
         eff: Dict[str, Any] = {"index": str(number), "fqdn": str(col.get("fqdn") or "").strip(),
                                "agip": str(col.get("agip") or "").strip()}
+        from core.prompts import resolve_field
+
         for key in FIELD_KEYS:
-            own = col.get(key)
-            top = self.doc.get(key)
-            eff[key] = (own.strip() if isinstance(own, str) and own.strip()
-                        else top.strip() if isinstance(top, str) else "")
+            # The tools' own rule (collective value, else global), so test login
+            # and a tool run always use the same value.
+            eff[key] = resolve_field(col, self.doc, key)
         own_ntp = col.get("ntp_servers")
         eff["ntp_servers"] = own_ntp if isinstance(own_ntp, list) and own_ntp else (self.doc.get("ntp_servers") or [])
         return eff
@@ -1125,7 +1417,8 @@ class CredentialsEditor:
         lines = self.changes()
         print("\n  Changes not saved yet:" if lines else "\n  No changes.")
         for line in lines:
-            print(f"      {_color_change(line)}")
+            # Indented tree: the line's own leading spaces show its level.
+            print(f"    {_color_change(line)}")
 
     def save(self) -> bool:
         """Show every change, confirm, then back up and write. True when the file was written.
@@ -1167,10 +1460,10 @@ class CredentialsEditor:
         Ctrl+C in a sub-page never loses the edits.
         """
         if self.renamed:
-            print("      Old names will be renamed on save: " + "; ".join(self.renamed))
+            print("      Old layout updated on save (shown in Review): " + "; ".join(self.renamed))
         while True:
             try:
-                pending = len(self.changes())
+                pending = change_count(self.changes())
                 print("\n  Set up credentials" + (caution(f"  ({pending} unsaved change(s))") if pending else ""))
                 print("   1) Global defaults")
                 print("   2) Collectives")
@@ -1188,6 +1481,10 @@ class CredentialsEditor:
                 elif choice == "q":
                     if not self.changes() or prompt_yes("      Discard your unsaved changes? [y/N]: "):
                         return False
+            except _QuitEditor:
+                # Q on a sub-page: the same question as Q here; No returns to this menu.
+                if not self.changes() or prompt_yes("      Discard your unsaved changes and leave menu C? [y/N]: "):
+                    return False
             except KeyboardInterrupt:
                 print()
                 if not self.changes():

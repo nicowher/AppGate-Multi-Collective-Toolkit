@@ -283,6 +283,17 @@ def _range_total(body_range: str) -> Optional[int]:
         return None
 
 
+def _cert_name_mismatch(exc: Any) -> bool:
+    """True when a TLS failure is the certificate not listing the host name we dialed.
+
+    That is not "unreachable" and not "untrusted CA": the Controller answered
+    and its CA is trusted, but its certificate does not name this FQDN. Saying
+    so points the operator at the certificate, not at the network.
+    """
+    text = str(exc).lower()
+    return "hostname mismatch" in text or "doesn't match" in text or "not valid for" in text
+
+
 def _status_lacks_details(items: Any) -> bool:
     """True when a status reply has rows but none carries a details object.
 
@@ -549,7 +560,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     allow_redirects=False,
                 )
             except requests.exceptions.RequestException as exc:
-                last = str(exc)
+                # A certificate that does not name this host gets a short reason, not the urllib3 chain.
+                last = "the certificate does not list this name" if _cert_name_mismatch(exc) else str(exc)
                 if DEBUG:
                     print(f"      DEBUG version GET failed accept={accept!r} err={exc}", file=sys.stderr)
                 continue
@@ -671,6 +683,9 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         """
         provider_name = provider or self.provider
         last_connect_error: Optional[Exception] = None
+        # Why the FQDN failed, for the fallback line: "unreachable" was printed
+        # even when the FQDN answered but its certificate did not name it.
+        fqdn_failure = ""
         pinned = ""
         for host in self.endpoints:
             self._set_endpoint(host)
@@ -738,6 +753,11 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                         f"{host} does not offer CNSA-grade TLS (TLS 1.2, ECDHE AES-256-GCM, P-384, "
                         "RSA keys of 3072 bits or more). CNSA_STRICT is on.",
                     )
+                elif _cert_name_mismatch(exc):
+                    print(f"      TLS: the certificate from {host} does not list that name; trying the next address.",
+                          file=sys.stderr)
+                    if host == self.fqdn:
+                        fqdn_failure = "certificate does not list this name"
                 else:
                     print(
                         f"      TLS verify failed for {host} (self-signed or untrusted CA).",
@@ -826,7 +846,11 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                 atexit.register(self.logout)
                 self._logout_registered = True
             if host != self.fqdn and self.fqdn:
-                print(f"      Using IP fallback {host} (FQDN {self.fqdn} unreachable)", file=sys.stderr)
+                why = fqdn_failure or "unreachable"
+                print(f"      Using IP fallback {host} (FQDN {self.fqdn}: {why})", file=sys.stderr)
+                if fqdn_failure:
+                    print("      Hint: reissue the Controller certificate with this FQDN in its subject alternative "
+                          "names, so login does not depend on the IP.", file=sys.stderr)
             if DEBUG:
                 self._debug_tls(host, tls_info)
             return token
@@ -986,10 +1010,12 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         out: List[Dict[str, Any]] = []
         for label, path in self.RIGHTS_VIEW_PROBES:
             try:
+                # Same request shape as _paged_get (vendor Accept, a 0-49 page): a
+                # one-item "0-0" range was refused with HTTP 422 on a live Controller.
                 response = _http().get(
                     f"{self.base_url}{path}",
                     headers=self.headers,
-                    params={"range": "0-0"},
+                    params={"range": f"0-{APPLIANCE_LIST_PAGE - 1}"},
                     verify=self._verify(),
                     timeout=API_TIMEOUT,
                     allow_redirects=False,
@@ -1005,6 +1031,10 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                 out.append({"right": label, "ok": False, "note": "missing (HTTP 403)"})
             else:
                 out.append({"right": label, "ok": None, "note": f"could not check (HTTP {code})"})
+                if DEBUG:
+                    # The Controller's reason (redacted, short) so a 4xx can be explained.
+                    reason = _strip_controls(redact_preview(getattr(response, "text", "") or "", DEBUG_BODY_PREVIEW))
+                    print(f"      DEBUG rights: GET {path} -> {code} {reason!r}", file=sys.stderr)
         privs = getattr(self, "login_privileges", None)
         if privs is None:
             out.append({"right": "Edit Appliance", "ok": None,

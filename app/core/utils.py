@@ -400,7 +400,8 @@ def install_machine_id() -> str:
     os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, ".machine-id")
     if os.path.isfile(path):
-        text = open(path, encoding="utf-8").read().strip()
+        with open(path, encoding="utf-8") as fh:  # closed at once; an open handle can block a later delete on Windows
+            text = fh.read().strip()
         try:
             return str(uuid.UUID(text))
         except ValueError:
