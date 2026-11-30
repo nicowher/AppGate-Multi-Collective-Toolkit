@@ -53,6 +53,19 @@ _FQDN_RE = re.compile(
 )
 
 
+def cnsa_strict() -> bool:
+    """CNSA_STRICT as set now, read from the config module at each call.
+
+    One reader for SSH, the Controller API and the NTP key warning, so the
+    default and the rule live in one place. Read at call time, not bound at
+    import; a config.py from before this setting gets the strict default (on).
+    """
+    import config as _config
+
+    # print(f"DEBUG cnsa: CNSA_STRICT={getattr(_config, 'CNSA_STRICT', True)!r}")
+    return bool(getattr(_config, "CNSA_STRICT", True))
+
+
 def debug_log(msg: str) -> None:
     """Full diagnostic line when DEBUG=True. No-op when DEBUG is off."""
     if DEBUG:

@@ -13,14 +13,7 @@ from config import (
     NTP_SHA384_MIN_PEER,
     NTP_WEAK_KEY_TYPES,
 )
-from core.utils import canonical_ntp_key_type, ntp_key_error, write_replaced_snapshot
-
-
-def _cnsa_strict() -> bool:
-    """CNSA_STRICT at call time (menu C can change it); on when an older config.py lacks it."""
-    import config as _config
-
-    return bool(getattr(_config, "CNSA_STRICT", True))
+from core.utils import canonical_ntp_key_type, cnsa_strict, ntp_key_error, write_replaced_snapshot
 
 
 def _peer_major(client: Any) -> int:
@@ -51,9 +44,11 @@ class NtpMixin:
             if mapped in NTP_WEAK_KEY_TYPES:
                 # Only reached in LAB_MODE: ntp_key_error refuses these otherwise.
                 print(f"      WARNING: NTP keyType {mapped} is not DISA/CNSA (use SHA512 or SHA384). hostname={host}", file=sys.stderr)
-            elif mapped == "SHA256" and _cnsa_strict():
-                # Allowed by DISA, but below CNSA 2.0: say so, do not refuse (existing keys keep working).
-                print(f"      WARNING: NTP keyType SHA256 for {host} is below CNSA 2.0; SHA384 or SHA512 is preferred.", file=sys.stderr)
+            elif mapped == "SHA256" and cnsa_strict() and DEBUG:
+                # The operator warning is printed once per server in the menu 5
+                # preview, before the confirm. Here it would repeat for every box
+                # after the confirm, so it is a DEBUG trace only.
+                print(f"      DEBUG ntp: keyType SHA256 for {host} is below CNSA 2.0", file=sys.stderr)
             out["keyType"] = mapped
         if key_no not in ("", None):
             try:

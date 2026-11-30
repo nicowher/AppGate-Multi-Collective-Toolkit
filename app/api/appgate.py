@@ -23,7 +23,7 @@ top-level keys are preserved on PUT (DEBUG lists them). Portal PUT may 422
 if the API user lacks Client Profile View (`portal.profiles[]`). Any other
 field diff refuses the PUT and dumps GET/PUT when DEBUG.
 """
-from core.utils import ensure_package
+from core.utils import cnsa_strict, ensure_package
 
 try:
     import requests
@@ -153,10 +153,8 @@ class _CnsaAdapter(requests.adapters.HTTPAdapter):
 
 def _cnsa_tls_refused(exc: BaseException) -> bool:
     """True when CNSA_STRICT is on and the failure is a handshake mismatch, not a trust problem."""
-    import config as _config
-
     text = str(exc).lower()
-    return bool(getattr(_config, "CNSA_STRICT", True)) and any(
+    return cnsa_strict() and any(
         word in text for word in ("handshake failure", "no shared cipher", "unsupported protocol",
                                   "wrong version number", "no ciphers available", "sslv3 alert",
                                   "key too small", "ca md too weak")
@@ -222,10 +220,8 @@ def _http():
 def _http_inner():
     """The plain transport: requests, or the CNSA-only session."""
     global _cnsa_session
-    import config as _config
-
     # A config.py from before this setting gets the strict default too.
-    if not getattr(_config, "CNSA_STRICT", True):
+    if not cnsa_strict():
         return requests
     if _cnsa_session is None:
         session = requests.Session()
@@ -697,10 +693,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     f"      DEBUG provider {provider_name!r} not in {names!r}",
                     file=sys.stderr,
                 )
-            import config as _config
-
             tls_info = None
-            if getattr(_config, "CNSA_STRICT", True):
+            if cnsa_strict():
                 # Before the password goes out: a certificate key below CNSA 2.0
                 # stops this Controller. A probe that cannot connect is left to
                 # the login itself, which reports the real network error.
@@ -839,9 +833,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         CNSA_STRICT is on). It sends no request, no password and no token; the
         certificate is public data. Raises on a connect or handshake error.
         """
-        import config as _config
-
-        if getattr(_config, "CNSA_STRICT", True):
+        if cnsa_strict():
             ctx = _cnsa_context_for(self._verify())
         else:
             ctx = ssl.create_default_context()

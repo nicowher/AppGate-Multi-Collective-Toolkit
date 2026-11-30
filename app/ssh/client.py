@@ -9,7 +9,7 @@ Before parallel work, prime_target_host_keys finds one answering address per box
 by reading host keys without a password (all boxes at once, addresses in order
 within a box), and keeps it in memory for the session.
 """
-from core.utils import ensure_package, is_ip, resolve_with_timeout, run_target_batch, stop_pool_early
+from core.utils import cnsa_strict, ensure_package, is_ip, resolve_with_timeout, run_target_batch, stop_pool_early
 from core.inventory import STATUS_FAILED
 
 try:
@@ -72,17 +72,9 @@ _CNSA_ALLOW = {
 _CNSA_RSA_MIN_BITS = 3072
 
 
-def _cnsa_on() -> bool:
-    """Read at each connect, so a menu C change applies in this session."""
-    import config as _config
-
-    # Missing from an older config.py means the default, which is on.
-    return bool(getattr(_config, "CNSA_STRICT", True))
-
-
 def _ssh_disabled() -> dict:
     """Algorithms to refuse for this connection: the STIG floor, plus everything outside CNSA when CNSA_STRICT is on."""
-    if not _cnsa_on():
+    if not cnsa_strict():
         return _SSH_DISABLED
     preferred = {
         "ciphers": paramiko.Transport._preferred_ciphers,
@@ -98,7 +90,7 @@ def _ssh_disabled() -> dict:
 
 def _cnsa_key_problem(key) -> str:
     """Why this host key is below CNSA, or empty. RSA must be 3072 bits or more."""
-    if key is None or not _cnsa_on():
+    if key is None or not cnsa_strict():
         return ""
     name = key.get_name()
     if name.startswith("rsa") or name == "ssh-rsa":
@@ -113,7 +105,7 @@ def _cnsa_key_problem(key) -> str:
 def _cnsa_reason(exc: BaseException) -> str:
     """A negotiation failure under CNSA_STRICT gets a plain reason instead of paramiko's text."""
     text = str(exc).lower()
-    if _cnsa_on() and ("incompatible" in text or "no acceptable" in text or "no matching" in text):
+    if cnsa_strict() and ("incompatible" in text or "no acceptable" in text or "no matching" in text):
         return "the box offers no CNSA-grade SSH algorithm (CNSA_STRICT is on)"
     return ""
 

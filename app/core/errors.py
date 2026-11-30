@@ -27,7 +27,7 @@ CODES: Dict[str, Tuple[str, str]] = {
     "E14": ("ACAS unharden or harden failed", "The report lists the script steps that ran; check the box before rerunning."),
     "E15": ("pip / vendor wheels", "Run menu D on a matching OS and Python, then copy app/vendor/."),
     "E16": ("No snmpwalk or pysnmp", "Install Net-SNMP or use menu D for the pinned pysnmp."),
-    "E17": ("NTP chronyc or cz-customization failed", "Wait NTP_VERIFY_DELAY; chronyc ntpdata must show the configured server."),
+    "E17": ("NTP chronyc or cz-customization failed", "chronyc ntpdata must show the configured server in sync within NTP_VERIFY_TIMEOUT; Stratum 0 means no reply from it yet."),
     "E18": ("CNSA_STRICT refused the Controller or box crypto", "Fix the peer's TLS or SSH settings first. CNSA_STRICT is global: turning it off relaxes every Controller and box."),
     "E19": ("Allowed sources missing", "Add allowed_sources (all, or on that collectives[] row) in credentials.json."),
     "E20": ("This computer would lose SSH or HTTPS access", "Add this computer's address, use Add, or turn off the lockout check in menu C."),

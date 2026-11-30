@@ -27,6 +27,8 @@ from config import (
     SSH_CONCURRENCY,
     SSH_LOG_PREVIEW,
     NTP_VERIFY_DELAY,
+    NTP_VERIFY_INTERVAL,
+    NTP_VERIFY_TIMEOUT,
     WRITE_RUN_REPORT,
     warn_insecure_transport,
 )
@@ -42,6 +44,7 @@ from core.prompts import (
 )
 from core.utils import (
     canonical_ntp_key_type,
+    cnsa_strict,
     run_tool,
     begin_replaced_run,
     halt,
@@ -74,6 +77,12 @@ def _fail(target: Target, message: str, code: str = "E11") -> None:
         pass
     elif "http " in low or "422" in message:
         human = "The Controller rejected the NTP change. The report has the reason."
+    elif "replies were rejected" in low:
+        # The server answers; chrony drops the replies. Point at the key, not the network.
+        human = "NTP is set and the server answers, but chrony rejects its replies. Check the NTP key and keyNo on both ends."
+    elif "no reply" in low and "chrony" in low:
+        # chrony lists the server but it never answered: point at the network path, not the setting.
+        human = "NTP is set and chrony has the server, but it got no reply. Check UDP 123 from this box to the NTP server."
     elif "chronyc" in low:
         human = "NTP is set, but this box is not using the new server yet. Wait and retry, or check chrony on the appliance."
     else:
@@ -104,6 +113,52 @@ def _host_list(servers: list) -> str:
     return ", ".join(s.get("hostname") or "?" for s in servers) or "(none)"
 
 
+def _strata(text: str) -> list:
+    """Every "Stratum : n" value in chronyc ntpdata output, as whole lines only.
+
+    One parser for the verify, its failure text and the DEBUG trace, so a
+    change to chrony's format is fixed in one place and the three cannot
+    disagree about the same output.
+    """
+    return [int(m.group(1)) for m in re.finditer(r"(?im)^\s*stratum\s*:\s*(\d{1,3})\s*$", text or "")]
+
+
+def _ntp_counters(text: str) -> dict:
+    """chronyc ntpdata packet counters: tx, rx, valid_rx (summed over servers), and authenticated ("yes"/"no"/"").
+
+    RX 0 means nothing came back (network path). RX above 0 with valid RX 0
+    means replies arrive but chrony rejects them, usually a key or keyNo
+    mismatch. Whole-line matches, like the other chronyc fields.
+    """
+    out = {"tx": 0, "rx": 0, "valid_rx": 0, "authenticated": "", "seen": False}
+    for key, label in (("tx", "total tx"), ("rx", "total rx"), ("valid_rx", "total valid rx")):
+        for m in re.finditer(rf"(?im)^\s*{label}\s*:\s*(\d+)\s*$", text or ""):
+            out[key] += int(m.group(1))
+            out["seen"] = True
+    m = re.search(r"(?im)^\s*authenticated\s*:\s*(\w+)\s*$", text or "")
+    if m:
+        out["authenticated"] = m.group(1).lower()
+    return out
+
+
+def _ntpdata_not_answered(output: str, servers: list) -> bool:
+    """True when chrony lists a configured server but has not heard from it yet.
+
+    chronyc ntpdata shows such a server with "Stratum : 0" (and Reach 0 in the
+    sources list). That is "configured, no reply yet", not "missing": the
+    operator should check reachability from the box to the NTP server, not the
+    Controller setting. Used only for the failure text after the verify times out.
+    """
+    text = output or ""
+    low = text.lower()
+    names = [str((s or {}).get("hostname") or "").strip().lower() for s in servers or [] if isinstance(s, dict)]
+    names = [n for n in names if n]
+    if not names or not any(n in low for n in names):
+        return False
+    strata = _strata(text)
+    return bool(strata) and all(v == 0 for v in strata)
+
+
 def _ntpdata_debug(label: str, output: str, servers: list) -> None:
     """DEBUG only: show what the NTP verify sees, field by field, so an FQDN server that never verifies can be explained.
 
@@ -115,7 +170,7 @@ def _ntpdata_debug(label: str, output: str, servers: list) -> None:
     text = output or ""
     fields = [
         ln.strip() for ln in text.splitlines()
-        if re.match(r"(?i)^\s*(remote address|reference id|leap status|stratum)\s*:", ln)
+        if re.match(r"(?i)^\s*(remote address|reference id|leap status|stratum|authenticated|total (valid )?rx|total tx)\s*:", ln)
     ]
     print(f"      DEBUG ntpdata {label}: {len(text.splitlines())} line(s) of chronyc output", file=sys.stderr)
     for ln in fields[:24]:
@@ -125,7 +180,7 @@ def _ntpdata_debug(label: str, output: str, servers: list) -> None:
         m.group(1).lower() == "normal"
         for m in re.finditer(r"(?im)^\s*leap status\s*:\s*(.+?)\s*$", text)
     )
-    strata = [int(m.group(1)) for m in re.finditer(r"(?im)^\s*stratum\s*:\s*(\d{1,3})\s*$", text)]
+    strata = _strata(text)
     for s in servers:
         host = str((s or {}).get("hostname") or "").strip()
         if host:
@@ -152,10 +207,8 @@ def _ntpdata_ok(output: str, servers: list) -> bool:
     # print(f"DEBUG ntpdata: leap={leap_lines!r}")
     if not leap_lines or not any(v.lower() == "normal" for v in leap_lines):
         return False
-    stratum = None
-    for m in re.finditer(r"(?im)^\s*stratum\s*:\s*(\d{1,3})\s*$", text):
-        stratum = int(m.group(1))
-        break
+    strata = _strata(text)
+    stratum = strata[0] if strata else None
     if stratum is None or not 1 <= stratum <= 15:
         return False
     names = []
@@ -202,6 +255,36 @@ def _already_set(client, target: Target, servers: list, overwrite: bool) -> bool
     return bool(desired_rows) and all(by_host.get(r["hostname"]) == r for r in desired_rows)
 
 
+def _warn_below_cnsa(collectives: list) -> None:
+    """Warn once per NTP server whose keyType is SHA256 while CNSA_STRICT is on.
+
+    Printed in the preview so the operator can move the key to SHA384 or SHA512
+    in credentials.json before confirming. SHA256 is allowed by DISA, so it is a
+    warning, not a refusal. Each host is named once even when several
+    collectives use it.
+    """
+    if not cnsa_strict():
+        return
+    seen = set()
+    for col in collectives or []:
+        # Advice only: a collective or row in an unexpected shape is skipped,
+        # never allowed to stop the preview.
+        rows = col.get("ntp_servers") if isinstance(col, dict) else None
+        if not isinstance(rows, list):
+            continue
+        for s in rows:
+            if not isinstance(s, dict):
+                continue
+            host = str(s.get("hostname") or "").strip()
+            if not host or host.lower() in seen:
+                continue
+            if canonical_ntp_key_type(s.get("keyType")) == "SHA256":
+                seen.add(host.lower())
+                print(f"      WARNING: NTP keyType SHA256 for {host} is below CNSA 2.0; SHA384 or SHA512 is preferred.",
+                      file=sys.stderr)
+    # print(f"DEBUG ntp: below-CNSA hosts={sorted(seen)}")
+
+
 def _preview(selected: List[Target], clients: ClientMap, collectives: list, *, overwrite: bool) -> None:
     """Steps 3 and 4 as a preview: mark each box unchanged or preview, change nothing.
 
@@ -220,6 +303,7 @@ def _preview(selected: List[Target], clients: ClientMap, collectives: list, *, o
         target.status = STATUS_PREVIEW
         changing.append(target)
         print_result(target, f"{mode} {_host_list(servers)}", word="Plan")
+    _warn_below_cnsa(collectives)
     if not changing:
         print("\n      No NTP changes to apply.")
         return
@@ -298,7 +382,12 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         return
 
     def _one(target: Target) -> None:
-        """One box: restart, wait NTP_VERIFY_DELAY, check chronyc ntpdata, then remove the key from the API copy."""
+        """One box: restart, wait NTP_VERIFY_DELAY, re-check chronyc until NTP_VERIFY_TIMEOUT, then remove the key from the API copy.
+
+        chrony may not poll a new server within the first wait (Reach 0,
+        Stratum 0), so a single check made pass or fail a race. Each re-check
+        reuses this box's pooled SSH session: no new login, so no SSHBRUTE count.
+        """
         col = collective_for_target(target, collectives)
         servers = col.get("ntp_servers") or []
         session = NtpSsh(col["ssh_username"], ssh_password_for(target, col))
@@ -314,19 +403,59 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
             return
         if DEBUG:
             print(f"      DEBUG {target.label()}: restarted {NTP_CUSTOMIZATION_UNIT}", file=sys.stderr)
-        time.sleep(NTP_VERIFY_DELAY)
         try:
-            out = session.ntpdata(target, servers)
+            burst_out = session.burst(target)
+            if DEBUG:
+                print(f"      DEBUG {target.label()}: chronyc burst: {(burst_out or '').strip()[:80]!r}", file=sys.stderr)
         except Exception as exc:
-            raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
-        if DEBUG:
-            print(f"      DEBUG ntpdata {target.label()}: {out[:SSH_LOG_PREVIEW]!r}", file=sys.stderr)
-            _ntpdata_debug(target.label(), out, servers)
-        if not _ntpdata_ok(out, servers):
+            # Advisory: the verify below still runs and reports the real state.
+            if DEBUG:
+                print(f"      DEBUG {target.label()}: chronyc burst failed: {exc}", file=sys.stderr)
+        started = time.monotonic()
+        deadline = started + max(int(NTP_VERIFY_TIMEOUT), int(NTP_VERIFY_DELAY))
+        interval = max(1, int(NTP_VERIFY_INTERVAL))
+        time.sleep(NTP_VERIFY_DELAY)
+        tries = 0
+        while True:
+            tries += 1
+            try:
+                out = session.ntpdata(target, servers)
+            except Exception as exc:
+                raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
+            verified = _ntpdata_ok(out, servers)
+            last = verified or time.monotonic() + interval > deadline
+            if DEBUG:
+                if tries == 1 or last:
+                    print(f"      DEBUG ntpdata {target.label()} try {tries}: {out[:SSH_LOG_PREVIEW]!r}", file=sys.stderr)
+                    _ntpdata_debug(target.label(), out, servers)
+                else:
+                    # One line between the first and last try: the full block repeated
+                    # every few seconds buried the result.
+                    print(f"      DEBUG ntpdata {target.label()} try {tries}: stratum {_strata(out) or '?'}, not in sync yet",
+                          file=sys.stderr)
+            if last:
+                break
+            time.sleep(interval)
+        waited = int(round(time.monotonic() - started))
+        if not verified:
             preview = " | ".join(ln.strip() for ln in (out or "").splitlines() if ln.strip())[:SSH_LOG_PREVIEW]
             print(f"      {target.label()}: chronyc: {preview or '(empty)'}", file=sys.stderr)
-            _fail(target, "chronyc ntpdata did not show configured server", code="E17")
+            counters = _ntp_counters(out)
+            # print(f"DEBUG ntp {target.label()}: counters={counters}")
+            if counters["seen"] and counters["rx"] > 0 and counters["valid_rx"] == 0:
+                # Replies arrive and are thrown away: the path is fine, the key is not.
+                _fail(target, f"NTP server replies were rejected in {waited} s (RX {counters['rx']}, valid RX 0, "
+                              f"authenticated {counters['authenticated'] or '?'}); check the NTP key, keyType and keyNo "
+                              "on the box and the server", code="E17")
+            elif _ntpdata_not_answered(out, servers):
+                # Configured on the box, but no reply: a network path problem, not the setting.
+                _fail(target, f"chrony has the server but got no reply in {waited} s (Stratum 0, Reach 0"
+                              f"{', RX 0' if counters['seen'] else ''}); "
+                              "check that this box can reach the NTP server on UDP 123", code="E17")
+            else:
+                _fail(target, f"chronyc ntpdata did not show the configured server in sync after {waited} s", code="E17")
             return
+        # print(f"DEBUG ntp {target.label()}: verified after {tries} check(s), {waited} s")
         try:
             client = clients.get(int(target.collective))
             if client is not None:

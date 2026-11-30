@@ -24,8 +24,8 @@ CONFIG_PATH = os.path.join(_APP_DIR, "config.py")
 EDITABLE = (
     ("DEBUG", bool, "step traces and JSON dump on console"),
     ("LAB_MODE", bool, "SSH host keys, passphrase floor, STIG cz password"),
-    ("INSECURE_API", bool, "skip Controller CA file (API only, not SSH)"),
-    ("CNSA_STRICT", bool, "SSH and Controller TLS use only CNSA-grade algorithms"),
+    ("INSECURE_API", bool, "skip the Controller CA file; API only, not SSH"),
+    ("CNSA_STRICT", bool, "SSH and Controller TLS use only CNSA-grade algorithms; warn on SHA256 NTP keys"),
     ("DRY_RUN", bool, "force preview; skip pin/push/purge/walk"),
     ("SKIP_CREDENTIAL_WALK", bool, "skip walk after SNMP credential push"),
     ("ALLOW_SOURCES_LOCKOUT_SSH", bool, "abort replace if this host fails new SSH rules"),
@@ -45,8 +45,10 @@ EDITABLE = (
     ("SNMP_RELOAD_DELAY", int, "wait after API push (seconds)"),
     ("API_TIMEOUT", int, "Controller HTTPS timeout (seconds)"),
     ("ACAS_SSH_TIMEOUT", int, "ACAS script timeout (seconds)"),
+    ("ACAS_CZCONFIGD_WAIT", int, "harden: wait for cz-configd to be active again (seconds)"),
     ("CZ_PASSWORD_VERIFY_DELAY", int, "wait before cz password login-verify"),
     ("NTP_VERIFY_DELAY", int, "wait after cz-customization restart before chronyc"),
+    ("NTP_VERIFY_TIMEOUT", int, "keep re-checking chronyc until this many seconds after restart"),
 )
 
 
@@ -106,7 +108,9 @@ def _parse_int(raw: str, current: int, name: str = "") -> int:
     elif name == "SSH_PORT":
         if n < 1 or n > 65535:
             raise ValueError("Port must be 1-65535")
-    elif "TIMEOUT" in name:
+    elif "TIMEOUT" in name or name.endswith("_WAIT"):
+        # A wait is a timeout by another name: a typo such as 6000 would hold
+        # each box for over an hour.
         if n < 1 or n > 600:
             raise ValueError("Timeout must be 1-600")
     elif "ATTEMPTS" in name or "RETRIES" in name:
@@ -115,19 +119,6 @@ def _parse_int(raw: str, current: int, name: str = "") -> int:
     elif "DELAY" in name and n > 300:
         raise ValueError("Delay must be 0-300")
     return n
-
-
-def _apply_runtime(name: str, value) -> None:
-    """Apply the value in this process too, including LAB_MODE's linked settings, until the toolkit restarts."""
-    setattr(config, name, value)
-    if name == "LAB_MODE":
-        config.SSH_STRICT_HOST_KEY = not value
-        config.PRINT_ESXI_KEYS = value
-        config.SNMP_MIN_PASSPHRASE_LEN = (
-            config.SNMP_MIN_PASSPHRASE_LEN_LAB
-            if value
-            else config.SNMP_MIN_PASSPHRASE_LEN_STIG
-        )
 
 
 def main() -> bool:
@@ -200,8 +191,6 @@ def main() -> bool:
                     pass
                 raise
             # print(f"DEBUG settings: wrote {CONFIG_PATH}")
-            for name, _t, _h in EDITABLE:
-                _apply_runtime(name, values[name])
             print(f"      Saved {CONFIG_PATH}")
             print("      Relaunch the launcher so the new values take effect.")
             return True

@@ -29,6 +29,21 @@ class NtpSsh(SSHSession):
             host, _run, error="cz-customization restart failed"
         )
 
+    def burst(self, host: Union[str, Sequence[str]]) -> str:
+        """Ask chrony to send a few requests to every source now (chronyc burst 4/4).
+
+        chrony backs off to a long poll interval (Poll 9 is 512 s) when a server
+        does not answer, so without this it may not send one request inside
+        the verify window and a reachable server would still fail. Runs on the
+        pooled session (no new login). The output is not checked: the verify
+        that follows is the real test.
+        """
+        # print(f"DEBUG ntp-ssh: burst hosts={host!r}")
+        def _run(client) -> str:
+            return self._run(client, "sudo -S chronyc burst 4/4", sudo=True, check=False)
+
+        return self._with_ssh_endpoints(host, _run, error="chronyc burst failed")
+
     def ntpdata(
         self,
         host: Union[str, Sequence[str]],

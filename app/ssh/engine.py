@@ -172,7 +172,9 @@ class SNMPEngineFetcher(SSHSession):
                 self._start_snmpd(client)
                 return False
             self._log(
-                f"{tag}: Removed persistent usmUser '{user}'. Starting snmpd so createUser can recreate it...",
+                (f"{tag}: Removed persistent usmUser rows for all users. Starting snmpd so createUser can recreate '{user}'..."
+                 if drop_others else
+                 f"{tag}: Removed persistent usmUser '{user}'. Starting snmpd so createUser can recreate it..."),
                 noise=True,
             )
             if not self._start_snmpd(client):

@@ -249,6 +249,7 @@ def main() -> None:
             """Menu 1's own report shape (engine ID lengths, hash lengths, planned actions)."""
             built = _build_run_report(
                 collectives, inventory, selected, user=user, dry_run=dry, started_at=at, clients=clients,
+                replace=replace,
             )
             if WRITE_RUN_REPORT or DEBUG:
                 _emit_run_report(built)
@@ -404,8 +405,12 @@ def _preview_phases(
             print(f"      DEBUG {target.label()}: engine={target.engine_id or '?'}", file=sys.stderr)
         target.status = STATUS_PREVIEW
     step_banner("[7/8]", "Clear the old SNMP key rows over SSH", f"{boxes(len(_ok(selected)))}, up to {SSH_CONCURRENCY} at a time")
+    # Replace clears every user's saved rows (only this user is recreated), so the
+    # plan the operator confirms must say so, not name one user.
+    purge_line = (f"clear saved usmUser rows for all users; only {user} is recreated" if replace
+                  else f"clear old usmUser rows for {user}")
     for target in _ok(selected):
-        print_result(target, f"clear old usmUser rows for {user}", word="Plan")
+        print_result(target, purge_line, word="Plan")
     step_banner("[8/8]", "Check each box answers an SNMPv3 walk", f"{boxes(len(_ok(selected)))}, up to {WALK_CONCURRENCY} at a time")
     for target in _ok(selected):
         if SKIP_CREDENTIAL_WALK:
@@ -566,8 +571,12 @@ def _build_run_report(
     dry_run: bool,
     started_at: str,
     clients: Optional[ClientMap] = None,
+    replace: bool = False,
 ) -> Dict[str, Any]:
     """Structured end-of-run report. No passwords, tokens, or full localized keys.
+
+    replace: menu 1 Replace mode. The planned purge then names all users, because
+    step 7 clears every user's saved rows, not only this one.
 
     The API version is the one each Controller negotiated at login. Collectives
     can run different releases, so the config default is only the fallback.
@@ -643,7 +652,8 @@ def _build_run_report(
                 f"engineIDType {ENGINE_ID_TYPE}",
                 f"deleteUser {user}",
                 f"createUser {user} {SNMP_AUTH_PROTOCOL}/{SNMP_PRIV_PROTOCOL} (localized)",
-                f"purge persistent usmUser {user}",
+                (f"purge persistent usmUser rows for all users (recreate {user})" if replace
+                 else f"purge persistent usmUser {user}"),
                 # Positions, not names: this report leaves hostnames out (the console has them).
                 f"walk {', '.join(f'address {i}' for i in range(1, len(t.walk_endpoints()) + 1)) or 'no address'}",
             ]

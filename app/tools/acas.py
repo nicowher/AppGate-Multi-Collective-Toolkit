@@ -102,6 +102,31 @@ def _prompt_mode() -> str:
     return "unharden" if choice == "1" else "harden"
 
 
+# Harden markers that mean something on the box was changed back. With none of
+# them in the output the box was already hardened.
+HARDEN_CHANGE_MARKERS = (
+    "STEP_DROPIN_REMOVED",
+    "STEP_IPTABLES_RESTORED",
+    "STEP_BANNER_RESTORED",
+    "STEP_SUDOERS_RESTORED",
+    "STEP_SUDOERS_OK",
+    "STEP_SCAP_DIR_REMOVED",
+)
+
+
+def _already_hardened(text: str) -> bool:
+    """True when harden changed nothing: no change marker, every firewall family already restored or skipped.
+
+    `cz-config set nopasswd false` runs every time and cannot report whether it
+    changed anything, so it does not count. Word-matched, so STEP_SUDOERS_OK is
+    not found inside another marker.
+    """
+    words = {ln.split()[0] for ln in (text or "").splitlines() if ln.strip()}
+    if any(m in words for m in HARDEN_CHANGE_MARKERS):
+        return False
+    return "STEP_IPTABLES_ALREADY" in words or "STEP_IPTABLES_RESTORE_SKIP" in words
+
+
 def _summarize_output(text: str) -> str:
     """Short step list for the result line, so the operator sees what ran without the whole script output."""
     hits = []
@@ -110,6 +135,8 @@ def _summarize_output(text: str) -> str:
         "STEP_IPTABLES_SKIP",
         # Unharden found rules saved by an earlier run and did not overwrite them.
         "STEP_IPTABLES_SAVED_KEPT",
+        # Harden found no saved copy and no unharden ACCEPT: already hardened.
+        "STEP_IPTABLES_ALREADY",
         "STEP_SUDOERS_OK",
         "STEP_SUDOERS_DROPIN_OK",
         "STEP_SUDOERS_ALREADY",
@@ -118,6 +145,16 @@ def _summarize_output(text: str) -> str:
         "STEP_BANNER_ALREADY",
         "STEP_SCAP_DIR_OK",
         "STEP_BANNER_SKIP",
+        # Harden markers: what was put back, and what was already in place.
+        "STEP_DROPIN_REMOVED",
+        "STEP_CZCONFIG_NOPASSWD_FALSE",
+        "STEP_CZCONFIG_NOPASSWD_ALREADY",
+        "STEP_CZCONFIGD_RESTART_SKIP",
+        "STEP_IPTABLES_RESTORED",
+        "STEP_IPTABLES_RESTORE_SKIP",
+        "STEP_BANNER_RESTORED",
+        "STEP_SUDOERS_RESTORED",
+        "STEP_SCAP_DIR_REMOVED",
         "STEP_HARDEN_DONE",
         "STEP_UNHARDEN_DONE",
     ):
@@ -201,7 +238,20 @@ def _apply_live(confirmed: List[Target], collectives: list, mode: str) -> None:
         else:
             out = session.harden(target)
         target.status = STATUS_OK
-        print_result(target, "unhardened for the ACAS scan" if mode == "unharden" else "hardened again")
+        if mode == "unharden" and "STEP_IPTABLES_SAVED_KEPT" in out:
+            # A saved rule copy from an earlier unharden is still there, so the box
+            # was already unhardened. Say so: the operator otherwise reads the same
+            # "unhardened" line and cannot tell a rerun did nothing new.
+            target.detail = "already unhardened; saved firewall rules kept"
+            # print(f"DEBUG acas {target.label()}: already unhardened (saved rules kept)")
+            print_result(target, "already unhardened; saved firewall rules kept")
+        elif mode == "harden" and _already_hardened(out):
+            # Nothing was put back: say so, as unharden does for a rerun.
+            target.detail = "already hardened; nothing to restore"
+            # print(f"DEBUG acas {target.label()}: already hardened")
+            print_result(target, "already hardened; nothing to restore")
+        else:
+            print_result(target, "unhardened for the ACAS scan" if mode == "unharden" else "hardened again")
         if DEBUG:
             print(f"      {target.label()}: {_summarize_output(out)}")
             for ln in out.splitlines():

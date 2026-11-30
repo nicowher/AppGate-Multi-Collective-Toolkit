@@ -22,19 +22,26 @@ Harden:
   3. rm drop-in and ``ACAS_SCAP_HOME`` (unharden still creates that directory)
   4. restore the saved SSHBRUTE chain with iptables-restore --noflush: flush
      and re-add in one commit, so quoted rules work and a failure leaves the
-     chain as it was, not empty. A missing rules file deletes the unharden
-     ACCEPT and fails. Harden does not report success with that rule left in.
-  5. ``nohup systemctl restart cz-configd`` (foreground restart drops SSH)
+     chain as it was, not empty. A missing rules file with the unharden
+     ACCEPT still in the chain deletes that rule and fails; with no ACCEPT the
+     family is already hardened (``STEP_IPTABLES_ALREADY``) and harden goes on.
+  5. ``nohup systemctl restart cz-configd`` (foreground restart drops SSH);
+     the caller then waits up to ``ACAS_CZCONFIGD_WAIT`` for it to be active.
+     Skipped (``STEP_CZCONFIGD_RESTART_SKIP``) when no step changed anything,
+     including nopasswd already reading false.
 """
 import re
 import shlex
 import sys
+import time
 from typing import Sequence, Union
 
 from config import (
     ACAS_BANNER_FILE,
     ACAS_BANNER_TTY_GUARD,
+    ACAS_CZCONFIGD_POLL,
     ACAS_CZCONFIGD_UNIT,
+    ACAS_CZCONFIGD_WAIT,
     ACAS_IPTABLES_BINS,
     ACAS_IPTABLES_CHAIN,
     ACAS_SCAP_HOME,
@@ -57,6 +64,33 @@ def _quote_words(values: Sequence[str]) -> str:
     return " ".join(shlex.quote(v) for v in values if v)
 
 
+def _czconfigd_wait_command(wait: int, poll: int) -> str:
+    """One shell loop: read is-active every poll seconds until active, failed, or wait seconds.
+
+    It stops early on "failed" (waiting will not change that). inactive,
+    activating and deactivating mean the background restart is still under way.
+    The last state goes out on a CZCONFIGD_STATE line for _czconfigd_state.
+    is-active needs no root, so no password is written on this session.
+    """
+    unit = shlex.quote(ACAS_CZCONFIGD_UNIT)
+    loop = (
+        f't=0; s=unknown; while :; do s=$(systemctl is-active {unit} 2>/dev/null); '
+        f'case "$s" in active|failed) break;; esac; '
+        f'[ "$t" -ge {int(wait)} ] && break; sleep {int(poll)}; t=$((t+{int(poll)})); done; '
+        f'echo CZCONFIGD_STATE "$s"'
+    )
+    return "sh -c " + shlex.quote(loop)
+
+
+def _czconfigd_state(output: str) -> str:
+    """The state on the wait loop's CZCONFIGD_STATE line, or "" when absent (timeout or a dropped session)."""
+    for line in (output or "").splitlines():
+        parts = line.strip().split()
+        if parts and parts[0] == "CZCONFIGD_STATE":
+            return parts[1].lower() if len(parts) > 1 else ""
+    return ""
+
+
 class AcasPrep(SSHSession):
     """SSH for ACAS unharden / harden. Address order comes from Target.ssh_endpoints."""
 
@@ -66,21 +100,49 @@ class AcasPrep(SSHSession):
         return self._run_script(host, self._unharden_script())
 
     def harden(self, host: Union[str, Sequence[str]]) -> str:
-        """A background restart can fail after the script exits. Recheck on a new session."""
+        """Run the harden script, then wait for cz-configd to be running again.
+
+        The script restarts cz-configd in the background (a foreground restart
+        drops SSH) and exits at once, so the unit is still stopping or starting
+        when the script returns. A single is-active read then said "inactive"
+        on boxes that were fine a few seconds later. The wait runs as one loop
+        on the box over one new session: a login per poll would add to the
+        SSHBRUTE count on a box whose SSHBRUTE rules were just restored.
+        """
         # print(f"DEBUG acas: harden hosts={host!r}")
         text = self._run_script(host, self._harden_script())
-        unit = shlex.quote(ACAS_CZCONFIGD_UNIT)
-        status = self._with_ssh_endpoints(
+        if "STEP_CZCONFIGD_RESTART_SKIP" in text:
+            # Nothing changed, so cz-configd was not restarted: no wait, no second login.
+            if DEBUG:
+                print("      DEBUG acas: cz-configd not restarted (nothing changed); no wait", file=sys.stderr)
+            return text
+        # Clamped here too: config.py can be edited by hand, past menu C's 1-600 check.
+        wait = min(600, max(1, int(ACAS_CZCONFIGD_WAIT)))
+        poll = min(wait, max(1, int(ACAS_CZCONFIGD_POLL)))
+        # The loop can run one poll past the wait, so the read waits for that too.
+        began = time.monotonic()
+        out = self._with_ssh_endpoints(
             host,
-            lambda c: self._sudo(c, f"systemctl is-active {unit}", check=False),
+            lambda c: self._run(c, _czconfigd_wait_command(wait, poll), check=False, timeout=wait + poll + 15),
             error="could not recheck cz-configd",
             fresh=True,
         )
-        if (status or "").strip() != "active":
+        state = _czconfigd_state(out)
+        if DEBUG:
+            # State and time only (login included); no output from the box beyond the state word.
+            print(f"      DEBUG acas: cz-configd {state or 'unknown'} after {time.monotonic() - began:.1f} s "
+                  f"(wait up to {wait} s, poll {poll} s)", file=sys.stderr)
+        if state == "active":
+            return text
+        if state == "failed":
             raise ValueError(
-                f"cz-configd is not active after harden: {(status or '').strip()!r}"
+                "cz-configd failed after harden (systemctl is-active: failed); "
+                "check `systemctl status cz-configd` on the box"
             )
-        return text
+        raise ValueError(
+            f"cz-configd was not active {wait} s after harden (last state: {state or 'unknown'}); "
+            "check `systemctl status cz-configd` on the box"
+        )
 
     def _unharden_script(self) -> str:
         """Later steps can fail after sudoers is replaced. The exit trap restores that file. Rules go under /run so a local user cannot swap the file."""
@@ -238,11 +300,28 @@ echo STEP_UNHARDEN_DONE
         chain = shlex.quote(ACAS_IPTABLES_CHAIN)
         scap = shlex.quote(ACAS_SCAP_HOME)
         return f"""
+# changed=1 once any step puts something back. With nothing changed the
+# cz-configd restart is skipped: a hardened box gets no service bounce and no
+# second SSH login for the wait.
+changed=0
 echo STEP_SUDOERS_REMOVE
-rm -f {drop}
+# Named only when there was a drop-in to remove, so the caller can tell an
+# already-hardened box (nothing changed) from one that was put back.
+if [ -e {drop} ] || [ -L {drop} ]; then
+  rm -f {drop}
+  echo STEP_DROPIN_REMOVED
+  changed=1
+fi
 if command -v cz-config >/dev/null 2>&1; then
-  if cz-config set -j users/0/nopasswd false; then
+  # Read first: only a known "false" counts as unchanged. A cz-config without
+  # get, or any other answer, falls through to the set and counts as a change,
+  # so the restart still runs whenever it might be needed.
+  cur=$(cz-config get -j users/0/nopasswd </dev/null 2>/dev/null | tr -d ' "\\r\\n')
+  if [ "$cur" = "false" ]; then
+    echo STEP_CZCONFIG_NOPASSWD_ALREADY
+  elif cz-config set -j users/0/nopasswd false; then
     echo STEP_CZCONFIG_NOPASSWD_FALSE
+    changed=1
   else
     echo STEP_CZCONFIG_NOPASSWD_FAIL
     exit 1
@@ -260,10 +339,23 @@ for bin in iptables ip6tables; do
     echo STEP_IPTABLES_RESTORE_SKIP "$bin" no "$chain" chain
     continue
   fi
-  if [ -L "$ruledir" ] || [ -L "$rules" ] || [ ! -f "$rules" ]; then
+  if [ -L "$ruledir" ] || [ -L "$rules" ]; then
     "$bin" -D "$chain" -j ACCEPT 2>/dev/null || true
-    echo STEP_IPTABLES_RESTORE_FAIL "$bin" missing-rules
+    echo STEP_IPTABLES_RESTORE_FAIL "$bin" symlink
     exit 1
+  fi
+  if [ ! -f "$rules" ]; then
+    # No saved copy but the chain exists. A good harden deletes the copy after
+    # restoring, so with no unharden ACCEPT in the chain this family is already
+    # hardened: report it and go on. With the ACCEPT still there the real rules
+    # are lost: take the ACCEPT out (the chain must not stay open) and fail.
+    if "$bin" -w -C "$chain" -j ACCEPT >/dev/null 2>&1; then
+      "$bin" -w -D "$chain" -j ACCEPT 2>/dev/null || true
+      echo STEP_IPTABLES_RESTORE_FAIL "$bin" missing-rules
+      exit 1
+    fi
+    echo STEP_IPTABLES_ALREADY "$bin"
+    continue
   fi
   # iptables-restore reads the saved -S lines with their quoting intact (a
   # --comment "..." rule broke the old word-split loop). The flush and the
@@ -299,18 +391,21 @@ for bin in iptables ip6tables; do
   fi
   rm -f "$rules"
   echo STEP_IPTABLES_RESTORED "$bin"
+  changed=1
 done
 echo STEP_BANNER_RESTORE
 f={banner}
 if [ -f "${{f}}.pre-acas" ]; then
   mv "${{f}}.pre-acas" "$f"
   echo "STEP_BANNER_RESTORED $f"
+  changed=1
 fi
 SUDOERS={sudoers}
 if [ -f "${{SUDOERS}}.pre-acas" ]; then
   mv "${{SUDOERS}}.pre-acas" "$SUDOERS"
   chmod 440 "$SUDOERS"
   echo STEP_SUDOERS_RESTORED
+  changed=1
 else
   tmp="${{SUDOERS}}.acas.$$"
   awk -v b={mark_b} -v e={mark_e} -v line={user_q} '
@@ -320,10 +415,16 @@ else
     $0 == line {{ next }}
     {{ print }}
   ' "$SUDOERS" > "$tmp"
-  if visudo -cf "$tmp" >/dev/null 2>&1; then
+  # No ACAS lines to take out: leave the file untouched and say so. Without
+  # cmp the compare fails and the old rewrite path runs, which is also safe.
+  if cmp -s "$tmp" "$SUDOERS"; then
+    rm -f "$tmp"
+    echo STEP_SUDOERS_ALREADY
+  elif visudo -cf "$tmp" >/dev/null 2>&1; then
     mv "$tmp" "$SUDOERS"
     chmod 440 "$SUDOERS"
     echo STEP_SUDOERS_OK
+    changed=1
   else
     rm -f "$tmp"
     echo STEP_SUDOERS_FAIL visudo
@@ -331,9 +432,17 @@ else
   fi
 fi
 echo STEP_SCAP_DIR_REMOVE
-rm -rf {scap} || {{ echo STEP_SCAP_DIR_REMOVE_FAIL; exit 1; }}
-echo STEP_CZCONFIGD_RESTART
-nohup systemctl restart {unit} >/dev/null 2>&1 &
+if [ -e {scap} ] || [ -L {scap} ]; then
+  rm -rf {scap} || {{ echo STEP_SCAP_DIR_REMOVE_FAIL; exit 1; }}
+  echo STEP_SCAP_DIR_REMOVED
+  changed=1
+fi
+if [ "$changed" = 1 ]; then
+  echo STEP_CZCONFIGD_RESTART
+  nohup systemctl restart {unit} >/dev/null 2>&1 &
+else
+  echo STEP_CZCONFIGD_RESTART_SKIP
+fi
 echo STEP_HARDEN_DONE
 """
 

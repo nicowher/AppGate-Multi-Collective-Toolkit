@@ -342,6 +342,12 @@ SSH_AUTH_TIMEOUT = 8
 SSH_PRIME_TIMEOUT = 3
 # cz-configd restart (ACAS harden) can outlast a normal SSH command.
 ACAS_SSH_TIMEOUT = 60
+# Harden restarts cz-configd in the background and exits, so the service is
+# still stopping or starting when the script returns. The recheck polls it on
+# the box for up to this many seconds, every ACAS_CZCONFIGD_POLL seconds,
+# instead of reading it once and calling a box that is still starting failed.
+ACAS_CZCONFIGD_WAIT = 60
+ACAS_CZCONFIGD_POLL = 2
 # ACAS unharden is SSH overlay only (API would persist STIG-hostile state).
 ACAS_SUDOERS_DROPIN = "/etc/sudoers.d/cz-acas-scan"
 ACAS_SCAP_HOME = "/home/svc-acas"
@@ -414,6 +420,12 @@ STIG_PASSWORD_MIN_LEN = SNMP_MIN_PASSPHRASE_LEN_STIG
 CZ_PASSWORD_VERIFY_DELAY = 2
 NTP_CUSTOMIZATION_UNIT = "cz-customization.service"
 NTP_VERIFY_DELAY = 3
+# chrony may not have polled a new server within NTP_VERIFY_DELAY (Reach 0,
+# Stratum 0). The verify then checks again every NTP_VERIFY_INTERVAL seconds
+# on the same SSH session until it passes or NTP_VERIFY_TIMEOUT seconds have
+# passed since the restart. One check after a fixed wait made the result a race.
+NTP_VERIFY_TIMEOUT = 30
+NTP_VERIFY_INTERVAL = 3
 # 6.7 ntp.servers[].key: SHA256 values without this prefix get it prepended.
 NTP_KEY_HEX_PREFIX = "HEX:"
 # DISA: reject these NTP MAC algorithms when LAB_MODE=False. SHA256 and stronger are allowed.
