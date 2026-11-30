@@ -82,6 +82,49 @@ def _windows_write_sids() -> set:
     return {own, b"S-1-5-18", b"S-1-5-32-544"}
 
 
+def current_user_sid() -> str:
+    """This user's SID as text (Windows), for an owner-only ACL that names nobody else."""
+    others = {b"S-1-5-18", b"S-1-5-32-544"}
+    own = [sid for sid in _windows_write_sids() if sid not in others]
+    if not own:
+        raise FilePermError("Could not read the current user SID.")
+    return own[0].decode("ascii")
+
+
+def restrict_to_owner(path: str, *, directory: bool = False) -> None:
+    """Make a file or folder private: this user (plus SYSTEM and Administrators on Windows) only.
+
+    Used for files the toolkit writes that hold secrets (credentials.json, its
+    backups) or trust anchors (an imported CA), so require_private_file and
+    reject_loose accept them on the next run. POSIX: mode 600 (700 for a folder).
+    Windows: icacls by SID (names differ by language), inheritance removed so a
+    loose parent ACL is not copied in. Raises FilePermError when it cannot be set.
+    """
+    if os.name == "posix":
+        os.chmod(path, 0o700 if directory else 0o600)
+        return
+    import subprocess
+
+    icacls = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
+    grant = "(OI)(CI)F" if directory else "F"
+    sids = (current_user_sid(), "S-1-5-18", "S-1-5-32-544")
+    # /grant:r replaces only the named SIDs' entries, so explicit entries for
+    # anyone else (Python 3.14 adds OWNER RIGHTS to a new temp folder) would
+    # stay. /reset drops every explicit entry first; then inheritance is
+    # removed and only the three SIDs are granted.
+    grant_cmd = [icacls, path, "/inheritance:r"]
+    for sid in sids:
+        grant_cmd += ["/grant:r", f"*{sid}:{grant}"]
+    # print(f"DEBUG acl: restrict {path} directory={directory}")
+    for cmd in ([icacls, path, "/reset"], grant_cmd):
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise FilePermError(f"Could not restrict {path}: {exc}") from exc
+        if done.returncode != 0:
+            raise FilePermError(f"Could not restrict {path}: icacls exit {done.returncode}")
+
+
 def require_private_file(path: str) -> None:
     """Refuse a secrets file (credentials.json) that other users can read or write.
 

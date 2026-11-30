@@ -34,6 +34,7 @@ CODES: Dict[str, Tuple[str, str]] = {
     "E21": ("credentials.json cannot be read, or a value cannot be used", "Fix the file or the value named in the message."),
     "E22": ("config.py setting error", "Fix the setting named in the message in app/config.py."),
     "E23": ("Report or backup file could not be written", "Check free space and permissions on reports/."),
+    "E24": ("Menu S could not open or save credentials.json", "Fix or move aside the file named in the message, or reopen menu S if it changed on disk."),
 }
 
 

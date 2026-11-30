@@ -699,6 +699,23 @@ class SSHSession:
         except (OSError, TimeoutError, socket.timeout):
             return False
 
+    def check_login(self, host: Any) -> str:
+        """Log in once and run `id -un`; returns the remote user name (menu S test login).
+
+        No sudo and no change on the box. A wrong password fails without the
+        retry prompt (the operator is editing that password), so a test costs
+        one SSHBRUTE count per address tried, not a retry loop.
+        """
+        # print(f"DEBUG ssh test: {getattr(host, 'label', lambda: host)()}")
+        out = self._with_ssh_endpoints(
+            host,
+            lambda c: self._run(c, "id -un", check=False),
+            error="SSH test login failed",
+            prompt_password=False,
+            fresh=True,
+        )
+        return (out or "").strip()
+
     def _sudo(self, client: paramiko.SSHClient, command: str, check: bool = True) -> str:
         """Always writes the SSH password. The script path probes sudo -n first so a NOPASSWD window does not leave the password on stdin."""
         return self._run(client, f"sudo -S {command}", sudo=True, check=check)

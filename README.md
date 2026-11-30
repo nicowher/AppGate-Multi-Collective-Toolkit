@@ -16,6 +16,7 @@ This is **not** [sdpctl](https://github.com/appgate/sdpctl). Use sdpctl for back
 | **4** | Update cz SSH password — `openssl passwd -6` + `cz-config` + login verify |
 | **5** | NTP servers — find each box's SSH address, PUT `ntp.servers`, then restart cz-customization + chronyc verify |
 | **6** | Allowed sources — per type/slot (`ssh`/`spa`/`admin`/`https`/`ping`/`snmp`), exclude-self /32|/128 |
+| **S** | Set up credentials — create or edit `credentials.json` from the menu, with the tools' own checks and a test login |
 | **C** | Configure — edit `DEBUG`, `LAB_MODE`, SSH/walk timeouts in `config.py` |
 | **D** | Download deps — `pip download` into `app/vendor/wheels` (source tree only; hidden in the GitHub zip) |
 | **U** | Reinstall the pinned vendor set into `vendor/site` (source tree only; hidden in the GitHub zip) |
@@ -137,6 +138,17 @@ Every type has `ssh`, `spa`, `ping`, `snmp`. **`admin` only on `controller` and 
 Blank `nic` (or omit it) means **Any NIC**. The PUT omits `nic`; `"nic": ""` is HTTP 422. `allowed_sources` may be global or on a `collectives[]` row.
 
 PUT only that field, and only if `allowSources` already exists on the parent. Does not create `sshServer` / etc. **/32 and /128** matching **this** box’s IPs are dropped. **1) Add** per slot (**OK already set** if those rows are already there). **2) Replace** per slot (empty replace refused; backup `reports/replaced/`). Preview first. Replace always shows the full plan, then **y** then type **YES** (cannot be disabled). The plan is keyed by appliance id. Before PUT, **E20** if this computer’s outbound IP or an `ALLOW_SOURCES_PROTECTED` address would not match new **SSH** or **Admin/API / SPA/HTTPS**. A hostname is resolved on both address families. The lookup uses the SSH prime timeout and continues if it fails. A failed PUT restores earlier boxes from the in-memory pre-PUT copy and stops. If that restore fails, the tool names the boxes that stayed changed. Unexpected PUT diffs abort. Client Profile View still required on portals.
+
+## S) Set up credentials
+
+Creates `credentials.json`, or edits the existing one, without a text editor. Also in the release zip. When you pick a tool and there is no `credentials.json`, the menu offers S first; answer **n** to keep the old ask-as-you-go prompts.
+
+- **Layout:** **1) Global defaults**, **2) Collectives** (**1) View configured**, **2) Add**), **V) Review changes**, **S) Save**, **Q) Quit**. Global lists the SSH, API and SNMP fields, the new cz password for menu 4, `rouser`, then **NTP servers >** (hostname, key type from a list, key number, key) and **Allowed sources >** (appliance type, then only the slots that type has, then rows of address, netmask and NIC or Any). View shows a table of number, Controller FQDN, IP and the fields that collective overrides. Pick a number to edit its FQDN, IP and **Overrides >** (the same fields as Global, each shown as *inherits global* until set), install its **Controller CA file**, run **T) Test login**, or **D) Delete** it (type `delete` in full). **T** on the table tests every collective.
+- **Entering values:** Enter keeps the current value; type `clear` to empty it (on a collective that means *inherit global* again). Secrets are typed hidden and twice, and are only ever shown as *set*, *empty* or *changed*. Each value gets the check the tools apply at load, following the current `LAB_MODE` and `CNSA_STRICT`, and a one-line hint shows only the rule that applies (for example the SNMP passphrase minimum of 15, or 8 in `LAB_MODE`, and the STIG rules for the new cz password). A SHA384 NTP key is warned about when entered and checked against the Controller version at test login. `mibs` and `ssh_host_keys` are kept but not edited here.
+- **Test login:** an API login (and logout) plus an SSH login to the Controller that runs `id -un`, with the values in the editor, saved or not. It also lists the admin rights the tools need (see *API Admin Role*): View Appliance, View Site and View Client Profile are proven with one-item read-only GETs (403 = missing), and Edit Appliance is read from the privileges the Controller lists in the login reply (a scope limited to tags or IDs is noted). A right that cannot be checked shows `?` and does not fail the test; a missing one does (**E02**). Nothing is changed on the Controller. It uses the tools' own login code, so the CA file, `CNSA_STRICT` and host-key rules are the same, and an unknown host key is offered for saving as in a tool run. A wrong SSH password fails without the retry prompt.
+- **CA file:** **4) Controller CA file** on a collective shows whether `certs/` has the file login looks for, and copies an exported `.cer`/`.pem` there under that name after the same CA checks login applies (owner-only; an existing file is not replaced).
+- **Saving:** every change is listed first and needs a yes. If `credentials.json` changed on disk after menu S opened it, nothing is written (**E24**); reopen menu S. The old file is copied to `Old credentials/credentials-YYYY-MM-DD_HHMM.json`, named after its last change in local time, owner-only; the newest `CREDENTIALS_BACKUP_KEEP` (10) are kept and the folder is gitignored. The new file is written to a temporary file, made owner-only, checked like the tools check it, then swapped in. Old `admin_username` / `admin_password` keys are renamed to `api_*`. Unknown keys are kept. Saving with no collectives is allowed with a warning. The toolkit then exits: relaunch it.
+- A file that cannot be read (bad JSON, not one object) is not touched: **E24**, fix it or move it aside. **Q** or Ctrl+C with unsaved changes asks before discarding.
 
 ## C) Configure
 
@@ -292,6 +304,7 @@ Other knobs:
 
 | Variable | Meaning |
 | --- | --- |
+| `CREDENTIALS_BACKUP_DIR` / `CREDENTIALS_BACKUP_KEEP` | Menu S backup folder at the project root (`Old credentials`) and how many backups it keeps (10). Each backup holds every secret, so it is owner-only and gitignored. |
 | `CA_DIRNAME` | Folder of hand-placed Controller CA files. Default `certs`. Names: `AppGate_SDP_<host>_CA.cer`, `<host>.cer`, `<host>.pem`. DER is converted under `certs/.converted/` and removed when the process exits. |
 | `SSH_KNOWN_HOSTS` | Optional pin file. If unset, an accepted prompt is stored under `certs/known_hosts`. Strict mode does not load `~/.ssh/known_hosts`. Wildcard lines are refused. |
 | `SSH_PRIME_TIMEOUT` | Seconds each address gets to show its SSH host key during the address search, and the most a DNS lookup for an SSH name may wait (default 3; skips dead NICs and dead resolvers). Host keys for all boxes are read in parallel (`SSH_CONCURRENCY` at a time) with no login; within a box the addresses are still tried in order and the first that answers wins, so the connection count is unchanged. Each box is settled on the main thread as soon as its own read finishes (prompts and pins one at a time), and in menus 1, 2 and 4 its SSH work starts right away, so reachable boxes do not wait for an unreachable box to time out. Each address that fails is named with its reason (timed out, connection refused, connection reset, unreachable, no DNS, SSH handshake failed, SSH banner timed out, or a network error) on screen and in the report `detail`, and a later SSH step that fails uses the same words; when every address timed out, the toolkit suggests checking SSHBRUTE or a firewall from the console. |
@@ -352,6 +365,7 @@ Per-box errors skip that appliance and continue. The console line starts with th
 | **E21** | `credentials.json` cannot be read, other users can read or write it, or a value cannot be used | Permissions: allow only your user, Administrators and SYSTEM (`chmod 600`, or the `icacls` line in the message); the folder that holds the file must not be writable by other users either; with `LAB_MODE` on this is a warning. Otherwise: the file is not valid JSON in UTF-8 or UTF-16, or a value is true/false or a decimal instead of text, `mibs` holds a non-name, or an SNMP user or passphrase breaks the USM or walk rules. The message names the key and collective, never the value |
 | **E22** | `config.py` setting error | A bad `ALLOW_SOURCES_PROTECTED` entry, or a menu C save refused because a setting is assigned twice (`config.py` is not changed). Fix the named setting. |
 | **E23** | Report or backup file could not be written | Check free space and permissions on `reports/`. The run itself is not stopped. |
+| **E24** | Menu S could not open or save `credentials.json` | The file is not valid JSON or not one object (fix or move it aside), it changed on disk while menu S was open (reopen menu S), or the write failed (the old file is unchanged). |
 
 ## Troubleshooting
 
@@ -387,10 +401,11 @@ Per-box errors skip that appliance and continue. The console line starts with th
 | `MultiCollectiveToolkit-<OS>.*` | Starts `app/main.py` |
 | `app/main.py` | Menu only |
 | `app/config.py` | Algorithms, timeouts, `LAB_MODE` |
-| `app/tools/` | SNMP credentials, ACAS, walk, cz password, NTP, allowed sources, settings, deps |
+| `app/tools/` | SNMP credentials, ACAS, walk, cz password, NTP, allowed sources, credentials editor (menu S), settings, deps |
 | `app/api/` | Admin API HTTP client (SNMP, NTP, allowSources mixins) |
 | `app/ssh/` | SSH session, SNMP engine/USM, ACAS, cz password, NTP verify |
 | `app/core/` | Inventory, prompts, shared run steps and result lines (`run.py`), console layout (`ui.py`), error-code registry (`errors.py`), file permission checks for the CA files and `credentials.json` (`fileperm.py`), CA pin, hashgen, walk, utils |
 | `app/vendor/` | Offline wheels (not committed) |
 | `certs/` | Pinned Controller CAs (gitignored) |
+| `Old credentials/` | Menu S backups of `credentials.json` (owner-only, gitignored) |
 | `credentials.example.json` | Template. `controller.ssh` shows the `{address, netmask, nic}` shape; other slots are empty |

@@ -192,6 +192,48 @@ def _write_converted_pem(source: str, pem: str) -> str:
     return dest
 
 
+def install_ca_file(host: str, source: str) -> str:
+    """Copy an exported Controller CA into certs/ under the name login looks for. Returns the new path.
+
+    Menu S offers this so an operator does not have to learn the file naming.
+    The source is checked with the same rules login uses (a real CA, RSA 3072+
+    or P-384+, no private key, not MD5/SHA-1) before anything is written, so a
+    leaf or a key file is refused here instead of at the next login. The bytes
+    are copied unchanged (PEM or DER both work at login). An existing file for
+    this host is not overwritten.
+    """
+    from core.fileperm import restrict_to_owner
+
+    with open(source, "rb") as fh:
+        raw = fh.read(1024 * 1024)
+    if b"BEGIN CERTIFICATE" in raw:
+        _parse_pem(source, raw.decode("utf-8", errors="replace"))
+    else:
+        try:
+            from cryptography import x509
+            from cryptography.hazmat.primitives.serialization import Encoding
+        except ImportError as exc:
+            raise CaPinError(f"Cannot validate {source}. Install cryptography first.", fatal=True) from exc
+        try:
+            cert = x509.load_der_x509_certificate(raw)
+        except ValueError as exc:
+            raise CaPinError(f"{source} is not a PEM or DER certificate.", fatal=True) from exc
+        _require_ca(source, cert.public_bytes(Encoding.PEM).decode("ascii"))
+    dest = os.path.join(REPO_ROOT, CA_DIRNAME, f"AppGate_SDP_{_safe_host(host)}_CA.cer")
+    _ensure_dir(dest)  # creates certs/ (0700) from the file path
+    if os.path.exists(dest):
+        raise CaPinError(f"{dest} already exists. Remove it first to replace it.", fatal=True)
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, raw)
+    finally:
+        os.close(fd)
+    # Writers matter for a trust anchor: login refuses a CA file others can change.
+    restrict_to_owner(dest)
+    # print(f"DEBUG ca: installed {dest} from {source}")
+    return dest
+
+
 def release_converted_cas() -> None:
     """Drop converted PEMs when this process ends. They are not a second trust store."""
     while _converted_pems:

@@ -443,6 +443,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         self._appliance_match: Dict[str, str] = {}
         self._rollback: Dict[str, tuple] = {}
         self._logout_registered = False
+        # Set at login from the reply's user.privileges (None until then, or when not listed).
+        self.login_privileges: Optional[list] = None
         self.headers: Dict[str, str] = {
             "Accept": f"application/vnd.appgate.peer-v{self.api_version}+json",
             "Content-Type": "application/json",
@@ -813,6 +815,13 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     f"HTTP {response.status_code}."
                 )
             self.headers["Authorization"] = f"Bearer {token}"
+            # The admin's privileges, when the Controller lists them in the login
+            # reply (user.privileges). Menu S reads Edit rights from here: Edit
+            # cannot be probed without a real change. None when not listed.
+            user_info = data.get("user")
+            privs = user_info.get("privileges") if isinstance(user_info, dict) else None
+            self.login_privileges = privs if isinstance(privs, list) else None
+            # print(f"DEBUG login: privileges listed={self.login_privileges is not None} n={len(self.login_privileges or [])}")
             if not self._logout_registered:
                 atexit.register(self.logout)
                 self._logout_registered = True
@@ -955,6 +964,65 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             print(f"ERROR: Login failed (HTTP {response.status_code}): {msg}", file=sys.stderr)
 
         raise RuntimeError(f"Login failed (HTTP {response.status_code})")
+
+    # Rights the tools need (README "API Admin Role"): label, collection probed by a
+    # one-item read-only GET. Edit Appliance has no safe probe; it is read from
+    # the login reply instead.
+    RIGHTS_VIEW_PROBES = (
+        ("View Appliance", "/appliances"),
+        ("View Site", "/sites"),
+        ("View Client Profile", "/client-profiles"),
+    )
+
+    def check_rights(self) -> List[Dict[str, Any]]:
+        """Which of the tools' required admin rights this login has. Read-only; changes nothing.
+
+        Each entry: {"right", "ok" (True / False / None = could not tell), "note"}.
+        Views are proven with a one-item GET (403 = missing). Edit Appliance is
+        read from the privileges in the login reply (type Edit or All on target
+        Appliance or All); a scope limited to tags or IDs is noted, because it
+        may not cover every box. Client Profile View matters on portals only.
+        """
+        out: List[Dict[str, Any]] = []
+        for label, path in self.RIGHTS_VIEW_PROBES:
+            try:
+                response = _http().get(
+                    f"{self.base_url}{path}",
+                    headers=self.headers,
+                    params={"range": "0-0"},
+                    verify=self._verify(),
+                    timeout=API_TIMEOUT,
+                    allow_redirects=False,
+                )
+                code = response.status_code
+            except Exception as exc:  # noqa: BLE001 - one probe failing must not hide the others
+                out.append({"right": label, "ok": None, "note": f"could not check: {type(exc).__name__}"})
+                continue
+            # print(f"DEBUG rights: GET {path} -> {code}")
+            if code in (200, 206):
+                out.append({"right": label, "ok": True, "note": ""})
+            elif code == 403:
+                out.append({"right": label, "ok": False, "note": "missing (HTTP 403)"})
+            else:
+                out.append({"right": label, "ok": None, "note": f"could not check (HTTP {code})"})
+        privs = getattr(self, "login_privileges", None)
+        if privs is None:
+            out.append({"right": "Edit Appliance", "ok": None,
+                        "note": "the Controller did not list privileges at login; check the Admin Role"})
+            return out
+        edit = [
+            p for p in privs
+            if isinstance(p, dict)
+            and str(p.get("type") or "").lower() in ("edit", "all")
+            and str(p.get("target") or "").lower() in ("appliance", "all")
+        ]
+        if not edit:
+            out.append({"right": "Edit Appliance", "ok": False, "note": "missing from the Admin Role"})
+        else:
+            scoped = all(not (isinstance(p.get("scope"), dict) and p["scope"].get("all")) for p in edit)
+            out.append({"right": "Edit Appliance", "ok": True,
+                        "note": "scope limited to tags or IDs; make sure it covers every box" if scoped else ""})
+        return out
 
     def _paged_get(
         self, path: str, start: int = 0, seed: Optional[list] = None, ranged: bool = True

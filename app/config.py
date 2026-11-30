@@ -231,6 +231,10 @@ MENU_CHOICE_ALIASES = {
     "allowed": "6",
     "allowed-sources": "6",
     "allow-sources": "6",
+    "s": "s",
+    "setup": "s",
+    "setup-credentials": "s",
+    "edit-credentials": "s",
     "c": "c",
     "config": "c",
     "configure-settings": "c",
@@ -319,6 +323,11 @@ SNMP_WALK_OID = "1.3.6.1.2.1.1"
 SNMPWALK_PROBE_TIMEOUT = 4
 SNMPWALK_RETRIES = 1
 CREDENTIALS_FILENAME = "credentials.json"
+# Menu S copies the old credentials.json here before each save (project root,
+# owner-only, gitignored). Each copy holds every secret, so only the newest
+# CREDENTIALS_BACKUP_KEEP are kept.
+CREDENTIALS_BACKUP_DIR = "Old credentials"
+CREDENTIALS_BACKUP_KEEP = 10
 
 SNMP_PERSISTENT_CONF = "/var/lib/snmp/snmpd.conf"
 SNMP_PERSISTENT_CONF_ALT = "/var/net-snmp/snmpd.conf"

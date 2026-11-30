@@ -1,7 +1,7 @@
 """AppGate Multi-Collective Toolkit — CLI menu.
 
 OS launchers only run this file so menu/args stay in one place (not duplicated
-in .bat/.sh). ``cli()`` shows the menu or dispatches 1/2/3/4/5/c/d/u/q.
+in .bat/.sh). ``cli()`` shows the menu or dispatches 1-6/s/c/d/u/q.
 
 Why a menu here, not in each launcher: Windows .bat, Linux .sh, and macOS
 .command stay thin wrappers. HaltError from a tool returns to this menu
@@ -44,6 +44,11 @@ _STDIN_WAIT_NAMES = frozenset(
         "readline",
         "read",
         "getpass",
+        # The real getpass function names (getpass.getpass is one of these),
+        # so Ctrl+C at a hidden prompt is treated as a prompt Ctrl+C too.
+        "win_getpass",
+        "unix_getpass",
+        "fallback_getpass",
         "prompt_until_valid",
         "_require",
         "_ask_cancel_job",
@@ -86,11 +91,11 @@ def _sigint_confirm_cancel(signum, frame) -> None:
 
 def _menu_select_hint() -> str:
     """A release zip has no D/U menu, so the hint must not offer it."""
-    return "1, 2, 3, 4, 5, 6, C, or Q" if IS_RELEASE else "1, 2, 3, 4, 5, 6, C, D, U, or Q"
+    return "1, 2, 3, 4, 5, 6, S, C, or Q" if IS_RELEASE else "1, 2, 3, 4, 5, 6, S, C, D, U, or Q"
 
 
 def _normalize_menu_choice(raw: str) -> str:
-    """Map user/argv token to 1|2|3|4|5|6|c|d|u|q (empty if unknown)."""
+    """Map user/argv token to 1|2|3|4|5|6|s|c|d|u|q (empty if unknown)."""
     choice = MENU_CHOICE_ALIASES.get((raw or "").strip().lower(), "")
     if IS_RELEASE and choice in ("d", "u"):
         return ""
@@ -109,6 +114,7 @@ def _prompt_menu_choice() -> str:
     print(f"  {step('4)')} Update cz SSH password")
     print(f"  {step('5)')} NTP servers           {dim('(Controller API)')}")
     print(f"  {step('6)')} Allowed sources       {dim('(who can reach this box)')}")
+    print(f"  {step('S)')} Set up credentials    {dim('(edit credentials.json)')}")
     print(f"  {step('C)')} Configure             {dim('(DEBUG, LAB_MODE, timeouts)')}")
     if not IS_RELEASE:
         print(f"  {step('D)')} Download deps         {dim('(prefetch vendor wheels)')}")
@@ -149,6 +155,11 @@ def _dispatch_tool(choice: str) -> int:
         from tools.allowed_sources import main as allow_main
         allow_main()
         return 0
+    if choice == "s":
+        # Like menu C: 0 after a save (the toolkit exits so the next launch reads
+        # the new file), -1 when nothing was saved (back to the menu).
+        from tools.credentials_editor import main as editor_main
+        return 0 if editor_main() else -1
     if choice == "c":
         from tools.settings import main as settings_main
         return 0 if settings_main() else -1
@@ -258,7 +269,7 @@ def cli(argv: Optional[List[str]] = None) -> None:
     """Entry for OS launchers.
 
     No args  → interactive menu (return to menu after each tool).
-    First arg 1|2|3|4|5|c|d|u|walk|acas|ntp|deps → run that tool once; remaining args go to Python.
+    First arg 1-6|s|c|d|u|walk|acas|ntp|setup|deps → run that tool once; remaining args go to Python.
 
     Closed input (Ctrl+D, Ctrl+Z then Enter on Windows, or an empty pipe) ends the
     toolkit with a message. No later prompt can be answered, so it is a cancel, and
@@ -276,6 +287,26 @@ def cli(argv: Optional[List[str]] = None) -> None:
         # print("DEBUG cli: EOF on stdin")
         print("\nInput closed. Stopping; nothing further was applied.", file=sys.stderr)
         sys.exit(1)
+
+
+def _offer_setup(choice: str) -> str:
+    """No credentials.json yet: offer menu S before a tool. Returns "s" on yes, else the tool choice.
+
+    Answering no keeps the old behaviour (the tool asks for each value as it
+    goes), so nothing is forced on an operator who prefers that.
+    """
+    from config import CREDENTIALS_FILENAME
+
+    path = os.path.join(os.path.dirname(_APP_DIR), CREDENTIALS_FILENAME)
+    if os.path.isfile(path):
+        return choice
+    try:
+        answer = input(f"      No {CREDENTIALS_FILENAME} yet. Set one up now in menu S? [Y/n]: ").strip().lower()
+    except KeyboardInterrupt:
+        print()
+        return choice
+    # print(f"DEBUG cli: offer setup answer={answer!r}")
+    return choice if answer in NO_ANSWERS else "s"
 
 
 def _cli(argv: Optional[List[str]] = None) -> None:
@@ -302,6 +333,8 @@ def _cli(argv: Optional[List[str]] = None) -> None:
             continue
         if choice == "q":
             return
+        if not noninteractive and choice in ("1", "2", "3", "4", "5", "6"):
+            choice = _offer_setup(choice)
         if not choice:
             print(f"Invalid choice. Use {_menu_select_hint()}.", file=sys.stderr)
             if noninteractive:
@@ -322,7 +355,7 @@ def _cli(argv: Optional[List[str]] = None) -> None:
             code = -2
             while code == -2:
                 code = _run_selected_tool(choice, rest)
-        if choice == "c":
+        if choice in ("c", "s"):
             if noninteractive:
                 sys.exit(0 if code < 0 else code)
             if code == 0:
