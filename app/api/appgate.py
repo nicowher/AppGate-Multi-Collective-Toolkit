@@ -47,7 +47,6 @@ from config import (
     APPLIANCE_LIST_MAX,
     APPLIANCE_LIST_PAGE,
     APPLIANCE_STATUS_PATH,
-    ALLOW_SOURCES_SLOT_PARENT,
     insecure_api_enabled,
 )
 import copy
@@ -252,9 +251,6 @@ if insecure_api_enabled():
     _disable_tls_verify()
 
 
-ALLOW_SOURCES_PARENTS = tuple(sorted(set(ALLOW_SOURCES_SLOT_PARENT.values())))
-
-
 def _copy_saved_path(src: Dict[str, Any], dest: Dict[str, Any], path: str) -> None:
     """Copy one saved slice onto the fresh GET. A missing saved field is removed."""
     parts = path.split(".")
@@ -273,6 +269,22 @@ def _copy_saved_path(src: Dict[str, Any], dest: Dict[str, Any], path: str) -> No
         cur_d[leaf] = copy.deepcopy(cur_s[leaf])
     elif isinstance(cur_d, dict):
         cur_d.pop(leaf, None)
+
+
+def _range_total(body_range: str) -> Optional[int]:
+    """The total count from a collection's JSON range ("0-49/123" -> 123), or None when absent or not a number.
+
+    One parser for both paging paths (the first appliance page and the paging
+    loop), so a change to how pages are counted is made once.
+    """
+    text = str(body_range or "")
+    if "/" not in text:
+        return None
+    try:
+        return int(text.rsplit("/", 1)[-1])
+    except ValueError:
+        # print(f"DEBUG paging: unreadable range total {text[:40]!r}")
+        return None
 
 
 def _status_lacks_details(items: Any) -> bool:
@@ -1000,12 +1012,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             items.extend(chunk)
             if len(items) >= APPLIANCE_LIST_MAX:
                 return items[:APPLIANCE_LIST_MAX]
-            total = None
-            if "/" in body_range:
-                try:
-                    total = int(body_range.rsplit("/", 1)[-1])
-                except ValueError:
-                    total = None
+            total = _range_total(body_range)
             if total is not None:
                 if len(items) >= total:
                     break
@@ -1039,15 +1046,10 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         chunk = payload.get("data")
         if not isinstance(chunk, list):
             chunk = []
-        body_range = str(payload.get("range") or "")
-        if "/" in body_range:
-            try:
-                total = int(body_range.rsplit("/", 1)[-1])
-            except ValueError:
-                total = 0
-            if total > len(chunk):
-                # print(f"DEBUG appliances: first page n={len(chunk)} total={total}")
-                return self._paged_get("/appliances", start=len(chunk), seed=chunk)
+        total = _range_total(payload.get("range"))
+        if total is not None and total > len(chunk):
+            # print(f"DEBUG appliances: first page n={len(chunk)} total={total}")
+            return self._paged_get("/appliances", start=len(chunk), seed=chunk)
         return chunk
 
     def get_appliance_status(self) -> Dict[str, Dict[str, Any]]:

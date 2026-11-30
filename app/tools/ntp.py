@@ -4,9 +4,10 @@
   2/4  inventory / exclude
   3/4  find each box's SSH address (no password), then PUT appliance.ntp.servers
        (GUI/cz-configd; survives reboot). A box with no SSH address is not changed.
-  4/4  SSH restart cz-customization.service (no REST for that), then chronyc ntpdata
+  4/4  per box, in parallel: SSH restart cz-customization.service (no REST for that),
+       wait, chronyc ntpdata, then remove the key from the appliance document
 
-SHA256 keys get HEX: if missing. Reports never store the NTP key.
+SHA256, SHA384 and SHA512 keys get HEX: if missing. Reports never store the NTP key.
 """
 import os
 import re
@@ -23,7 +24,7 @@ from typing import List
 from config import (
     DEBUG,
     NTP_CUSTOMIZATION_UNIT,
-    NTP_KEY_TYPE_MAP,
+    SSH_CONCURRENCY,
     SSH_LOG_PREVIEW,
     NTP_VERIFY_DELAY,
     WRITE_RUN_REPORT,
@@ -40,6 +41,7 @@ from core.prompts import (
     prepare_collectives,
 )
 from core.utils import (
+    canonical_ntp_key_type,
     run_tool,
     begin_replaced_run,
     halt,
@@ -60,7 +62,7 @@ from core.run import (
     ssh_failure_reason,
     select_appliances,
 )
-from ssh.client import prime_target_host_keys, ssh_password_for
+from ssh.client import prime_target_host_keys, run_ssh_batch, ssh_password_for
 from ssh.ntp import NtpSsh
 
 
@@ -166,12 +168,6 @@ def _ntpdata_ok(output: str, servers: list) -> bool:
     return True
 
 
-def _canonical_key_type(raw) -> str:
-    """The spelling the Controller stores (SHA512) for any accepted spelling (sha-512, SHA2 -> SHA256)."""
-    text = str(raw or "").strip()
-    return NTP_KEY_TYPE_MAP.get(text.replace("-", "").upper(), text)
-
-
 def _already_set(client, target: Target, servers: list, overwrite: bool) -> bool:
     """True when Add would change nothing on this box (same hostnames, key type, key number, key present).
 
@@ -198,7 +194,7 @@ def _already_set(client, target: Target, servers: list, overwrite: bool) -> bool
         desired_rows.append(
             {
                 "hostname": host,
-                "keyType": _canonical_key_type(s.get("keyType")),
+                "keyType": canonical_ntp_key_type(s.get("keyType")),
                 "keyNo": "" if key_no in ("", None) else str(key_no),
                 "has_key": bool(s.get("key")),
             }
@@ -283,51 +279,66 @@ def _push_live(selected: List[Target], clients: ClientMap, collectives: list, *,
 
 
 def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: list) -> None:
-    """Step 4 live: restart the NTP apply service, wait, then verify chrony and strip the key.
+    """Step 4 live: per box, restart the NTP apply service, wait, verify chrony, then strip the key.
 
-    The restart reuses the address pinned before step 3. A restart failure keeps
-    the PUT (it is not rolled back) and says so, so the operator reruns menu 5.
+    Each box is one job in the shared SSH batch (SSH_CONCURRENCY at a time),
+    like the other menus: before, boxes went one at a time in two loops, so
+    the step grew with every box, and it missed the batch's grouped output,
+    wrong-password retry and Ctrl+C handling (boxes already started are named
+    and finish). The restart reuses the address pinned before step 3. A restart
+    failure keeps the PUT (it is not rolled back) and says so, so the operator
+    reruns menu 5.
     """
-    step_banner("[4/4]", "Apply and verify NTP on each box over SSH", boxes(len(live)))
+    step_banner(
+        "[4/4]",
+        "Apply and verify NTP on each box over SSH",
+        f"{boxes(len(live))}, up to {SSH_CONCURRENCY} at a time",
+    )
     if not live:
         return
-    for target in live:
+
+    def _one(target: Target) -> None:
+        """One box: restart, wait NTP_VERIFY_DELAY, check chronyc ntpdata, then remove the key from the API copy."""
         col = collective_for_target(target, collectives)
+        servers = col.get("ntp_servers") or []
+        session = NtpSsh(col["ssh_username"], ssh_password_for(target, col))
         try:
-            NtpSsh(col["ssh_username"], ssh_password_for(target, col)).restart_customization(target)
-            if DEBUG:
-                print(f"      DEBUG {target.label()}: restarted {NTP_CUSTOMIZATION_UNIT}", file=sys.stderr)
+            session.restart_customization(target)
         except Exception as exc:
+            if "(auth)" in str(exc).lower():
+                # Let the batch offer the password retry; the PUT stays either way.
+                raise
             _fail(target, f"customization restart: {exc}", code="E17")
             target.error += " The NTP change is saved on the Controller but not applied; run menu 5 again on this box."
             print(f"      {target.label()}: NTP change kept on the Controller, not applied on the box.", file=sys.stderr)
-    time.sleep(NTP_VERIFY_DELAY)
-    for target in live:
-        if target.status != STATUS_OK:
-            continue
-        col = collective_for_target(target, collectives)
-        servers = col.get("ntp_servers") or []
+            return
+        if DEBUG:
+            print(f"      DEBUG {target.label()}: restarted {NTP_CUSTOMIZATION_UNIT}", file=sys.stderr)
+        time.sleep(NTP_VERIFY_DELAY)
         try:
-            out = NtpSsh(col["ssh_username"], ssh_password_for(target, col)).ntpdata(target, servers)
-            if DEBUG:
-                print(f"      DEBUG ntpdata {target.label()}: {out[:SSH_LOG_PREVIEW]!r}", file=sys.stderr)
-                _ntpdata_debug(target.label(), out, servers)
-            if _ntpdata_ok(out, servers):
-                try:
-                    client = clients.get(int(target.collective))
-                    if client is not None:
-                        client.strip_ntp_keys(target.appliance_id)
-                except Exception as exc:
-                    _fail(target, f"NTP verified but the key is still on the appliance: {exc}", code="E11")
-                else:
-                    # One line for the box: applied, verified, and the key taken off the API copy.
-                    print_result(target, "NTP applied and verified; key removed from the appliance document")
-            else:
-                preview = " | ".join(ln.strip() for ln in (out or "").splitlines() if ln.strip())[:SSH_LOG_PREVIEW]
-                print(f"      {target.label()}: chronyc: {preview or '(empty)'}", file=sys.stderr)
-                _fail(target, "chronyc ntpdata did not show configured server", code="E17")
+            out = session.ntpdata(target, servers)
         except Exception as exc:
-            _fail(target, f"chronyc ntpdata: {exc}", code="E17")
+            raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
+        if DEBUG:
+            print(f"      DEBUG ntpdata {target.label()}: {out[:SSH_LOG_PREVIEW]!r}", file=sys.stderr)
+            _ntpdata_debug(target.label(), out, servers)
+        if not _ntpdata_ok(out, servers):
+            preview = " | ".join(ln.strip() for ln in (out or "").splitlines() if ln.strip())[:SSH_LOG_PREVIEW]
+            print(f"      {target.label()}: chronyc: {preview or '(empty)'}", file=sys.stderr)
+            _fail(target, "chronyc ntpdata did not show configured server", code="E17")
+            return
+        try:
+            client = clients.get(int(target.collective))
+            if client is not None:
+                client.strip_ntp_keys(target.appliance_id)
+        except Exception as exc:
+            _fail(target, f"NTP verified but the key is still on the appliance: {exc}", code="E11")
+            return
+        # One line for the box: applied, verified, and the key taken off the API copy.
+        print_result(target, "NTP applied and verified; key removed from the appliance document")
+
+    # print(f"DEBUG ntp step4: boxes={[t.label() for t in live]}")
+    run_ssh_batch(live, _one, SSH_CONCURRENCY, lambda t, e: _fail(t, str(e), code="E17"))
 
 
 def _apply(

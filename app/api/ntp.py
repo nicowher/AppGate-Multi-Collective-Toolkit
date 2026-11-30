@@ -11,10 +11,9 @@ from config import (
     NTP_HEX_KEY_TYPES,
     NTP_KEY_HEX_PREFIX,
     NTP_SHA384_MIN_PEER,
-    NTP_KEY_TYPE_MAP,
     NTP_WEAK_KEY_TYPES,
 )
-from core.utils import ntp_key_error, write_replaced_snapshot
+from core.utils import canonical_ntp_key_type, ntp_key_error, write_replaced_snapshot
 
 
 def _cnsa_strict() -> bool:
@@ -48,9 +47,8 @@ class NtpMixin:
         if problem:
             raise ValueError(problem)
         if key_type:
-            compact = key_type.replace("-", "").upper()
-            mapped = NTP_KEY_TYPE_MAP.get(compact, key_type)
-            if str(mapped).upper() in NTP_WEAK_KEY_TYPES:
+            mapped = canonical_ntp_key_type(key_type)
+            if mapped in NTP_WEAK_KEY_TYPES:
                 # Only reached in LAB_MODE: ntp_key_error refuses these otherwise.
                 print(f"      WARNING: NTP keyType {mapped} is not DISA/CNSA (use SHA512 or SHA384). hostname={host}", file=sys.stderr)
             elif mapped == "SHA256" and _cnsa_strict():
@@ -63,9 +61,8 @@ class NtpMixin:
             except (TypeError, ValueError):
                 out["keyNo"] = key_no
         if key:
-            compact = (out.get("keyType") or key_type).replace("-", "").upper()
             prefix = NTP_KEY_HEX_PREFIX
-            if NTP_KEY_TYPE_MAP.get(compact, compact) in NTP_HEX_KEY_TYPES and not key.upper().startswith(prefix.upper()):
+            if canonical_ntp_key_type(out.get("keyType") or key_type) in NTP_HEX_KEY_TYPES and not key.upper().startswith(prefix.upper()):
                 key = prefix + key
             out["key"] = key
         return out
@@ -138,8 +135,7 @@ class NtpMixin:
     ) -> List[Dict[str, Any]]:
         """PUT appliance.ntp so cz-configd applies (survives reboot)."""
         for s in servers:
-            kt = str((s or {}).get("keyType") or "").replace("-", "").upper()
-            if NTP_KEY_TYPE_MAP.get(kt) == "SHA384" and _peer_major(self) < NTP_SHA384_MIN_PEER:
+            if canonical_ntp_key_type((s or {}).get("keyType")) == "SHA384" and _peer_major(self) < NTP_SHA384_MIN_PEER:
                 # The v24 API has no SHA384 NTP key type; the Controller would refuse the PUT.
                 raise ValueError(
                     f"NTP keyType SHA384 for {s.get('hostname')} needs a v{NTP_SHA384_MIN_PEER} Controller "
@@ -179,8 +175,8 @@ class NtpMixin:
             if not isinstance(row, dict):
                 continue
             raw = str(row.get("keyType") or "").strip()
-            compact = raw.replace("-", "").upper()
-            if compact in NTP_WEAK_KEY_TYPES:
+            # Rows kept from the appliance too: "SHA" there is SHA-1 and is refused like SHA1.
+            if canonical_ntp_key_type(raw) in NTP_WEAK_KEY_TYPES:
                 raise ValueError(f"NTP keyType {raw} is not allowed")
         appliance.pop("ntpServers", None)
         appliance.pop("ntpServer", None)

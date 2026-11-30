@@ -317,6 +317,20 @@ def is_valid_host(value: str) -> bool:
         return bool(_FQDN_RE.fullmatch(text))
 
 
+def canonical_ntp_key_type(raw: Any) -> str:
+    """The spelling AppGate stores for an NTP keyType (sha-512 -> SHA512, SHA2 -> SHA256, SHA -> SHA1).
+
+    The one normalizer for every NTP key check: load, prompt, PUT, the
+    already-set test and the merge check. Six copies used to exist, and the
+    one that skipped it made an already-set row look changed. An unknown type
+    comes back stripped but unchanged, so the caller can refuse it by name.
+    """
+    import config as _config
+
+    text = str(raw or "").strip()
+    return _config.NTP_KEY_TYPE_MAP.get(text.replace("-", "").upper(), text)
+
+
 def ntp_key_error(host: str, key_type: str, key_no: str, key: str) -> str:
     """Why one NTP row's key settings would be refused, or "" when they are fine.
 
@@ -336,9 +350,8 @@ def ntp_key_error(host: str, key_type: str, key_no: str, key: str) -> str:
     lab = bool(getattr(_config, "LAB_MODE", False))
     key_type = (key_type or "").strip()
     if key_type:
-        compact = key_type.replace("-", "").upper()
-        mapped = _config.NTP_KEY_TYPE_MAP.get(compact)
-        if mapped is None:
+        mapped = canonical_ntp_key_type(key_type)
+        if mapped not in set(_config.NTP_KEY_TYPE_MAP.values()):
             return f"NTP keyType {key_type!r} for {host} is not a known type (use SHA512, SHA384 or SHA256)"
         if str(mapped).upper() in _config.NTP_WEAK_KEY_TYPES and not lab:
             return f"NTP keyType {mapped} for {host} is not allowed (DISA/CNSA: use SHA512 or SHA384)"
