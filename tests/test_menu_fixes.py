@@ -243,5 +243,356 @@ class FirstRunTests(unittest.TestCase):
             self.assertEqual(calls, ["c"])
 
 
+class SkippedBoxTests(unittest.TestCase):
+    """Boxes skipped for health are shown, can be included, and keep menu 4 from recording a password they lack."""
+
+    def test_menu4_collective_with_skipped_box_is_partial(self) -> None:
+        """A collective whose only other box was skipped (warning) keeps its old password and names that box."""
+        from tools import cz_password as cz
+
+        folder = tempfile.mkdtemp()
+        try:
+            path = os.path.join(folder, "credentials.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"ssh_password": "old", "collectives": [{"fqdn": "a.example"}]}, fh)
+            cols = [{"index": "1", "fqdn": "a.example", "ssh_password_new": "NEW"}]
+            done = _box(1, "a1", STATUS_OK)
+            skipped = _box(1, "a2", "pending")
+            skipped.skip_reason = "not healthy (warning)"
+            err = io.StringIO()
+            with mock.patch.object(cz, "CREDENTIALS_PATH", path), mock.patch("sys.stderr", err):
+                cz._save_passwords({}, cols, [done], [done, skipped])
+            with open(path, encoding="utf-8") as fh:
+                self.assertNotIn("ssh_password", json.load(fh)["collectives"][0])
+            self.assertIn("not healthy (warning)", err.getvalue())
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_select_shows_and_includes_skipped(self) -> None:
+        """The skipped box is listed; S1 plus a yes adds it; it then counts in inventory_out too."""
+        from core import run
+
+        ok_box = Target(appliance_id="g1", hostname="gw", ssh_fqdn="gw.example", collective=1)
+        warn_box = Target(appliance_id="c1", hostname="ctrl", ssh_fqdn="ctrl.example", collective=1,
+                          health="warning", skip_reason="not healthy (warning)")
+
+        class _Client:
+            """Returns one selectable and one skipped box."""
+            fallback_ip = ""
+            fqdn = "ctrl.example"
+
+            def list_targets(self, collective, fallback_ip, collective_fqdn, skipped_out=None):
+                """Mimic the Controller list."""
+                skipped_out.append(warn_box)
+                return [ok_box]
+
+        inventory = []
+        out = io.StringIO()
+        with mock.patch("builtins.input", side_effect=["", "S1", "y"]), mock.patch("sys.stdout", out),                 mock.patch("sys.stderr", io.StringIO()):
+            picked = run.select_appliances({1: _Client()}, step="[2/3]", inventory_out=inventory)
+        self.assertEqual([t.appliance_id for t in picked], ["g1", "c1"])
+        self.assertEqual(warn_box.skip_reason, "")
+        self.assertEqual({t.appliance_id for t in inventory}, {"g1", "c1"})
+        self.assertIn("Skipped for health", out.getvalue())
+
+    def test_skipped_default_is_none(self) -> None:
+        """Enter, a bad token or a No include nothing."""
+        from core import run
+
+        box = Target(appliance_id="c1", hostname="ctrl", collective=1, health="warning",
+                     skip_reason="not healthy (warning)")
+        for answers in (["",], ["S9"], ["S1", "n"]):
+            with mock.patch("builtins.input", side_effect=answers), mock.patch("sys.stdout", io.StringIO()),                     mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(run._offer_skipped([box]), [])
+
+
+class ReviewNonListSlotTests(unittest.TestCase):
+    """A malformed allowed-sources slot is reported, not a crash."""
+
+    def test_true_slot(self) -> None:
+        """"ssh": true gives one line and no exception."""
+        lines = ce.describe_changes({}, {"allowed_sources": {"all": {"ssh": True}}})
+        self.assertIn("    all > ssh: not a list (bool); edit or delete it", lines)
+
+
+class SamePasswordRunTests(unittest.TestCase):
+    """Menu 4 with ssh_password == ssh_password_new: boxes on it are skipped, a rejecting box is fixed after the prompt."""
+
+    def _run(self, boxes, box_passwords, typed, col_pw="Target-Pass-12345!", new_pw="Target-Pass-12345!"):
+        """Run menu 4's live step on fake boxes; box_passwords maps appliance id -> the password the box has."""
+        from tools import cz_password as cz
+        import ssh.client as sc
+
+        changed = []
+
+        class _FakeCz:
+            """Stands in for SSH: logs in only with the box's current password."""
+
+            def __init__(self, user, password):
+                self.password = password
+
+            def check_login(self, target, error="x"):
+                if box_passwords[target.appliance_id] != self.password:
+                    raise ValueError(f"{error} (auth) ({target.appliance_id})")
+                return "cz"
+
+            def set_password(self, target, new):
+                if box_passwords[target.appliance_id] != self.password:
+                    raise ValueError(f"cz password change failed (auth) ({target.appliance_id})")
+                box_passwords[target.appliance_id] = new
+                changed.append(target.appliance_id)
+                return "STEP_DONE"
+
+            def verify_login(self, target):
+                return box_passwords[target.appliance_id] == self.password
+
+        cols = [{"index": "1", "fqdn": "a.example", "ssh_username": "cz",
+                 "ssh_password": col_pw, "ssh_password_new": new_pw}]
+        with mock.patch.object(cz, "CzPassword", _FakeCz),                 mock.patch.object(cz, "iter_primed_targets", lambda t, c: iter(t)),                 mock.patch.object(cz, "CZ_PASSWORD_VERIFY_DELAY", 0),                 mock.patch.object(sc, "prompt_retry_ssh_password", side_effect=typed),                 mock.patch.object(sc, "_auth_retry_allowed", lambda: True),                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            cz._apply_live(boxes, cols)
+        return changed
+
+    def test_same_password_skips_and_fixes_stragglers(self) -> None:
+        """b1 already has it (no change); b2 rejects it, the typed password logs in and the new one is set."""
+        b1 = _box(1, "b1", "pending")
+        b2 = _box(1, "b2", "pending")
+        pw = {"b1": "Target-Pass-12345!", "b2": "Old-Pass-0000!"}
+        changed = self._run([b1, b2], pw, typed=["Old-Pass-0000!"])
+        self.assertEqual(changed, ["b2"])
+        self.assertEqual((b1.status, b2.status), (STATUS_OK, STATUS_OK))
+        self.assertEqual(pw, {"b1": "Target-Pass-12345!", "b2": "Target-Pass-12345!"})
+
+    def test_wrong_typed_password_fails_that_box_only(self) -> None:
+        """A wrong answer at the prompt leaves that box failed and unchanged; the other box is still fine."""
+        b1 = _box(1, "b1", "pending")
+        b2 = _box(1, "b2", "pending")
+        pw = {"b1": "Target-Pass-12345!", "b2": "Old-Pass-0000!"}
+        changed = self._run([b1, b2], pw, typed=["Wrong-Guess-111!"])
+        self.assertEqual(changed, [])
+        self.assertEqual((b1.status, b2.status), (STATUS_OK, STATUS_FAILED))
+
+    def test_normal_rotation_unchanged(self) -> None:
+        """A new password different from the current one is set on every box, as before."""
+        b1 = _box(1, "b1", "pending")
+        pw = {"b1": "Old-Pass-0000!"}
+        changed = self._run([b1], pw, typed=[], col_pw="Old-Pass-0000!", new_pw="New-Pass-99999!")
+        self.assertEqual(changed, ["b1"])
+        self.assertEqual(b1.status, STATUS_OK)
+
+
+class NtpKeyLineTests(unittest.TestCase):
+    """Menu 5 step 4: pull, restart, confirm the customization's keyed line, then require authenticated sync."""
+
+    LINE = "server 192.0.2.99 key 99 iburst maxpoll 10 version 4"
+    SYNCED = ("Remote address  : 192.0.2.99\nLeap status     : Normal\nStratum         : 3\n"
+              "Authenticated   : {auth}\nTotal TX        : 4\nTotal RX        : 4\nTotal valid RX  : 4\n")
+
+    def test_has_key_line(self) -> None:
+        """The live line matches; a line without the key, another key number or no version 4 does not."""
+        from tools import ntp
+
+        self.assertTrue(ntp._has_key_line(self.LINE, "192.0.2.99", "99"))
+        self.assertFalse(ntp._has_key_line("server 192.0.2.99 iburst", "192.0.2.99", "99"))
+        self.assertFalse(ntp._has_key_line(self.LINE, "192.0.2.99", "7"))
+        self.assertFalse(ntp._has_key_line("server 192.0.2.99 key 99 iburst", "192.0.2.99", "99"))
+
+    def _run(self, conf_seq, auth="Yes", keyed=True):
+        """Run step 4 on one fake box; conf_seq is what chrony.conf shows after each restart."""
+        from tools import ntp
+        import ssh.client as sc
+
+        calls = {"pull": 0, "restart": 0}
+        conf = iter(conf_seq)
+
+        class _FakeNtp:
+            """A box whose customization adds the keyed line only once the key has arrived."""
+
+            def __init__(self, user, password):
+                pass
+
+            def pull_configuration(self, t):
+                calls["pull"] += 1
+                return "Pulling appliance configuration from controller"
+
+            def restart_customization(self, t):
+                calls["restart"] += 1
+
+            def chrony_server_lines(self, t):
+                return next(conf)
+
+            def burst(self, t):
+                return "200 OK"
+
+            def ntpdata(self, t, servers):
+                return self.SYNCED
+
+        _FakeNtp.SYNCED = self.SYNCED.format(auth=auth)
+        server = {"hostname": "192.0.2.99", "keyType": "SHA512", "keyNo": "99", "key": "k"} if keyed             else {"hostname": "192.0.2.99"}
+        cols = [{"index": "1", "ssh_username": "cz", "ssh_password": "x", "ntp_servers": [server]}]
+        # Step 3 (the PUT) already marked the box OK; step 4 only marks failures.
+        box = _box(1, "b1", STATUS_OK)
+        with mock.patch.object(ntp, "NtpSsh", _FakeNtp), mock.patch.object(ntp.time, "sleep", lambda s: None),                 mock.patch.object(ntp, "NTP_VERIFY_DELAY", 0), mock.patch.object(ntp, "NTP_VERIFY_TIMEOUT", 0),                 mock.patch.object(ntp, "NTP_KEY_LINE_ATTEMPTS", 3),                 mock.patch.object(sc, "_auth_retry_allowed", lambda: False),                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            ntp._restart_and_verify([box], {}, cols)
+        return box, calls
+
+    def test_line_appears_on_second_attempt(self) -> None:
+        """Missing after the first restart, present after the second: pulled and restarted twice, then OK."""
+        box, calls = self._run(["server 192.0.2.99 iburst", self.LINE])
+        self.assertEqual((calls["pull"], calls["restart"]), (2, 2))
+        self.assertEqual(box.status, STATUS_OK)
+
+    def test_line_never_appears(self) -> None:
+        """Never added: the box fails E17 with the customization named, after the set number of attempts."""
+        box, calls = self._run(["server 192.0.2.99 iburst"] * 3)
+        self.assertEqual(calls["restart"], 3)
+        self.assertEqual((box.status, box.code), (STATUS_FAILED, "E17"))
+        self.assertIn("customization did not add the keyed NTP line", box.error + box.detail)
+
+    def test_in_sync_but_not_authenticated(self) -> None:
+        """The keyed line is there but chrony syncs without the key: fails instead of passing."""
+        box, _ = self._run([self.LINE], auth="No")
+        self.assertEqual(box.status, STATUS_FAILED)
+        self.assertIn("not authenticated", box.error + box.detail)
+
+    def test_no_key_works_as_before(self) -> None:
+        """A server without a key: one pull and restart, no line check, in sync = OK."""
+        box, calls = self._run([], auth="No", keyed=False)
+        self.assertEqual((calls["pull"], calls["restart"]), (1, 1))
+        self.assertEqual(box.status, STATUS_OK)
+
+
+class NtpVersionTests(unittest.TestCase):
+    """7.0 (v25): keyed servers get version 4 in the PUT; 6.7 (v24) does not; unmanaged fields are kept."""
+
+    def _put(self, peer: str, existing: list, overwrite: bool = True) -> list:
+        """Run update_ntp_servers on a fake appliance and return the servers it would PUT."""
+        import api.appgate as appgate
+        import api.ntp as ntp_api
+
+        client = appgate.AppGateClient("ctrl.example.com", api_version=peer)
+        sent = {}
+        appliance = {"id": "a1", "name": "box", "ntp": {"servers": existing}}
+        with mock.patch.object(client, "_get_appliance", lambda aid: json.loads(json.dumps(appliance))),                 mock.patch.object(client, "note_rollback", lambda *a, **k: None),                 mock.patch.object(ntp_api, "write_replaced_snapshot", lambda *a, **k: None),                 mock.patch.object(client, "_sanitize_appliance_for_put", lambda body: body),                 mock.patch.object(client, "_assert_put_safe", lambda *a, **k: None),                 mock.patch.object(client, "_put_appliance_body", lambda body, what: sent.update(body=body)),                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            client.update_ntp_servers("a1", [
+                {"hostname": "192.0.2.99", "keyType": "SHA512", "keyNo": "99", "key": "abcd"},
+                {"hostname": "192.0.2.50"},
+            ], overwrite=overwrite)
+        return sent["body"]["ntp"]["servers"]
+
+    def test_v25_keyed_gets_version_4(self) -> None:
+        """Only the keyed server gets version 4 on a v25 Controller."""
+        rows = {r["hostname"]: r for r in self._put("25", [])}
+        self.assertEqual(rows["192.0.2.99"].get("version"), 4)
+        self.assertNotIn("version", rows["192.0.2.50"])
+
+    def test_v24_never_gets_version(self) -> None:
+        """A v24 Controller has no such field, so it is never sent."""
+        rows = self._put("24", [])
+        self.assertTrue(all("version" not in r for r in rows))
+
+    def test_overwrite_keeps_unmanaged_fields(self) -> None:
+        """A version (or any other field) already on a kept server survives an Overwrite; a dropped server is gone."""
+        existing = [{"hostname": "192.0.2.50", "version": 4, "extra": "x"}, {"hostname": "192.0.2.77"}]
+        rows = {r["hostname"]: r for r in self._put("24", existing)}
+        self.assertEqual(rows["192.0.2.50"].get("version"), 4)
+        self.assertEqual(rows["192.0.2.50"].get("extra"), "x")
+        self.assertNotIn("192.0.2.77", rows)
+
+    def test_v25_step4_skips_line_check(self) -> None:
+        """On a v25 box step 4 never looks for the 6.7 customization line; authenticated sync passes it."""
+        from tools import ntp
+        import ssh.client as sc
+
+        class _FakeNtp:
+            """A 7.0 box: no customization line to read."""
+
+            def __init__(self, user, password):
+                pass
+
+            def pull_configuration(self, t):
+                return "ok"
+
+            def restart_customization(self, t):
+                return ""
+
+            def chrony_server_lines(self, t):
+                raise AssertionError("line check must not run on v25")
+
+            def burst(self, t):
+                return "200 OK"
+
+            def ntpdata(self, t, servers):
+                return NtpKeyLineTests.SYNCED.format(auth="Yes")
+
+        cols = [{"index": "1", "ssh_username": "cz", "ssh_password": "x",
+                 "ntp_servers": [{"hostname": "192.0.2.99", "keyType": "SHA512", "keyNo": "99", "key": "k"}]}]
+        box = _box(1, "b1", STATUS_OK)
+        v25 = type("Client", (), {"api_version": "25", "strip_ntp_keys": lambda self, aid: False})()
+        with mock.patch.object(ntp, "NtpSsh", _FakeNtp), mock.patch.object(ntp.time, "sleep", lambda s: None),                 mock.patch.object(ntp, "NTP_VERIFY_DELAY", 0), mock.patch.object(ntp, "NTP_VERIFY_TIMEOUT", 0),                 mock.patch.object(sc, "_auth_retry_allowed", lambda: False),                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            ntp._restart_and_verify([box], {1: v25}, cols)
+        self.assertEqual(box.status, STATUS_OK)
+
+
+class CheckStatusRightTests(unittest.TestCase):
+    """7.0 (v25) needs Check Status on Appliance for health; 6.7 (v24) does not."""
+
+    def _rights(self, peer: str, privs):
+        """check_rights on a fake Controller where every View probe answers 200."""
+        import api.appgate as appgate
+
+        reply = type("R", (), {"status_code": 200, "text": ""})()
+        http = type("Http", (), {"get": staticmethod(lambda *a, **k: reply)})()
+        client = appgate.AppGateClient("ctrl.example.com", api_version=peer)
+        client.login_privileges = privs
+        with mock.patch.object(appgate, "_http", lambda: http), mock.patch.object(client, "_verify", lambda: True):
+            return {r["right"]: r for r in client.check_rights()}
+
+    def test_v25_missing_and_present(self) -> None:
+        """Missing on v25 is MISSING with the n/a note; "Check Status" in any spelling counts."""
+        base = [{"type": "View", "target": "Appliance", "scope": {"all": True}},
+                {"type": "Edit", "target": "Appliance", "scope": {"all": True}}]
+        missing = self._rights("25", base)["Check Status Appliance"]
+        self.assertFalse(missing["ok"])
+        self.assertIn("n/a", missing["note"])
+        for spelling in ("Check Status", "CheckStatus", "check_status"):
+            got = self._rights("25", base + [{"type": spelling, "target": "Appliance", "scope": {"all": True}}])
+            self.assertTrue(got["Check Status Appliance"]["ok"], spelling)
+        self.assertTrue(self._rights("25", [{"type": "All", "target": "All", "scope": {"all": True}}])
+                        ["Check Status Appliance"]["ok"])
+
+    def test_v24_not_needed(self) -> None:
+        """On v24 the line says not needed, even without the right."""
+        got = self._rights("24", [{"type": "Edit", "target": "Appliance", "scope": {"all": True}}])
+        self.assertTrue(got["Check Status Appliance"]["ok"])
+        self.assertIn("not needed", got["Check Status Appliance"]["note"])
+
+
+class StatusNoteTests(unittest.TestCase):
+    """The n/a note names the missing Check Status right on v25 when the login reply shows it is absent."""
+
+    def _note(self, privs) -> str:
+        """Run get_appliance_status on a v25 client whose Controller answers n/a for every box."""
+        import api.appgate as appgate
+
+        client = appgate.AppGateClient("ctrl-na.example.com", api_version="25")
+        client.login_privileges = privs
+        rows = [{"id": "a1", "name": "box", "status": "n/a"}]
+        err = io.StringIO()
+        with mock.patch.object(client, "_paged_get", lambda *a, **k: list(rows)),                 mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()):
+            client.get_appliance_status()
+        return err.getvalue()
+
+    def test_missing_right_named(self) -> None:
+        """No Check Status in the role: the note says to add it."""
+        text = self._note([{"type": "View", "target": "Appliance", "scope": {"all": True}}])
+        self.assertIn("no Check Status on Appliance", text)
+
+    def test_right_present_keeps_general_hint(self) -> None:
+        """With the right (or unknown rights) the general Admin UI hint stays."""
+        text = self._note([{"type": "Check Status", "target": "Appliance", "scope": {"all": True}}])
+        self.assertIn("Check the appliance status in this Controller's Admin UI", text)
+        self.assertIn("Check the appliance status", self._note(None))
+
+
 if __name__ == "__main__":
     unittest.main()

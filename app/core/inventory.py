@@ -119,6 +119,10 @@ class Target:
     label_suffix: str = ""
     # Error code (core.errors) of a failed box, shown on its Failed line and in reports.
     code: str = ""
+    # Why the box was set aside before the exclude prompt ("not healthy (warning)").
+    # Empty for a selectable box. A skipped box is still built in full, so the
+    # operator can include it, and menu 4 can count it as part of its collective.
+    skip_reason: str = ""
 
     def label(self) -> str:
         """Human handle: 1.ctrl-a (collective index + hostname).

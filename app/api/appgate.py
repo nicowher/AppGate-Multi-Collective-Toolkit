@@ -46,6 +46,7 @@ from config import (
     LOGIN_BODY_PREVIEW,
     APPLIANCE_LIST_MAX,
     APPLIANCE_LIST_PAGE,
+    STATUS_RIGHT_MIN_PEER,
     APPLIANCE_STATUS_PATH,
     insecure_api_enabled,
 )
@@ -58,7 +59,7 @@ import socket
 import ssl
 import time
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.ca_pin import CaPinError, require_ca_file
 from core.inventory import (
@@ -1036,23 +1037,48 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     reason = _strip_controls(redact_preview(getattr(response, "text", "") or "", DEBUG_BODY_PREVIEW))
                     print(f"      DEBUG rights: GET {path} -> {code} {reason!r}", file=sys.stderr)
         privs = getattr(self, "login_privileges", None)
+        needs_status = self._peer_major() >= STATUS_RIGHT_MIN_PEER
         if privs is None:
             out.append({"right": "Edit Appliance", "ok": None,
                         "note": "the Controller did not list privileges at login; check the Admin Role"})
+            if needs_status:
+                out.append({"right": "Check Status Appliance", "ok": None,
+                            "note": "the Controller did not list privileges at login; check the Admin Role"})
             return out
-        edit = [
+        out.append(self._privilege_entry(privs, "Edit Appliance", ("edit",)))
+        if needs_status:
+            # 7.0 answers the status call with "n/a" for every box (no health,
+            # no CPU) when this right is missing, instead of refusing it.
+            entry = self._privilege_entry(privs, "Check Status Appliance", ("checkstatus",))
+            if entry["ok"] is False:
+                entry["note"] = "missing: appliance health reads n/a on 7.0 without it"
+            out.append(entry)
+        else:
+            out.append({"right": "Check Status Appliance", "ok": True,
+                        "note": f"not needed on this v{self.api_version} Controller"})
+        return out
+
+    @staticmethod
+    def _privilege_entry(privs: List[Any], label: str, types: Tuple[str, ...]) -> Dict[str, Any]:
+        """One rights-check line from the login privileges: `types` (or All) on target Appliance (or All).
+
+        Type names are compared without spaces, underscores or case, so
+        "Check Status", "CheckStatus" and "check_status" all match.
+        """
+        def norm(value: Any) -> str:
+            return str(value or "").replace(" ", "").replace("_", "").lower()
+
+        found = [
             p for p in privs
             if isinstance(p, dict)
-            and str(p.get("type") or "").lower() in ("edit", "all")
-            and str(p.get("target") or "").lower() in ("appliance", "all")
+            and norm(p.get("type")) in (*types, "all")
+            and norm(p.get("target")) in ("appliance", "all")
         ]
-        if not edit:
-            out.append({"right": "Edit Appliance", "ok": False, "note": "missing from the Admin Role"})
-        else:
-            scoped = all(not (isinstance(p.get("scope"), dict) and p["scope"].get("all")) for p in edit)
-            out.append({"right": "Edit Appliance", "ok": True,
-                        "note": "scope limited to tags or IDs; make sure it covers every box" if scoped else ""})
-        return out
+        if not found:
+            return {"right": label, "ok": False, "note": "missing from the Admin Role"}
+        scoped = all(not (isinstance(p.get("scope"), dict) and p["scope"].get("all")) for p in found)
+        return {"right": label, "ok": True,
+                "note": "scope limited to tags or IDs; make sure it covers every box" if scoped else ""}
 
     def _paged_get(
         self, path: str, start: int = 0, seed: Optional[list] = None, ranged: bool = True
@@ -1193,10 +1219,25 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             # Not a toolkit failure: the Controller itself returned no live status.
             # Say so once, because the health column and APPLIANCE_SKIP_STATUS
             # depend on it and an operator would otherwise trust the blank column.
+            # On 7.0 (v25) the usual cause is the API user's role lacking Check
+            # Status on Appliance: the Controller then answers "n/a" for every box
+            # instead of refusing. When the login reply shows that right is
+            # missing, name it; otherwise keep the general hint.
+            privs = getattr(self, "login_privileges", None)
+            lacks_status_right = (
+                self._peer_major() >= STATUS_RIGHT_MIN_PEER
+                and privs is not None
+                and self._privilege_entry(privs, "Check Status Appliance", ("checkstatus",))["ok"] is False
+            )
+            # print(f"DEBUG step2: n/a status; lacks Check Status right={lacks_status_right}")
+            if lacks_status_right:
+                hint = (f"The API user's admin role on this v{self.api_version} Controller has no Check Status "
+                        "on Appliance; add it to get health, CPU and roles.")
+            else:
+                hint = "Check the appliance status in this Controller's Admin UI."
             print(
                 f"      Note: {self.agip} returned no live status for its appliances (status n/a, no stats). "
-                "Health shows a dash and offline boxes cannot be skipped for this collective. "
-                "Check the appliance status in this Controller's Admin UI.",
+                "Health shows a dash and offline boxes cannot be skipped for this collective. " + hint,
                 file=sys.stderr,
             )
         out: Dict[str, Dict[str, Any]] = {}
@@ -1220,8 +1261,15 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         collective: int = 1,
         fallback_ip: str = "",
         collective_fqdn: str = "",
+        skipped_out: Optional[List[Target]] = None,
     ) -> List[Target]:
-        """Activated appliances this token can view, tagged with *collective* index."""
+        """Activated appliances this token can view, tagged with *collective* index.
+
+        A box the health check sets aside (APPLIANCE_SKIP_STATUS) goes to
+        skipped_out with its skip_reason, when the caller passes that list; it
+        was simply dropped before, so a Controller at "warning" vanished from
+        every table and menu 4 could not tell its collective was incomplete.
+        """
         raw = self.get_appliances()
         status_by_id = self.get_appliance_status()
         print(
@@ -1246,8 +1294,15 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     file=sys.stderr,
                 )
                 continue
-            if target is not None:
-                targets.append(target)
+            if target is None:
+                continue
+            if target.skip_reason:
+                if skipped_out is not None:
+                    skipped_out.append(target)
+                else:
+                    print(f"      skip {target.hostname}: {target.skip_reason}", file=sys.stderr)
+                continue
+            targets.append(target)
         if DEBUG:
             # Per-collective summary for comparing a v24 and a v25 Controller in one run.
             print(
@@ -1294,12 +1349,9 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                 f"{'' if item else ' (no status item for this id)'}",
                 file=sys.stderr,
             )
-        if not is_selectable(health, APPLIANCE_SKIP_STATUS):
-            print(
-                f"      skip {name}: not healthy (status={health!r})",
-                file=sys.stderr,
-            )
-            return None
+        # An unhealthy box is built in full and marked, not dropped: the caller
+        # shows it as skipped and may include it after a confirm.
+        skip_reason = "" if is_selectable(health, APPLIANCE_SKIP_STATUS) else f"not healthy ({health})"
         ssh_fqdn, ssh_ips = appliance_hosts(appliance)
         # Admin hostname first, then admin IP. The other NIC IPs stay in ssh_ips as fallbacks.
         ssh_host = appliance_ssh_host(appliance)
@@ -1323,6 +1375,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             functions=appliance_functions(appliance),
             health=health,
             self_ips=_merge_self_ips(ssh_ips, status_by_id.get(aid, {})),
+            skip_reason=skip_reason,
         )
 
     def _get_appliance(self, appliance_id: Optional[str] = None, *, fresh: bool = False) -> Dict[str, Any]:

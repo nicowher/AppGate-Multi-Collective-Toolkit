@@ -13,7 +13,7 @@ from config import SSH_LOG_PREVIEW
 from core.color import fail as color_fail
 from core.color import ok as color_ok
 from core.inventory import STATUS_FAILED, STATUS_PENDING, STATUS_PREVIEW, Target, mark_label_collisions, prompt_exclusions
-from core.utils import debug_log, halt, print_error
+from core.utils import debug_log, halt, print_error, prompt_yes
 from core.ui import step_banner
 
 ClientMap = Dict[int, AppGateClient]
@@ -196,11 +196,15 @@ def select_appliances(
 ) -> List[Target]:
     """GET /appliances + status, exclude prompt. Halt if none left.
 
-    inventory_out, when given, receives every selectable appliance, including the
-    ones the operator excluded, so a caller can tell a whole collective from part of one.
+    inventory_out, when given, receives every appliance of the selected
+    collectives that has an address: the selectable ones (including those the
+    operator excluded) and the ones skipped for their health, so a caller can
+    tell a whole collective from part of one. Skipped boxes are listed after
+    the table and can be included after a confirm.
     """
     step_banner(step, "Read appliances from every Controller")
     inventory: List[Target] = []
+    skipped: List[Target] = []
     for idx, client in sorted(clients.items()):
         try:
             inventory.extend(
@@ -208,27 +212,73 @@ def select_appliances(
                     collective=idx,
                     fallback_ip=client.fallback_ip,
                     collective_fqdn=client.fqdn,
+                    skipped_out=skipped,
                 )
             )
         except Exception as exc:
             print(f"      [{idx}] list failed: {exc}", file=sys.stderr)
-    if not inventory:
+    if not inventory and not skipped:
         halt(
             "E03",
             "No selectable appliances",
             "Activated boxes with hostname/IP; Appliance View.",
         )
     # Labels must be unique before the table, exclude and backups use them.
-    mark_label_collisions(inventory)
-    print(f"      Found {len(inventory)} selectable appliance(s)")
-    debug_log(f"inventory: n={len(inventory)} collectives={list(clients)}")
+    mark_label_collisions(inventory + skipped)
+    print(f"      Found {len(inventory)} selectable appliance(s)"
+          + (f", {len(skipped)} skipped for health" if skipped else ""))
+    debug_log(f"inventory: n={len(inventory)} skipped={len(skipped)} collectives={list(clients)}")
     if inventory_out is not None:
         inventory_out.extend(inventory)
-    selected = prompt_exclusions(inventory)
+        inventory_out.extend(skipped)
+    selected = prompt_exclusions(inventory) if inventory else []
+    selected += _offer_skipped(skipped)
     if not selected:
         halt("E04", "Nothing left after exclusions", "Press Enter to keep all.")
     print(f"      Selected {len(selected)} appliance(s)")
     return selected
+
+
+def _offer_skipped(skipped: List[Target]) -> List[Target]:
+    """List the boxes set aside for their health and let the operator include some, after a confirm.
+
+    They used to vanish behind one "skip ..." line, so a Controller at
+    "warning" could never be configured and nobody noticed why. Default is
+    none: a box in that state may not respond, so including it is a choice.
+    """
+    if not skipped:
+        return []
+    from core.color import health as color_health
+
+    print("\n      Skipped for health (not in this run unless you include them):")
+    for n, t in enumerate(skipped, 1):
+        host = t.ssh_fqdn or t.ssh_ip or "-"
+        print(f"      S{n:<3} {t.label():<32} {host:<26} {color_health(t.health, stream=sys.stdout)}")
+    raw = input("      Include skipped boxes? (e.g. S1 or S1,S3; Enter for none): ").strip()
+    if not raw:
+        return []
+    picked: List[Target] = []
+    bad = []
+    for part in raw.replace(" ", "").split(","):
+        token = part.lower().lstrip("s")
+        if token.isdigit() and 1 <= int(token) <= len(skipped):
+            target = skipped[int(token) - 1]
+            if target not in picked:
+                picked.append(target)
+        elif part:
+            bad.append(part)
+    if bad:
+        print(f"      Not a skipped box: {', '.join(bad)}. None included.", file=sys.stderr)
+        return []
+    names = ", ".join(f"{t.label()} ({t.health})" for t in picked)
+    if not prompt_yes(f"      Include {names}? It may not respond or may fail part way. [y/N]: "):
+        print("      None included.")
+        return []
+    for t in picked:
+        # Included on purpose from here on: it runs like any selected box.
+        t.skip_reason = ""
+    # print(f"DEBUG select: included skipped {[t.label() for t in picked]}")
+    return picked
 
 
 def preview_then_apply(

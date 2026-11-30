@@ -10,7 +10,9 @@ from config import (
     DEBUG,
     NTP_HEX_KEY_TYPES,
     NTP_KEY_HEX_PREFIX,
+    NTP_KEYED_VERSION,
     NTP_SHA384_MIN_PEER,
+    NTP_VERSION_MIN_PEER,
     NTP_WEAK_KEY_TYPES,
 )
 from core.utils import canonical_ntp_key_type, cnsa_strict, ntp_key_error, write_replaced_snapshot
@@ -141,6 +143,12 @@ class NtpMixin:
         self.note_rollback(appliance_id, original, NTP_PUT_ALLOWED, "NTP servers")
         existing_list = self._ntp_list_from_appliance(appliance)
         desired = [self._ntp_key_for_api(s) for s in servers if self._ntp_hostname(s)]
+        if _peer_major(self) >= NTP_VERSION_MIN_PEER:
+            # 7.0+: a keyed server needs NTP version 4 in the same PUT as the key
+            # (there is no appliance customization to add it on these boxes).
+            for row in desired:
+                if row.get("key") and row.get("keyType"):
+                    row["version"] = int(NTP_KEYED_VERSION)
         if overwrite:
             write_replaced_snapshot(
                 "ntp",
@@ -148,7 +156,20 @@ class NtpMixin:
                 original,
                 only=NTP_PUT_ALLOWED,
             )
-            merged = desired
+            # Overwrite replaces the list, but a field the toolkit does not manage
+            # on a server it keeps (for example a version set in the Admin UI) is
+            # carried over instead of silently dropped.
+            managed = ("hostname", "key", "keyType", "keyNo")
+            old_by_host = {
+                self._ntp_hostname(item).lower(): item
+                for item in existing_list
+                if isinstance(item, dict) and self._ntp_hostname(item)
+            }
+            merged = []
+            for row in desired:
+                old = old_by_host.get(row["hostname"].lower(), {})
+                extra = {k: v for k, v in old.items() if k not in managed and k not in row}
+                merged.append({**extra, **row})
         else:
             by_host: Dict[str, Any] = {}
             for item in existing_list:
@@ -187,6 +208,7 @@ class NtpMixin:
                     "keyType": x.get("keyType") if isinstance(x, dict) else "",
                     "keyNo": x.get("keyNo") if isinstance(x, dict) else "",
                     "has_key": bool(isinstance(x, dict) and x.get("key")),
+                    "version": x.get("version") if isinstance(x, dict) else None,
                 }
                 for x in merged
             ]
@@ -204,8 +226,12 @@ class NtpMixin:
         self._put_appliance_body(body, what="NTP servers")
         return merged
 
-    def strip_ntp_keys(self, appliance_id: str) -> None:
-        """Chrony already has the key. A later GET must not return it."""
+    def strip_ntp_keys(self, appliance_id: str) -> bool:
+        """Remove a key the Controller's GET returned, so it is not left readable there. True only when a PUT removed one.
+
+        The Controller does not return NTP keys on GET today, so this is
+        normally a no-op (False). The caller reports a removal only on True.
+        """
         appliance = self._get_appliance(appliance_id)
         original = copy.deepcopy(appliance)
         servers = self._ntp_list_from_appliance(appliance)
@@ -214,7 +240,7 @@ class NtpMixin:
             if isinstance(row, dict) and row.pop("key", None) not in (None, ""):
                 removed = True
         if not removed:
-            return
+            return False
         ntp_obj = appliance.get("ntp")
         if not isinstance(ntp_obj, dict):
             ntp_obj = {}
@@ -223,4 +249,5 @@ class NtpMixin:
         body = self._sanitize_appliance_for_put(appliance)
         self._assert_put_safe(original, body, allowed=NTP_PUT_ALLOWED, what="NTP keys")
         self._put_appliance_body(body, what="NTP keys")
+        return True
 

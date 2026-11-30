@@ -168,9 +168,10 @@ class FieldCheckTests(unittest.TestCase):
         self.assertIn("spaces", ce.field_error("snmp_priv", "a" * 10 + " " + "b" * 10, {}, {}))
 
     def test_new_cz_password(self) -> None:
-        """Must differ from the current SSH password; STIG rules unless LAB_MODE."""
+        """May equal the current SSH password; STIG rules unless LAB_MODE."""
         with mock.patch.object(config, "LAB_MODE", False):
-            self.assertIn("differ", ce.field_error("ssh_password_new", "Same-Pass-123456!", {}, {"ssh_password": "Same-Pass-123456!"}))
+            # Equal to the current password is allowed: menu 4 then only fixes boxes that reject it.
+            self.assertEqual(ce.field_error("ssh_password_new", "Same-Pass-123456!", {}, {"ssh_password": "Same-Pass-123456!"}), "")
             self.assertIn("STIG", ce.field_error("ssh_password_new", "weak", {}, {}))
             self.assertEqual(ce.field_error("ssh_password_new", "Strong-Pass-12345!", {}, {}), "")
         with mock.patch.object(config, "LAB_MODE", True):
@@ -265,7 +266,8 @@ class RightsTests(unittest.TestCase):
         with mock.patch.object(appgate, "_http", lambda: http), mock.patch.object(client, "_verify", lambda: True):
             got = {r["right"]: r["ok"] for r in client.check_rights()}
         self.assertEqual(got, {"View Appliance": True, "View Site": False,
-                               "View Client Profile": None, "Edit Appliance": False})
+                               "View Client Profile": None, "Edit Appliance": False,
+                               "Check Status Appliance": True})  # not needed on v24
         client.login_privileges = None
         codes = iter((200, 200, 200))
         with mock.patch.object(appgate, "_http", lambda: http), mock.patch.object(client, "_verify", lambda: True):

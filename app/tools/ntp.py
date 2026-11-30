@@ -26,6 +26,9 @@ from config import (
     NTP_CUSTOMIZATION_UNIT,
     SSH_CONCURRENCY,
     SSH_LOG_PREVIEW,
+    NTP_KEY_LINE_ATTEMPTS,
+    NTP_VERSION_MIN_PEER,
+    NTP_KEY_LINE_VERSION,
     NTP_VERIFY_DELAY,
     NTP_VERIFY_INTERVAL,
     NTP_VERIFY_TIMEOUT,
@@ -67,6 +70,7 @@ from core.run import (
 )
 from ssh.client import prime_target_host_keys, run_ssh_batch, ssh_password_for
 from ssh.ntp import NtpSsh
+from api.ntp import _peer_major
 
 
 def _fail(target: Target, message: str, code: str = "E11") -> None:
@@ -139,6 +143,32 @@ def _ntp_counters(text: str) -> dict:
     if m:
         out["authenticated"] = m.group(1).lower()
     return out
+
+
+def _keyed_servers(servers: list) -> List[dict]:
+    """Servers that carry a key (key, keyType and keyNo all set): the ones the customization must add a keyed line for."""
+    return [s for s in servers or [] if isinstance(s, dict) and s.get("key") and s.get("keyType") and s.get("keyNo")]
+
+
+def _has_key_line(conf_lines: str, host: str, key_no: str) -> bool:
+    """True when chrony's config has "server <host> ... key <keyNo> ... version <NTP_KEY_LINE_VERSION>".
+
+    That line is what the appliance customization appends when the key is on
+    the box. Without it chrony may still reach the server unauthenticated, so
+    a sync check alone passed while the key was not in use.
+    """
+    host_l = (host or "").strip().lower()
+    for line in (conf_lines or "").splitlines():
+        words = line.split()
+        if len(words) < 2 or words[0].lower() not in ("server", "pool") or words[1].lower() != host_l:
+            continue
+        pairs = {words[i].lower(): words[i + 1] for i in range(2, len(words) - 1)}
+        if pairs.get("key") != str(key_no).strip():
+            continue
+        if NTP_KEY_LINE_VERSION and pairs.get("version") != NTP_KEY_LINE_VERSION:
+            continue
+        return True
+    return False
 
 
 def _ntpdata_not_answered(output: str, servers: list) -> bool:
@@ -390,19 +420,52 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         """
         col = collective_for_target(target, collectives)
         servers = col.get("ntp_servers") or []
+        keyed = _keyed_servers(servers)
         session = NtpSsh(col["ssh_username"], ssh_password_for(target, col))
-        try:
-            session.restart_customization(target)
-        except Exception as exc:
-            if "(auth)" in str(exc).lower():
-                # Let the batch offer the password retry; the PUT stays either way.
-                raise
-            _fail(target, f"customization restart: {exc}", code="E17")
-            target.error += " The NTP change is saved on the Controller but not applied; run menu 5 again on this box."
-            print(f"      {target.label()}: NTP change kept on the Controller, not applied on the box.", file=sys.stderr)
+        # The customization's keyed line exists on 6.7 (v24) only. On 7.0 (v25)
+        # the version is set in the PUT, so there is no line to wait for; the
+        # authenticated-sync check below is the test there.
+        peer = _peer_major(clients.get(int(target.collective)))
+        line_check = keyed and not (peer and peer >= NTP_VERSION_MIN_PEER)
+        attempts = max(1, int(NTP_KEY_LINE_ATTEMPTS)) if line_check else 1
+        missing: List[dict] = []
+        for attempt in range(1, attempts + 1):
+            try:
+                # Pull first: the customization only adds the keyed line when the
+                # key is already on the box when it runs.
+                pulled = session.pull_configuration(target)
+                if DEBUG:
+                    print(f"      DEBUG {target.label()}: cz-config pull-configuration: {(pulled or '').strip()[:80]!r}",
+                          file=sys.stderr)
+                session.restart_customization(target)
+            except Exception as exc:
+                if "(auth)" in str(exc).lower():
+                    # Let the batch offer the password retry; the PUT stays either way.
+                    raise
+                _fail(target, f"customization restart: {exc}", code="E17")
+                target.error += " The NTP change is saved on the Controller but not applied; run menu 5 again on this box."
+                print(f"      {target.label()}: NTP change kept on the Controller, not applied on the box.", file=sys.stderr)
+                return
+            if DEBUG:
+                print(f"      DEBUG {target.label()}: restarted {NTP_CUSTOMIZATION_UNIT} (attempt {attempt})", file=sys.stderr)
+            if not line_check:
+                break
+            lines = session.chrony_server_lines(target)
+            missing = [s for s in keyed if not _has_key_line(lines, s.get("hostname"), s.get("keyNo"))]
+            if DEBUG:
+                print(f"      DEBUG {target.label()}: chrony server lines: {(lines or '').strip()[:SSH_LOG_PREVIEW]!r}",
+                      file=sys.stderr)
+            if not missing:
+                break
+            if attempt < attempts:
+                # The box may not have had the key yet; pull and restart again.
+                time.sleep(max(1, int(NTP_VERIFY_INTERVAL)))
+        if missing:
+            names = ", ".join(f"{s.get('hostname')} (key {s.get('keyNo')})" for s in missing)
+            _fail(target, f"the appliance customization did not add the keyed NTP line for {names} after "
+                          f"{attempts} pull and restart attempt(s); chrony will not use the key. Reboot the box "
+                          "(re-runs the customization) or run menu 5 again", code="E17")
             return
-        if DEBUG:
-            print(f"      DEBUG {target.label()}: restarted {NTP_CUSTOMIZATION_UNIT}", file=sys.stderr)
         try:
             burst_out = session.burst(target)
             if DEBUG:
@@ -422,7 +485,12 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
                 out = session.ntpdata(target, servers)
             except Exception as exc:
                 raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
-            verified = _ntpdata_ok(out, servers)
+            counters = _ntp_counters(out)
+            # With a key, in sync is not enough: the key must be in use. A box
+            # without the keyed line still synced unauthenticated and passed.
+            verified = _ntpdata_ok(out, servers) and (
+                not keyed or (counters["authenticated"] == "yes" and counters["valid_rx"] > 0)
+            )
             last = verified or time.monotonic() + interval > deadline
             if DEBUG:
                 if tries == 1 or last:
@@ -442,7 +510,12 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
             print(f"      {target.label()}: chronyc: {preview or '(empty)'}", file=sys.stderr)
             counters = _ntp_counters(out)
             # print(f"DEBUG ntp {target.label()}: counters={counters}")
-            if counters["seen"] and counters["rx"] > 0 and counters["valid_rx"] == 0:
+            if keyed and _ntpdata_ok(out, servers) and counters["authenticated"] != "yes":
+                # In sync, but not with the key: the keyed line is not in use.
+                _fail(target, f"chrony is in sync but not authenticated with the NTP key after {waited} s "
+                              f"(Authenticated: {counters['authenticated'] or '?'}); reboot the box or run menu 5 again",
+                      code="E17")
+            elif counters["seen"] and counters["rx"] > 0 and counters["valid_rx"] == 0:
                 # Replies arrive and are thrown away: the path is fine, the key is not.
                 _fail(target, f"NTP server replies were rejected in {waited} s (RX {counters['rx']}, valid RX 0, "
                               f"authenticated {counters['authenticated'] or '?'}); check the NTP key, keyType and keyNo "
@@ -456,15 +529,18 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
                 _fail(target, f"chronyc ntpdata did not show the configured server in sync after {waited} s", code="E17")
             return
         # print(f"DEBUG ntp {target.label()}: verified after {tries} check(s), {waited} s")
+        removed = False
         try:
             client = clients.get(int(target.collective))
             if client is not None:
-                client.strip_ntp_keys(target.appliance_id)
+                removed = bool(client.strip_ntp_keys(target.appliance_id))
         except Exception as exc:
             _fail(target, f"NTP verified but the key is still on the appliance: {exc}", code="E11")
             return
-        # One line for the box: applied, verified, and the key taken off the API copy.
-        print_result(target, "NTP applied and verified; key removed from the appliance document")
+        # One line for the box. "key removed" only when a PUT really removed it:
+        # the Controller's GET does not return the key, so usually nothing is removed.
+        what = "authenticated with the key" if keyed else "in sync"
+        print_result(target, f"NTP applied and verified ({what})" + ("; key removed from the appliance document" if removed else ""))
 
     # print(f"DEBUG ntp step4: boxes={[t.label() for t in live]}")
     run_ssh_batch(live, _one, SSH_CONCURRENCY, lambda t, e: _fail(t, str(e), code="E17"))

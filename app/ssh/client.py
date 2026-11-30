@@ -699,7 +699,7 @@ class SSHSession:
         except (OSError, TimeoutError, socket.timeout):
             return False
 
-    def check_login(self, host: Any) -> str:
+    def check_login(self, host: Any, error: str = "SSH test login failed") -> str:
         """Log in once and run `id -un`; returns the remote user name (menu C test login).
 
         No sudo and no change on the box. A wrong password fails without the
@@ -710,7 +710,7 @@ class SSHSession:
         out = self._with_ssh_endpoints(
             host,
             lambda c: self._run(c, "id -un", check=False),
-            error="SSH test login failed",
+            error=error,
             prompt_password=False,
             fresh=True,
         )

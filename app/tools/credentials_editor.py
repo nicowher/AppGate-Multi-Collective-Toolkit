@@ -407,9 +407,14 @@ def _allow_changes(before: Any, after: Any) -> List[str]:
         a_block = a_src.get(kind) if isinstance(a_src.get(kind), dict) else {}
         b_block = b_src.get(kind) if isinstance(b_src.get(kind), dict) else {}
         for slot in list(b_block) + [s for s in a_block if s not in b_block]:
-            a_rows = [_allow_row_label(r) for r in (a_block.get(slot) or []) if isinstance(a_block.get(slot), list)]
-            b_rows = [_allow_row_label(r) for r in (b_block.get(slot) or []) if isinstance(b_block.get(slot), list)]
+            a_val, b_val = a_block.get(slot), b_block.get(slot)
+            # Only a list holds rows. Anything else (true, a number) is shown, not
+            # iterated: iterating it crashed the review and so the whole menu.
+            a_rows = [_allow_row_label(r) for r in a_val] if isinstance(a_val, list) else []
+            b_rows = [_allow_row_label(r) for r in b_val] if isinstance(b_val, list) else []
             where = f"{clean_for_terminal(str(kind))} > {clean_for_terminal(str(slot))}"
+            if b_val is not None and not isinstance(b_val, list) and a_val != b_val:
+                lines.append(f"{where}: not a list ({type(b_val).__name__}); edit or delete it")
             lines += [f"{where}: added {r}" for r in b_rows if r not in a_rows]
             lines += [f"{where}: removed {r}" for r in a_rows if r not in b_rows]
     return lines
@@ -517,10 +522,11 @@ def field_hint(key: str) -> str:
     if key in ("snmp_auth", "snmp_priv"):
         return f"{_snmp_min()}+ characters, no spaces" + (" (LAB_MODE minimum)" if lab else " (STIG)") + "; auth and priv should differ."
     if key == "ssh_password_new":
+        same_note = " The same as the SSH password makes menu 4 change only boxes that reject it."
         if lab:
-            return "Any password that differs from the current SSH password (LAB_MODE: no STIG rules)."
-        return (f"STIG: {STIG_PASSWORD_MIN_LEN}+ characters with upper, lower, digit and special; "
-                "must differ from the current SSH password.")
+            return "Any password (LAB_MODE: no STIG rules)." + same_note
+        return (f"STIG: {STIG_PASSWORD_MIN_LEN}+ characters with upper, lower, digit and special."
+                + same_note)
     if key in ("snmp_user", "rouser"):
         return "1-32 letters, digits, underscore, dot or hyphen."
     if key in ("ssh_username", "api_username"):
@@ -569,9 +575,7 @@ def field_error(key: str, value: str, bucket: Dict[str, Any], doc: Dict[str, Any
         if not _lab() and current_other and value == current_other:
             return f"must differ from the {'priv' if other == 'snmp_priv' else 'auth'} passphrase (LAB_MODE off)"
     if key == "ssh_password_new":
-        current = str(bucket.get("ssh_password") or doc.get("ssh_password") or "")
-        if current and value == current:
-            return "must differ from the current SSH password"
+        # Equal to the SSH password is allowed: menu 4 then only changes boxes that reject it.
         if not _lab():
             from core.prompts import stig_password_errors
 
@@ -1374,7 +1378,8 @@ class CredentialsEditor:
             print_error(
                 "E02",
                 "API user is missing an admin right the tools need.",
-                "Admin Role: View + Edit on Appliance (menus 1, 5, 6), View on Site, View on Client Profile (portals).",
+                "Admin Role: View + Edit on Appliance (menus 1, 5, 6), Check Status on Appliance (7.0: appliance health), "
+                "View on Site, View on Client Profile (portals).",
             )
         return all_ok
 

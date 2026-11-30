@@ -533,16 +533,13 @@ def _prompt_cred_scope(count: int) -> str:
 
 
 def _require_new_password(bucket: dict, label: str) -> str:
-    """A reused password would look like a rotation. Checked even in lab mode."""
+    """The new cz password for menu 4. It may equal the current one: menu 4 then
+    changes only boxes that reject it (bringing stragglers in line). The STIG
+    rules still apply outside LAB_MODE."""
     while True:
         value = _require(
             bucket, "ssh_password_new", f"{label} New SSH Password", sensitive=True
         )
-        current = str(bucket.get("ssh_password") or "")
-        if current and value == current:
-            print("      New SSH password must differ from the current one.", file=sys.stderr)
-            bucket["ssh_password_new"] = ""
-            continue
         if LAB_MODE:
             return value
         errs = stig_password_errors(value)
@@ -591,7 +588,8 @@ def _col_secrets_ready(
         return False
     if need_new_password:
         pw = (col.get("ssh_password_new") or "").strip()
-        if not pw or pw == (col.get("ssh_password") or "").strip():
+        if not pw:
+            # Equal to the current password is allowed (menu 4 then only fixes stragglers).
             return False
         if not LAB_MODE and stig_password_errors(pw):
             return False

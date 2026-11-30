@@ -6,7 +6,7 @@ from typing import Sequence, Union
 
 import shlex
 
-from config import ACAS_SSH_TIMEOUT, NTP_CUSTOMIZATION_UNIT
+from config import ACAS_SSH_TIMEOUT, NTP_CHRONY_CONF, NTP_CUSTOMIZATION_UNIT
 from core.utils import is_valid_host
 
 from .client import SSHSession
@@ -28,6 +28,33 @@ class NtpSsh(SSHSession):
         return self._with_ssh_endpoints(
             host, _run, error="cz-customization restart failed"
         )
+
+    def pull_configuration(self, host: Union[str, Sequence[str]]) -> str:
+        """Make the box fetch its configuration from the Controller now (cz-config pull-configuration).
+
+        The NTP PUT goes to the Controller, which hands it to the box later.
+        Restarting cz-customization before the box has it runs the appliance
+        customization without the key, so the keyed NTP line is never added.
+        Pulling first puts the key on the box before the restart.
+        """
+        # print(f"DEBUG ntp-ssh: pull-configuration hosts={host!r}")
+        def _run(client) -> str:
+            return self._run(client, "sudo -S cz-config pull-configuration", sudo=True, check=False)
+
+        return self._with_ssh_endpoints(host, _run, error="cz-config pull-configuration failed")
+
+    def chrony_server_lines(self, host: Union[str, Sequence[str]]) -> str:
+        """The server and pool lines of chrony's config. They carry a key number, never the key itself (that is in the keyfile)."""
+        # print(f"DEBUG ntp-ssh: server lines from {NTP_CHRONY_CONF}")
+        def _run(client) -> str:
+            return self._run(
+                client,
+                f"sudo -S grep -E '^[[:space:]]*(server|pool)[[:space:]]' {shlex.quote(NTP_CHRONY_CONF)}",
+                sudo=True,
+                check=False,
+            )
+
+        return self._with_ssh_endpoints(host, _run, error="reading chrony config failed")
 
     def burst(self, host: Union[str, Sequence[str]]) -> str:
         """Ask chrony to send a few requests to every source now (chronyc burst 4/4).
