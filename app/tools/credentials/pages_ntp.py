@@ -1,28 +1,20 @@
 """Menu C's NTP servers level: list, add, edit and delete, each row checked with the tools' rules."""
 import sys
 from getpass import getpass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from config import NTP_SHA384_MIN_PEER
 from core.color import bad
 from core.utils import clean_for_terminal, cnsa_strict, prompt_yes
 from core.checks import is_valid_host
 from core.ntp_model import canonical_ntp_key_type, ntp_key_error
+from core.overrides import is_marker
 from tools.credentials.ask import _ask, _cancellable, _pick
 from tools.credentials.rules import NTP_KEY_CHOICES, _has_control, _lab, field_hint
 
 
 class NtpPages:
     """Mixed into CredentialsEditor (tools/credentials_editor.py), which provides doc, nav and the shared display helpers."""
-
-    @staticmethod
-    def _ntp_rows(bucket: Dict[str, Any]) -> List[Any]:
-        """The bucket's ntp_servers list, created when missing."""
-        rows = bucket.get("ntp_servers")
-        if not isinstance(rows, list):
-            rows = []
-            bucket["ntp_servers"] = rows
-        return rows
 
     @staticmethod
     def _ntp_line(row: Any) -> str:
@@ -37,42 +29,50 @@ class NtpPages:
             return f"{host}  no key"
         return f"{host}  {canonical_ntp_key_type(kt)} key {row.get('keyNo') or '?'}  key {'set' if row.get('key') else 'missing'}"
 
-    def ntp_page(self, bucket: Dict[str, Any], title: str) -> None:
-        """List, add, edit and delete NTP servers for one bucket."""
+    def ntp_page(self, bucket: Dict[str, Any], title: str, *, collective: bool = False) -> None:
+        """List, add, edit and delete NTP servers for one bucket; on a collective, G adds or removes the global list."""
         while True:
-            rows = self._ntp_rows(bucket)
+            # off: index of the first own row (the "global" entry, if any, is first).
+            rows, off = self._own_rows(bucket, "ntp_servers")
+            own = rows[off:]
             print(f"\n  {title} > NTP servers")
-            if not rows:
+            if collective:
+                print(self._global_status(bool(off), len(own)))
+            if not own:
                 print("      (none)")
-            for n, row in enumerate(rows, 1):
+            for n, row in enumerate(own, 1):
                 print(f"  {n:>2}) {self._ntp_line(row)}")
-            print("   A) Add   E) Edit   D) Delete   B) Back")
+            print("   A) Add   E) Edit   D) Delete   " + ("G) Global on/off   " if collective else "") + "B) Back")
             print(self.NAV_LINE)
-            choice = _pick("Select A, E, D, B, V, S or Q: ", ["a", "e", "d", "b", "v", "s", "q"])
+            keys = ["a", "e", "d", "b", "v", "s", "q"] + (list(self.GLOBAL_KEYS) if collective else [])
+            choice = _pick(f"Select A, E, D, {'G, ' if collective else ''}B, V, S or Q: ", keys)
             if choice == "b":
                 return
             if self.nav(choice):
+                continue
+            if choice in self.GLOBAL_KEYS:
+                self._toggle_global(bucket, "ntp_servers")
                 continue
             if choice == "a":
                 row = _cancellable(self._ntp_form, {})
                 if row:
                     rows.append(row)
                 continue
-            if not rows:
+            if not own:
                 print("      No servers yet.", file=sys.stderr)
                 continue
-            n = self._row_number(len(rows))
+            n = self._row_number(len(own))
             if n is None:
                 continue
             if choice == "d":
-                if prompt_yes(f"      Delete {self._ntp_line(rows[n - 1])}? [y/N]: "):
-                    rows.pop(n - 1)
+                if prompt_yes(f"      Delete {self._ntp_line(own[n - 1])}? [y/N]: "):
+                    rows.pop(off + n - 1)
                 continue
-            old = rows[n - 1]
+            old = own[n - 1]
             start = old if isinstance(old, dict) else {"hostname": old} if isinstance(old, str) else {}
             row = _cancellable(self._ntp_form, start)
             if row:
-                rows[n - 1] = row
+                rows[off + n - 1] = row
 
     def _ntp_form(self, start: Dict[str, Any]) -> Optional[Dict[str, str]]:
         """Ask hostname, keyType (pick), keyNo and key; Enter keeps each current part. None when cancelled or refused.
@@ -93,6 +93,11 @@ class NtpPages:
                 # too, through _cancellable, and stays on this page).
                 print("      Not added.")
                 return None
+            if is_marker(host):
+                # "global" is the list-level entry, not a server; G on the list adds it.
+                print("      \"global\" is not a server name. Use G on the NTP list to include the global servers.",
+                      file=sys.stderr)
+                continue
             if not _has_control(host) and is_valid_host(host):
                 break
             print("      Enter an IP address or FQDN (for example ntp.example.com).", file=sys.stderr)

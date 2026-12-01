@@ -22,8 +22,9 @@ class LoginCheck:
             # The tools' own rule (collective value, else global), so test login
             # and a tool run always use the same value.
             eff[key] = resolve_field(col, self.doc, key)
-        own_ntp = col.get("ntp_servers")
-        eff["ntp_servers"] = own_ntp if isinstance(own_ntp, list) and own_ntp else (self.doc.get("ntp_servers") or [])
+        # Own list, global list, or both with the "global" entry: the same
+        # merge menu 5 makes, so the SHA384 check sees the servers it will send.
+        eff["ntp_servers"] = [row for row, _tag in self._merged_list(col, "ntp_servers")[0]]
         return eff
 
     def test_login(self, number: int, col: Dict[str, Any]) -> bool:

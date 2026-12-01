@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 
 from core.utils import halt
 from core.checks import is_valid_host
+from core.overrides import GLOBAL_MARKER, is_marker, merge_by_key, split_global
 
 
 def canonical_ntp_key_type(raw: Any) -> str:
@@ -100,8 +101,14 @@ def parse_ntp_servers_checked(value: Any) -> List[Dict[str, str]]:
         return []
     if not isinstance(value, list):
         raise ValueError("ntp_servers must be an array")
-    out: List[Dict[str, str]] = []
+    out: List[Any] = []
     for item in value:
+        if is_marker(item):
+            # The "global" entry (core.overrides): kept so resolve_ntp_servers
+            # can add the global list; never read as a server named "global".
+            if GLOBAL_MARKER not in out:
+                out.append(GLOBAL_MARKER)
+            continue
         if isinstance(item, str):
             host = _reject_controls("hostname", item.strip())
             if not host:
@@ -139,8 +146,17 @@ def parse_ntp_servers_checked(value: Any) -> List[Dict[str, str]]:
 
 
 def resolve_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
-    """The collective's NTP list wins when it is non-empty; otherwise top-level. Both go through the same row checks, and a bad row halts with E12."""
+    """The NTP list a collective uses. Rows go through the same checks, and a bad row halts with E12.
+
+    The collective's own list wins when it is non-empty; with the "global"
+    entry (core.overrides) it is the global list plus its own, an own server
+    with a global server's hostname replacing it. Otherwise the global list.
+    """
     local = col.get("ntp_servers")
+    _g, global_rows = split_global(parse_ntp_servers(creds.get("ntp_servers")))
     if isinstance(local, list) and local:
-        return parse_ntp_servers(local)
-    return parse_ntp_servers(creds.get("ntp_servers"))
+        include, own = split_global(parse_ntp_servers(local))
+        if include:
+            return merge_by_key(global_rows, own, lambda r: str(r.get("hostname") or "").lower())
+        return own
+    return global_rows

@@ -24,6 +24,7 @@ from config import (
 )
 from getpass import getpass
 
+from core.overrides import split_global
 from core.ntp_model import NTP_KEY_NO_MAX, ntp_key_error, ntp_key_no_ok, parse_ntp_servers, resolve_ntp_servers
 from core.utils import (
     REPO_ROOT,
@@ -31,7 +32,7 @@ from core.utils import (
     prompt_until_valid,
     prompt_yes,
 )
-from core.checks import expand_exclude_tokens, is_valid_host
+from core.checks import expand_exclude_tokens, is_valid_host, normalize_allow_source
 
 CREDENTIALS_PATH = os.path.join(REPO_ROOT, CREDENTIALS_FILENAME)
 
@@ -120,12 +121,33 @@ def stig_password_errors(password: str) -> List[str]:
 
 
 def resolve_allowed_sources(col: dict, creds: dict) -> Dict[str, list]:
-    """An empty row inherits the global map. A missing map stays empty so the tool halts before login."""
+    """The allowed_sources map a collective uses. An empty row inherits the global map; a missing map stays empty so the tool halts before login.
+
+    A collective map with the "global" entry in any slot (core.overrides)
+    starts from the global map: slots it does not name keep the global rows, a
+    slot with "global" gets the global rows plus its own (the same row is not
+    listed twice), and a slot without it replaces only that slot. Without
+    "global" anywhere the collective map replaces the global one, as before.
+    """
+    from core.overrides import has_global_slot, overlay_allowed
+
     local = col.get("allowed_sources")
-    if isinstance(local, dict) and local:
-        return local
     top = creds.get("allowed_sources")
-    return top if isinstance(top, dict) else {}
+    top = top if isinstance(top, dict) else {}
+    if isinstance(local, dict) and local:
+        if has_global_slot(local):
+            return overlay_allowed(top, local, _allow_row_key)
+        return local
+    return top
+
+
+def _allow_row_key(row: Any) -> Any:
+    """Match key for an allowed-sources row (address, prefix, NIC as menu 6 compares them); a bad row keys on its text."""
+    try:
+        norm = normalize_allow_source(row)
+    except ValueError:
+        return repr(row)
+    return (norm["address"], norm["netmask"], norm.get("nic") or "")
 
 
 def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
@@ -658,7 +680,9 @@ def _prepare_collectives(
             if not (col.get(key) or "").strip():
                 inherited = resolve_field(col, creds, key)
                 col[key] = inherited
-        if not col.get("ntp_servers"):
+        # Empty inherits the global list; a list with the "global" entry is
+        # merged now, so no tool after this sees the bare "global" text.
+        if not col.get("ntp_servers") or split_global(col["ntp_servers"])[0]:
             col["ntp_servers"] = resolve_ntp_servers(col, creds)
 
     flags = {

@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import config  # read at call time so LAB_MODE / CNSA_STRICT are current
 from core.color import bad, caution, dim
+from core.overrides import is_marker, split_global
 from core.utils import clean_for_terminal, prompt_yes
 from tools.credentials.ask import _ask, _cancellable, _pick, ask_secret, ask_value
 from tools.credentials.rules import _lab, field_error, field_hint
@@ -14,9 +15,9 @@ class SnmpPages:
 
     @staticmethod
     def _snmp_count(value: Any) -> int:
-        """Rows in an SNMP list, or set values in snmp_system, for the page notes."""
+        """Own rows in an SNMP list (the "global" entry is not a row), or set values in snmp_system, for the page notes."""
         if isinstance(value, list):
-            return len(value)
+            return len(split_global(value)[1])
         if isinstance(value, dict):
             return sum(1 for v in value.values() if isinstance(v, str) and v.strip())
         return 0
@@ -38,48 +39,60 @@ class SnmpPages:
         return (f"{name:<16} {row.get('access') or 'ro'} {row.get('level') or 'priv':<6} {auth}/{priv}  "
                 f"passphrases {secrets}  {view}{warn}")
 
-    def snmp_users_page(self, bucket: Dict[str, Any], title: str) -> None:
-        """List, add, edit and delete SNMP users for one bucket. A collective's list replaces the global one."""
+    def snmp_users_page(self, bucket: Dict[str, Any], title: str, *, collective: bool = False) -> None:
+        """List, add, edit and delete SNMP users for one bucket.
+
+        A collective's list replaces the global one, unless G adds the "global"
+        entry: then the boxes get every global user plus these, and a user
+        here with a global user's name replaces that one.
+        """
         while True:
-            rows = bucket.get("snmp_users")
-            if not isinstance(rows, list):
-                rows = []
-                bucket["snmp_users"] = rows
+            # off: index of the first own row (the "global" entry, if any, is first).
+            rows, off = self._own_rows(bucket, "snmp_users")
+            own = rows[off:]
             print(f"\n  {title} > SNMP users")
-            if not rows:
+            if collective:
+                print(self._global_status(bool(off), len(own)))
+            if not own:
                 print("      (none)")
-            for n, row in enumerate(rows, 1):
+            for n, row in enumerate(own, 1):
                 print(f"  {n:>2}) {self._snmp_user_line(row)}")
-            print("   A) Add   E) Edit   D) Delete   B) Back")
+            print("   A) Add   E) Edit   D) Delete   " + ("G) Global on/off   " if collective else "") + "B) Back")
             print(self.NAV_LINE)
-            choice = _pick("Select A, E, D, B, V, S or Q: ", ["a", "e", "d", "b", "v", "s", "q"])
+            keys = ["a", "e", "d", "b", "v", "s", "q"] + (list(self.GLOBAL_KEYS) if collective else [])
+            choice = _pick(f"Select A, E, D, {'G, ' if collective else ''}B, V, S or Q: ", keys)
             if choice == "b":
                 if not rows:
                     bucket.pop("snmp_users", None)
                 return
             if self.nav(choice):
                 continue
+            if choice in self.GLOBAL_KEYS:
+                self._toggle_global(bucket, "snmp_users")
+                continue
             if choice == "a":
-                taken = {str(r.get("name") or "").lower() for r in rows if isinstance(r, dict)}
+                # Names must be unique within this list only: the same name as a
+                # global user is how a collective replaces that user.
+                taken = {str(r.get("name") or "").lower() for r in own if isinstance(r, dict)}
                 row = _cancellable(lambda start: self._snmp_user_form(start, taken), {})
                 if row:
                     rows.append(row)
                 continue
-            if not rows:
+            if not own:
                 print("      No users yet.", file=sys.stderr)
                 continue
-            n = self._row_number(len(rows))
+            n = self._row_number(len(own))
             if n is None:
                 continue
             if choice == "d":
-                if prompt_yes(f"      Delete SNMP user {self._snmp_user_line(rows[n - 1]).split()[0]}? [y/N]: "):
-                    rows.pop(n - 1)
+                if prompt_yes(f"      Delete SNMP user {self._snmp_user_line(own[n - 1]).split()[0]}? [y/N]: "):
+                    rows.pop(off + n - 1)
                 continue
-            old = rows[n - 1] if isinstance(rows[n - 1], dict) else {}
-            taken = {str(r.get("name") or "").lower() for i, r in enumerate(rows, 1) if isinstance(r, dict) and i != n}
+            old = own[n - 1] if isinstance(own[n - 1], dict) else {}
+            taken = {str(r.get("name") or "").lower() for i, r in enumerate(own, 1) if isinstance(r, dict) and i != n}
             row = _cancellable(lambda start: self._snmp_user_form(start, taken), dict(old))
             if row:
-                rows[n - 1] = row
+                rows[off + n - 1] = row
 
     @staticmethod
     def _choose(label: str, options: Tuple[str, ...], current: str, note: str = "") -> str:
@@ -235,39 +248,48 @@ class SnmpPages:
                 bucket["snmp_system"] = values
                 break
 
-    def snmp_extra_page(self, bucket: Dict[str, Any], title: str) -> None:
-        """Other snmpd.conf lines, one directive each, checked against the block list as they are typed."""
+    def snmp_extra_page(self, bucket: Dict[str, Any], title: str, *, collective: bool = False) -> None:
+        """Other snmpd.conf lines, one directive each, checked against the block list as they are typed.
+
+        On a collective, G adds or removes the "global" entry: the global lines
+        plus these (the same line is not written twice).
+        """
         from core.snmp_model import extra_line_error
 
         while True:
-            rows = bucket.get("snmp_extra_lines")
-            if not isinstance(rows, list):
-                rows = []
-                bucket["snmp_extra_lines"] = rows
+            # off: index of the first own row (the "global" entry, if any, is first).
+            rows, off = self._own_rows(bucket, "snmp_extra_lines")
+            own = rows[off:]
             print(f"\n  {title} > SNMP extra lines")
-            if not rows:
+            if collective:
+                print(self._global_status(bool(off), len(own)))
+            if not own:
                 print("      (none)")
-            for n, line in enumerate(rows, 1):
+            for n, line in enumerate(own, 1):
                 print(f"  {n:>2}) {clean_for_terminal(str(line))[:90]}")
-            print("   A) Add   E) Edit   D) Delete   B) Back")
+            print("   A) Add   E) Edit   D) Delete   " + ("G) Global on/off   " if collective else "") + "B) Back")
             print(self.NAV_LINE)
-            choice = _pick("Select A, E, D, B, V, S or Q: ", ["a", "e", "d", "b", "v", "s", "q"])
+            keys = ["a", "e", "d", "b", "v", "s", "q"] + (list(self.GLOBAL_KEYS) if collective else [])
+            choice = _pick(f"Select A, E, D, {'G, ' if collective else ''}B, V, S or Q: ", keys)
             if choice == "b":
                 if not rows:
                     bucket.pop("snmp_extra_lines", None)
                 return
             if self.nav(choice):
                 continue
+            if choice in self.GLOBAL_KEYS:
+                self._toggle_global(bucket, "snmp_extra_lines")
+                continue
             if choice in ("e", "d"):
-                if not rows:
+                if not own:
                     print("      No lines yet.", file=sys.stderr)
                     continue
-                n = self._row_number(len(rows))
+                n = self._row_number(len(own))
                 if n is None:
                     continue
                 if choice == "d":
-                    if prompt_yes(f"      Delete {clean_for_terminal(str(rows[n - 1]))[:60]}? [y/N]: "):
-                        rows.pop(n - 1)
+                    if prompt_yes(f"      Delete {clean_for_terminal(str(own[n - 1]))[:60]}? [y/N]: "):
+                        rows.pop(off + n - 1)
                     continue
             else:
                 n = None
@@ -276,6 +298,11 @@ class SnmpPages:
                 if not line:
                     print("      Not changed.")
                     break
+                if is_marker(line):
+                    # "global" is the list-level entry, not a directive; G on the list adds it.
+                    print("      \"global\" is not an snmpd.conf line. Use G on the list to include the global lines.",
+                          file=sys.stderr)
+                    continue
                 problem = extra_line_error(line)
                 if problem:
                     print(bad(f"      {problem}. Try again.", stream=sys.stderr), file=sys.stderr)
@@ -283,7 +310,7 @@ class SnmpPages:
                 if n is None:
                     rows.append(line.strip())
                 else:
-                    rows[n - 1] = line.strip()
+                    rows[off + n - 1] = line.strip()
                 break
 
     def snmp_warnings(self) -> List[str]:

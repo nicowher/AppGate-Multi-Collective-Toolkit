@@ -1,10 +1,11 @@
 """Menu C's change review: every difference since the file was opened, as an indented tree; secrets only set/changed/cleared."""
 import re
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from core.color import bad, caution, good
 from core.utils import clean_for_terminal
 from core.ntp_model import canonical_ntp_key_type
+from core.overrides import split_global
 from tools.credentials.rules import SECRET_KEYS
 
 
@@ -66,6 +67,25 @@ def _scalar_change(name: str, a: Any, b: Any, *, secret: bool, existed: bool = T
     if b_empty:
         return f"{name}: removed (was {_show(a)})"
     return f"{name}: {_show(a)} -> {_show(b)}"
+
+
+def _global_change(before: Any, after: Any) -> List[str]:
+    """One line when a list gained or lost the "global" entry (core.overrides), else nothing."""
+    was, now = split_global(before)[0], split_global(after)[0]
+    if was == now:
+        return []
+    return ["global entries: " + ("included (global list plus these)" if now else "no longer included")]
+
+
+def _own_only(fn: Callable[[Any, Any], List[str]]) -> Callable[[Any, Any], List[str]]:
+    """A list diff that first reports the "global" entry, then compares only the own rows.
+
+    Without this the entry would read as a server, user or line added or
+    removed.
+    """
+    def wrapped(before: Any, after: Any) -> List[str]:
+        return _global_change(before, after) + fn(split_global(before)[1], split_global(after)[1])
+    return wrapped
 
 
 def _ntp_rows_by_host(rows: Any) -> Dict[str, Dict[str, Any]]:
@@ -130,11 +150,13 @@ def _allow_changes(before: Any, after: Any) -> List[str]:
             a_val, b_val = a_block.get(slot), b_block.get(slot)
             # Only a list holds rows. Anything else (true, a number) is shown, not
             # iterated: iterating it crashed the review and so the whole menu.
-            a_rows = [_allow_row_label(r) for r in a_val] if isinstance(a_val, list) else []
-            b_rows = [_allow_row_label(r) for r in b_val] if isinstance(b_val, list) else []
+            # The "global" entry is reported on its own line, never as a row.
+            a_rows = [_allow_row_label(r) for r in split_global(a_val)[1]]
+            b_rows = [_allow_row_label(r) for r in split_global(b_val)[1]]
             where = f"{clean_for_terminal(str(kind))} > {clean_for_terminal(str(slot))}"
             if b_val is not None and not isinstance(b_val, list) and a_val != b_val:
                 lines.append(f"{where}: not a list ({type(b_val).__name__}); edit or delete it")
+            lines += [f"{where}: {line}" for line in _global_change(a_val, b_val)]
             lines += [f"{where}: added {r}" for r in b_rows if r not in a_rows]
             lines += [f"{where}: removed {r}" for r in a_rows if r not in b_rows]
     return lines
@@ -215,15 +237,15 @@ def _bucket_changes(before: Dict[str, Any], after: Dict[str, Any], indent: str) 
         line = _scalar_change(str(key), a, b, secret=key in SECRET_KEYS, existed=key in before)
         if line:
             lines.append(indent + line)
-    ntp = _ntp_changes(before.get("ntp_servers"), after.get("ntp_servers"))
+    ntp = _own_only(_ntp_changes)(before.get("ntp_servers"), after.get("ntp_servers"))
     if ntp:
         lines += [f"{indent}NTP servers:"] + [f"{indent}  {line}" for line in ntp]
     allow = _allow_changes(before.get("allowed_sources"), after.get("allowed_sources"))
     if allow:
         lines += [f"{indent}Allowed sources:"] + [f"{indent}  {line}" for line in allow]
-    for title, fn, key in (("SNMP users", _snmp_user_changes, "snmp_users"),
+    for title, fn, key in (("SNMP users", _own_only(_snmp_user_changes), "snmp_users"),
                            ("SNMP system info", _snmp_system_changes, "snmp_system"),
-                           ("SNMP extra lines", _snmp_extra_changes, "snmp_extra_lines")):
+                           ("SNMP extra lines", _own_only(_snmp_extra_changes), "snmp_extra_lines")):
         found = fn(before.get(key), after.get(key))
         if found:
             lines += [f"{indent}{title}:"] + [f"{indent}  {line}" for line in found]

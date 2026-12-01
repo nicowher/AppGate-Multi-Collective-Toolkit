@@ -6,6 +6,7 @@ from config import ALLOW_SOURCES_SLOT_PARENT
 from core.color import bad
 from core.utils import clean_for_terminal, prompt_yes
 from core.checks import normalize_allow_source
+from core.overrides import has_global_slot, split_global
 from tools.credentials.ask import _ask, _cancellable, _pick
 from tools.credentials.rules import ALLOW_TYPES, _has_control, allow_slots
 
@@ -15,13 +16,13 @@ class AllowPages:
 
     @staticmethod
     def _allow_count(src: Any) -> int:
-        """Total rows in an allowed_sources map (all types and slots)."""
+        """Total own rows in an allowed_sources map (all types and slots); the "global" entry is not a row."""
         if not isinstance(src, dict):
             return 0
         total = 0
         for block in src.values():
             if isinstance(block, dict):
-                total += sum(len(rows) for rows in block.values() if isinstance(rows, list))
+                total += sum(len(split_global(rows)[1]) for rows in block.values() if isinstance(rows, list))
         return total
 
     @staticmethod
@@ -32,7 +33,7 @@ class AllowPages:
                 return key
         return kind
 
-    def allow_types_page(self, bucket: Dict[str, Any], title: str) -> None:
+    def allow_types_page(self, bucket: Dict[str, Any], title: str, *, collective: bool = False) -> None:
         """Level 1: appliance type ("all" applies to every box)."""
         while True:
             src = bucket.get("allowed_sources")
@@ -40,6 +41,15 @@ class AllowPages:
                 src = {}
                 bucket["allowed_sources"] = src
             print(f"\n  {title} > Allowed sources")
+            if collective:
+                # The rule in core/overrides.py, said once where the operator starts.
+                if has_global_slot(src):
+                    print("      Global entries: included in at least one slot. Slots with no rows here keep the global rows;")
+                    print("      a slot with rows and no global entry replaces only that slot.")
+                elif self._allow_count(src):
+                    print("      Global entries: not included. These rows replace the whole global map (G on a slot's list adds global).")
+                else:
+                    print("      No rows here, so the global map is used (G on a slot's list adds global to that slot).")
             for n, kind in enumerate(ALLOW_TYPES, 1):
                 block = src.get(self._type_key(src, kind))
                 count = self._allow_count({kind: block}) if isinstance(block, dict) else 0
@@ -55,9 +65,9 @@ class AllowPages:
                 print("      Invalid choice.", file=sys.stderr)
                 continue
             kind = ALLOW_TYPES[int(choice) - 1]
-            self.allow_slots_page(src, kind, title)
+            self.allow_slots_page(src, kind, title, collective=collective)
 
-    def allow_slots_page(self, src: Dict[str, Any], kind: str, title: str) -> None:
+    def allow_slots_page(self, src: Dict[str, Any], kind: str, title: str, *, collective: bool = False) -> None:
         """Level 2: the slots that exist for this type (SSH, SPA, Admin, HTTPS, Ping, SNMP)."""
         standard = allow_slots(kind)
         while True:
@@ -76,7 +86,9 @@ class AllowPages:
                 if slot in extra:
                     note = ("  (not a standard slot for this type)" if slot in ALLOW_SOURCES_SLOT_PARENT
                             else "  (unknown slot; menu 6 ignores it)")
-                print(f"  {n:>2}) {clean_for_terminal(str(slot)):<8} {len(rows) if isinstance(rows, list) else 0} row(s){note}")
+                include, own = split_global(rows)
+                plus = "global + " if include else ""
+                print(f"  {n:>2}) {clean_for_terminal(str(slot)):<8} {plus}{len(own)} row(s){note}")
             print("   B) Back")
             print(self.NAV_LINE)
             choice = _ask("Select a number, B, V, S or Q: ").lower()
@@ -87,26 +99,42 @@ class AllowPages:
             if not choice.isdigit() or not 1 <= int(choice) <= len(slots):
                 print("      Invalid choice.", file=sys.stderr)
                 continue
-            self.allow_rows_page(src, kind, slots[int(choice) - 1], title)
+            self.allow_rows_page(src, kind, slots[int(choice) - 1], title, collective=collective)
 
-    def allow_rows_page(self, src: Dict[str, Any], kind: str, slot: str, title: str) -> None:
-        """Level 3: rows of address / netmask / NIC. Each row passes the same check menu 6 uses before a PUT."""
+    def allow_rows_page(self, src: Dict[str, Any], kind: str, slot: str, title: str, *, collective: bool = False) -> None:
+        """Level 3: rows of address / netmask / NIC. Each row passes the same check menu 6 uses before a PUT.
+
+        On a collective, G adds or removes the "global" entry for this slot only.
+        """
         while True:
             key = self._type_key(src, kind)
             block = src.get(key)
-            rows = block.get(slot) if isinstance(block, dict) else None
-            rows = rows if isinstance(rows, list) else []
+            if isinstance(block, dict) and isinstance(block.get(slot), list):
+                # off: index of the first own row (the "global" entry, if any, is first).
+                rows, off = self._own_rows(block, slot)
+            else:
+                rows, off = [], 0
+            own = rows[off:]
             print(f"\n  {title} > Allowed sources > {kind} > {slot}")
-            if not rows:
+            if collective:
+                print(self._global_status(bool(off), len(own)))
+            if not own:
                 print("      (none)")
-            for n, row in enumerate(rows, 1):
+            for n, row in enumerate(own, 1):
                 print(f"  {n:>2}) {self._allow_line(row)}")
-            print("   A) Add   E) Edit   D) Delete   B) Back")
+            print("   A) Add   E) Edit   D) Delete   " + ("G) Global on/off   " if collective else "") + "B) Back")
             print(self.NAV_LINE)
-            choice = _pick("Select A, E, D, B, V, S or Q: ", ["a", "e", "d", "b", "v", "s", "q"])
+            keys = ["a", "e", "d", "b", "v", "s", "q"] + (list(self.GLOBAL_KEYS) if collective else [])
+            choice = _pick(f"Select A, E, D, {'G, ' if collective else ''}B, V, S or Q: ", keys)
             if choice == "b":
                 return
             if self.nav(choice):
+                continue
+            if choice in self.GLOBAL_KEYS:
+                # Type and slot are created here too, so "global" alone can be stored.
+                if not isinstance(src.get(key), dict):
+                    src[key] = {}
+                self._toggle_global(src[key], slot)
                 continue
             if choice == "a":
                 row = _cancellable(self._allow_form, {})
@@ -118,19 +146,19 @@ class AllowPages:
                         src[key][slot] = []
                     src[key][slot].append(row)
                 continue
-            if not rows:
+            if not own:
                 print("      No rows yet.", file=sys.stderr)
                 continue
-            n = self._row_number(len(rows))
+            n = self._row_number(len(own))
             if n is None:
                 continue
             if choice == "d":
-                if prompt_yes(f"      Delete {self._allow_line(rows[n - 1])}? [y/N]: "):
-                    rows.pop(n - 1)
+                if prompt_yes(f"      Delete {self._allow_line(own[n - 1])}? [y/N]: "):
+                    rows.pop(off + n - 1)
                 continue
-            row = _cancellable(self._allow_form, rows[n - 1] if isinstance(rows[n - 1], dict) else {})
+            row = _cancellable(self._allow_form, own[n - 1] if isinstance(own[n - 1], dict) else {})
             if row:
-                rows[n - 1] = row
+                rows[off + n - 1] = row
 
     @staticmethod
     def _allow_line(row: Any) -> str:

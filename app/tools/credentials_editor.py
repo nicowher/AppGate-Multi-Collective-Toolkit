@@ -28,7 +28,7 @@ SNMP, collectives, test login) that CredentialsEditor combines.
 import copy
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 _APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _APP_DIR not in sys.path:
@@ -37,6 +37,7 @@ if _APP_DIR not in sys.path:
 from config import CREDENTIALS_BACKUP_KEEP, CREDENTIALS_FILENAME, DEBUG
 from core.color import bad, caution, dim, good  # noqa: E402
 from core.fileperm import FilePermError, require_private_file
+from core.overrides import has_global_slot, join_global, merge_by_key, split_global
 from core.utils import REPO_ROOT, clean_for_terminal, display_path, print_error, prompt_yes
 from tools.credentials.ask import _ask, _pick, ask_secret, ask_value
 from tools.credentials.document import (
@@ -222,15 +223,21 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
             for n, (key, label, secret) in enumerate(FIELDS, 1):
                 shown = self._display_override(bucket, key, secret) if collective else self._display(bucket, key, secret)
                 print(f"  {n:>2}) {label:<30} {shown}")
-            n_ntp = len(bucket.get("ntp_servers") or []) if isinstance(bucket.get("ntp_servers"), list) else 0
-            n_allow = self._allow_count(bucket.get("allowed_sources"))
-            ntp_note = f"{n_ntp} server(s)" if n_ntp else ("inherits global" if collective else "none")
-            allow_note = f"{n_allow} row(s)" if n_allow else ("inherits global" if collective else "none")
+            # Counts leave out the "global" entry; the note says whether a
+            # collective's list adds to the global one or replaces it.
+            ntp_global, ntp_own = split_global(bucket.get("ntp_servers"))
+            ntp_note = self._list_note(ntp_global, len(ntp_own), "server(s)", collective)
+            allow = bucket.get("allowed_sources")
+            allow_note = self._list_note(has_global_slot(allow), self._allow_count(allow), "row(s)", collective)
             print(f"  {len(FIELDS) + 1:>2}) {'NTP servers >':<30} {ntp_note}")
             print(f"  {len(FIELDS) + 2:>2}) {'Allowed sources >':<30} {allow_note}")
             for i, (key, label, unit) in enumerate(SNMP_LEVELS, len(FIELDS) + 3):
                 count = self._snmp_count(bucket.get(key))
-                note = f"{count} {unit}" if count else ("inherits global" if collective else "none")
+                if key == "snmp_system":
+                    # Named values, not a list: a collective that sets any uses only its own.
+                    note = f"{count} {unit}" if count else ("inherits global" if collective else "none")
+                else:
+                    note = self._list_note(split_global(bucket.get(key))[0], count, unit, collective)
                 print(f"  {i:>2}) {label + ' >':<30} {note}")
             print("   B) Back")
             print(self.NAV_LINE)
@@ -247,15 +254,15 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                 key, label, secret = FIELDS[n - 1]
                 self.edit_field(bucket, key, label, secret, collective=collective)
             elif n == len(FIELDS) + 1:
-                self.ntp_page(bucket, title)
+                self.ntp_page(bucket, title, collective=collective)
             elif n == len(FIELDS) + 2:
-                self.allow_types_page(bucket, title)
+                self.allow_types_page(bucket, title, collective=collective)
             elif n == len(FIELDS) + 3:
-                self.snmp_users_page(bucket, title)
+                self.snmp_users_page(bucket, title, collective=collective)
             elif n == len(FIELDS) + 4:
                 self.snmp_system_page(bucket, title)
             else:
-                self.snmp_extra_page(bucket, title)
+                self.snmp_extra_page(bucket, title, collective=collective)
 
     # ----- NTP servers
 
@@ -267,6 +274,76 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
             return int(raw)
         print("      Invalid row number.", file=sys.stderr)
         return None
+
+    # ----- "global" in a collective's list (core/overrides.py)
+
+    GLOBAL_KEYS = ("g", "global")
+
+    @staticmethod
+    def _own_rows(holder: Dict[str, Any], key: str) -> Tuple[List[Any], int]:
+        """The stored list with any "global" entry moved to the front (once), and the index of the first own row.
+
+        Pages number, edit and delete only rows from that index on, so the
+        "global" entry is never shown as a row or removed by a row number; G is
+        the one way to add or remove it. The list is rewritten only when the
+        entry was elsewhere or repeated, so opening a page is not a change.
+        """
+        rows = holder.get(key)
+        include, own = split_global(rows)
+        want = join_global(include, own)
+        if not isinstance(rows, list) or rows != want:
+            holder[key] = want
+            rows = want
+        return rows, 1 if include else 0
+
+    @staticmethod
+    def _toggle_global(holder: Dict[str, Any], key: str) -> None:
+        """G on a collective's list page: add or remove the "global" entry, keeping the own rows."""
+        include, own = split_global(holder.get(key))
+        holder[key] = join_global(not include, own)
+        print("      Global entries: " + ("included." if not include else "not included."))
+
+    @staticmethod
+    def _global_status(include: bool, own_count: int) -> str:
+        """The line under a collective's list title: what the tools will use from it."""
+        if include:
+            return "      Global entries: included (G toggles). The tools use the global list plus the rows below; a row that matches a global one replaces it."
+        if own_count:
+            return "      Global entries: not included (G toggles). The rows below replace the global list."
+        return "      Global entries: not included (G toggles). No rows here, so the global list is used."
+
+    # Match keys per list, the same ones the tools merge on (core.overrides.merge_by_key).
+    LIST_KEYS = {
+        "ntp_servers": lambda r: str(r.get("hostname") or "").lower() if isinstance(r, dict) else str(r).strip().lower(),
+        "snmp_users": lambda r: str(r.get("name") or "").lower() if isinstance(r, dict) else repr(r),
+        "snmp_extra_lines": lambda r: str(r).strip(),
+    }
+
+    def _merged_list(self, col: Dict[str, Any], key: str) -> Tuple[List[Tuple[Any, str]], str]:
+        """The list a tool would use for this collective, each row tagged "own" or "global", and the overall source.
+
+        The tools' rule (own list replaces global; with "global" it is global
+        plus own, an own row with a matching key replacing the global one) but
+        without their row checks, so a bad row is shown, never a halt.
+        """
+        include, own = split_global(col.get(key))
+        _g, glob = split_global(self.doc.get(key))
+        if own and not include:
+            return [(r, "own") for r in own], "own"
+        if not include:
+            return [(r, "global") for r in glob], "global"
+        merged = merge_by_key(glob, own, self.LIST_KEYS[key])
+        tagged = [(r, "own" if any(r is o for o in own) else "global") for r in merged]
+        return tagged, "global + own" if own else "global"
+
+    @staticmethod
+    def _list_note(include: bool, count: int, unit: str, collective: bool) -> str:
+        """The fields-page note for one list: count, and for a collective whether global is inherited or added."""
+        if not collective:
+            return f"{count} {unit}" if count else "none"
+        if include:
+            return f"global + {count} {unit}"
+        return f"{count} {unit} (replaces global)" if count else "inherits global"
 
     # ----- allowed sources
 

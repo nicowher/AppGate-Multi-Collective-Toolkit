@@ -434,16 +434,34 @@ def _pick(col: dict, creds: dict, key: str, empty: Any) -> Any:
 
 
 def resolve_snmp(col: dict, creds: dict, *, lab: Optional[bool] = None) -> SnmpConfig:
-    """One collective's SNMP configuration. Raises ValueError (every problem, no secrets) for the caller to halt with E21."""
+    """One collective's SNMP configuration. Raises ValueError (every problem, no secrets) for the caller to halt with E21.
+
+    A collective list with the "global" entry (core.overrides) adds to the
+    global list: global users plus its own (an own user with a global user's
+    name replaces it), global extra lines plus its own. Without it, a
+    collective list replaces the global one.
+    """
+    from core.overrides import merge_by_key, split_global
+
     errors = []
     cfg = SnmpConfig()
-    for attr, key, parser in (("users", "snmp_users", parse_users), ("system", "snmp_system", parse_system),
-                              ("extra", "snmp_extra_lines", parse_extra_lines)):
+    try:
+        cfg.system = parse_system(_pick(col, creds, "snmp_system", {}))
+    except ValueError as exc:
+        errors.append(f"snmp_system: {exc}")
+    for attr, key, parser, row_key in (("users", "snmp_users", parse_users, lambda u: u.name.lower()),
+                                       ("extra", "snmp_extra_lines", parse_extra_lines, lambda line: line)):
+        own_raw = (col or {}).get(key)
+        include, own = split_global(own_raw)
+        _g, global_rows = split_global((creds or {}).get(key))
         try:
-            if parser is parse_system:
-                setattr(cfg, attr, parser(_pick(col, creds, key, {})))
+            if own_raw not in (None, "", [], {}) and not include:
+                value = parser(own_raw, lab=lab)
+            elif include:
+                value = merge_by_key(parser(global_rows, lab=lab), parser(own, lab=lab), row_key)
             else:
-                setattr(cfg, attr, parser(_pick(col, creds, key, []), lab=lab))
+                value = parser(global_rows if isinstance((creds or {}).get(key), list) else (creds or {}).get(key), lab=lab)
+            setattr(cfg, attr, value)
         except ValueError as exc:
             errors.append(f"{key}: {exc}")
     if errors:

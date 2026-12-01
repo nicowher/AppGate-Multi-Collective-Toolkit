@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.color import dim
 from core.fileperm import FilePermError
+from core.overrides import has_global_slot, split_global
 from core.utils import clean_for_terminal, print_error
 from tools.credentials.ask import _ask, _pick
 from tools.credentials.rules import (
@@ -12,7 +13,6 @@ from tools.credentials.rules import (
     DELETE_WORD,
     FIELDS,
     FIELD_KEYS,
-    SNMP_LEVELS,
     field_error,
     field_hint,
 )
@@ -47,11 +47,20 @@ class CollectivePages:
     def _overrides(self, col: Dict[str, Any]) -> str:
         """Names of the fields this collective sets itself, for the table."""
         names = [key for key in FIELD_KEYS if isinstance(col.get(key), str) and col[key].strip()]
-        if isinstance(col.get("ntp_servers"), list) and col["ntp_servers"]:
-            names.append("ntp_servers")
-        if self._allow_count(col.get("allowed_sources")):
+        # A list with the "global" entry adds to the global one; "+global" says so.
+        for key in ("ntp_servers", "snmp_users", "snmp_extra_lines"):
+            include, own = split_global(col.get(key))
+            if include:
+                names.append(f"{key} (+global)")
+            elif own:
+                names.append(key)
+        allow = col.get("allowed_sources")
+        if has_global_slot(allow):
+            names.append("allowed_sources (+global)")
+        elif self._allow_count(allow):
             names.append("allowed_sources")
-        names += [key for key, _label, _unit in SNMP_LEVELS if self._snmp_count(col.get(key))]
+        if self._snmp_count(col.get("snmp_system")):
+            names.append("snmp_system")
         return ", ".join(names) or "none (all global)"
 
     def view_collectives(self) -> None:
@@ -179,10 +188,13 @@ class CollectivePages:
         """Read-only: every value a tool will use for this collective, and whether it is the collective's own or inherited from Global.
 
         The same rules the tools apply (a field: own value else Global; a list
-        or map: the collective's own when it sets one, else Global's), so the
-        operator does not have to work out inheritance from two pages.
-        Secrets show only set / empty. Includes unsaved edits.
+        or map: the collective's own when it sets one, else Global's; with the
+        "global" entry, Global's plus its own), so the operator does not have
+        to work out inheritance from two pages. Each merged row is tagged own
+        or global. Secrets show only set / empty. Includes unsaved edits.
         """
+        from core.prompts import resolve_allowed_sources
+
         def source(key: str) -> str:
             own = col.get(key)
             return "own" if own not in (None, "", [], {}) else "global"
@@ -194,34 +206,41 @@ class CollectivePages:
         for key, label, secret in FIELDS:
             bucket = col if source(key) == "own" else self.doc
             print(f"   {label:<30} {self._display(bucket, key, secret)}  {dim(source(key))}")
-        ntp = pick("ntp_servers", [])
-        rows = ntp if isinstance(ntp, list) else []
-        print(f"   {'NTP servers':<30} {len(rows)} server(s)  {dim(source('ntp_servers'))}")
-        for row in rows:
-            print(f"      {self._ntp_line(row)}")
-        allow = pick("allowed_sources", {})
-        print(f"   {'Allowed sources':<30} {self._allow_count(allow)} row(s)  {dim(source('allowed_sources'))}")
+        rows, where = self._merged_list(col, "ntp_servers")
+        print(f"   {'NTP servers':<30} {len(rows)} server(s)  {dim(where)}")
+        for row, tag in rows:
+            print(f"      {self._ntp_line(row)}  {dim(tag)}")
+        own_allow = col.get("allowed_sources")
+        allow = resolve_allowed_sources(col, self.doc)
+        where = ("global + own" if has_global_slot(own_allow) else
+                 "own" if isinstance(own_allow, dict) and own_allow else "global")
+        print(f"   {'Allowed sources':<30} {self._allow_count(allow)} row(s)  {dim(where)}")
         for kind, block in (allow.items() if isinstance(allow, dict) else []):
+            own_block = own_allow.get(kind) if isinstance(own_allow, dict) else None
             for slot, slot_rows in (block.items() if isinstance(block, dict) else []):
+                own_rows = own_block.get(slot) if isinstance(own_block, dict) else None
+                own_rows = own_rows if isinstance(own_rows, list) else []
                 if isinstance(slot_rows, list) and slot_rows:
-                    shown = ", ".join(self._allow_line(r) for r in slot_rows)
+                    # Tag rows only when the map is merged; otherwise the header says it all.
+                    shown = ", ".join(
+                        self._allow_line(r) + (f" {dim('own' if any(r is o for o in own_rows) else 'global')}"
+                                               if where == "global + own" else "")
+                        for r in slot_rows)
                     print(f"      {clean_for_terminal(str(kind))} > {clean_for_terminal(str(slot))}: {shown}")
-        users = pick("snmp_users", [])
-        users = users if isinstance(users, list) else []
-        print(f"   {'SNMP users':<30} {len(users)} user(s)  {dim(source('snmp_users'))}")
-        for row in users:
-            print(f"      {self._snmp_user_line(row)}")
+        users, where = self._merged_list(col, "snmp_users")
+        print(f"   {'SNMP users':<30} {len(users)} user(s)  {dim(where)}")
+        for row, tag in users:
+            print(f"      {self._snmp_user_line(row)}  {dim(tag)}")
         system = pick("snmp_system", {})
         system = system if isinstance(system, dict) else {}
         print(f"   {'SNMP system info':<30} {self._snmp_count(system)} value(s)  {dim(source('snmp_system'))}")
         for key, value in system.items():
             if isinstance(value, str) and value.strip():
                 print(f"      {clean_for_terminal(str(key))} {clean_for_terminal(value)[:80]}")
-        extra = pick("snmp_extra_lines", [])
-        extra = extra if isinstance(extra, list) else []
-        print(f"   {'SNMP extra lines':<30} {len(extra)} line(s)  {dim(source('snmp_extra_lines'))}")
-        for line in extra:
-            print(f"      {clean_for_terminal(str(line))[:90]}")
+        extra, where = self._merged_list(col, "snmp_extra_lines")
+        print(f"   {'SNMP extra lines':<30} {len(extra)} line(s)  {dim(where)}")
+        for line, tag in extra:
+            print(f"      {clean_for_terminal(str(line))[:90]}  {dim(tag)}")
         _ask("      Enter to go back: ")
 
     @staticmethod
