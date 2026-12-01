@@ -44,7 +44,7 @@ from core.prompts import (
     collective_for_target,
     prepare_collectives,
 )
-from core.utils import load_credentials, print_error, read_credentials_text, run_tool, write_json_report
+from core.utils import halt, load_credentials, print_error, read_credentials_text, run_tool, write_json_report
 from ssh.client import iter_primed_targets, run_ssh_batch, ssh_password_for
 from ssh.password import CzPassword
 
@@ -61,13 +61,18 @@ def _fail(target: Target, message: str) -> None:
     fail_box(target, human, message, ssh_failure_code(message) or "E13")
 
 
-def _preview(selected: List[Target]) -> None:
+def _preview(selected: List[Target], collectives: Optional[list] = None) -> None:
     """Step 3 preview: one Plan line per box, nothing sent."""
     step_banner("[3/3]", "Set the cz SSH password", f"{boxes(len(selected))}, up to {SSH_CONCURRENCY} at a time")
     for target in selected:
         if target.status == STATUS_FAILED:
             continue
-        print_result(target, "set the password, then log in with it to verify", word="Plan")
+        col = collective_for_target(target, collectives) if collectives else {}
+        same = bool(col) and (col.get("ssh_password_new") or "") == ssh_password_for(target, col)
+        # Same new and current password: the run only changes boxes that reject it.
+        plan = ("log in; set the password only if this box rejects it" if same
+                else "set the password, then log in with it to verify")
+        print_result(target, plan, word="Plan")
         target.status = STATUS_PREVIEW
 
 
@@ -76,11 +81,23 @@ def _apply_live(confirmed: List[Target], collectives: list) -> None:
     step_banner("[3/3]", "Set the cz SSH password", f"{boxes(len(confirmed))}, up to {SSH_CONCURRENCY} at a time")
 
     def _one(target: Target) -> None:
-        """One box in a worker thread: refuse a new password equal to the old, set it, and record a plain failure instead of raising."""
+        """One box in a worker thread: set the new password and verify it, or confirm the box already has it.
+
+        When the new password is the one we log in with (ssh_password and
+        ssh_password_new set the same, to bring stragglers in line), a box that
+        accepts it already has it: nothing is changed and it counts as done. A
+        box that rejects it raises an "(auth)" failure, so the batch asks for
+        that box's correct password on the main thread and runs this again with
+        it; that run sets the new password as usual.
+        """
         col = collective_for_target(target, collectives)
         # print(f"DEBUG czpw: {target.label()} user={col.get('ssh_username')}")
         if (col.get("ssh_password_new") or "") == ssh_password_for(target, col):
-            _fail(target, "new SSH password matches the current one")
+            CzPassword(col["ssh_username"], col["ssh_password_new"]).check_login(
+                target, error="login with the new password failed"
+            )
+            target.status = STATUS_OK
+            print_result(target, "already set; no change")
             return
         out = CzPassword(col["ssh_username"], ssh_password_for(target, col)).set_password(
             target, col["ssh_password_new"]
@@ -168,9 +185,13 @@ def _save_passwords(
     """
     # print(f"DEBUG czpw save: applied={[t.label() for t in selected if t.status == STATUS_OK]}")
     applied = [t for t in selected if t.status == STATUS_OK]
-    if not applied or any(t.status == STATUS_FAILED for t in selected):
+    # Each collective is judged on its own below (all of its boxes changed, or
+    # it is reported as partial). A failed box in one collective used to stop
+    # the save for every collective, so a collective whose boxes all took the
+    # new password kept the old one in the file and its next run failed login.
+    if not applied:
         print(
-            "      credentials.json left unchanged. Not every box took the new password.",
+            "      credentials.json left unchanged. No box took the new password.",
             file=sys.stderr,
         )
         return
@@ -199,12 +220,19 @@ def _save_passwords(
         if len(changed_here) == len(boxes):
             full.add(fqdn)
         else:
-            partial.append((col, len(changed_here), len(boxes)))
-    # print(f"DEBUG czpw save: full={sorted(full)} partial={[(c.get('index'), a, b) for c, a, b in partial]}")
-    for col, n_done, n_all in partial:
+            # Unchanged boxes include any the health check skipped (they are in the
+            # pool now), so a collective with a skipped box is never recorded as done.
+            unchanged = [t for t in boxes if t.appliance_id not in done_ids]
+            partial.append((col, len(changed_here), len(boxes), unchanged))
+    # print(f"DEBUG czpw save: full={sorted(full)} partial={[(c.get('index'), a, b) for c, a, b, _u in partial]}")
+    for col, n_done, n_all, unchanged in partial:
+        names = ", ".join(
+            t.label() + (f" ({t.skip_reason or 'skipped'})" if getattr(t, "skip_reason", "") else "")
+            for t in unchanged
+        )
         print(
             f"      Collective {col.get('index')} ({col.get('fqdn')}): {n_done} of {n_all} boxes now use "
-            "the NEW SSH password; the others still use the old one. credentials.json was not "
+            f"the NEW SSH password; still on the old one: {names}. credentials.json was not "
             "changed for this collective. Run menu 4 on the remaining boxes, or update it by hand.",
             file=sys.stderr,
         )
@@ -292,6 +320,31 @@ def _save_passwords(
     print("      credentials.json updated with the new SSH password.", file=sys.stderr)
 
 
+def _require_stig_new_passwords(collectives: list) -> None:
+    """Stop before login when a collective's new cz password fails the STIG rules (LAB_MODE off).
+
+    The prompt is the other place this rule is checked, and it is skipped
+    when the value is already in credentials.json, so a weak password from the
+    file used to reach every box. The message names the collective and the
+    missing character classes, never the password.
+    """
+    import config as _config
+
+    if getattr(_config, "LAB_MODE", False):
+        return
+    from core.prompts import stig_password_errors
+
+    problems = []
+    for col in collectives:
+        errs = stig_password_errors(str(col.get("ssh_password_new") or ""))
+        if errs:
+            problems.append(f"collective {col.get('index')} ({col.get('fqdn')}): needs {', '.join(errs)}")
+    # print(f"DEBUG czpw: STIG check problems={len(problems)}")
+    if problems:
+        halt("E21", "New cz password does not meet the STIG rules (LAB_MODE off)", *problems,
+             "Set a compliant ssh_password_new in credentials.json (menu C), then run menu 4 again.")
+
+
 def main() -> None:
     """Menu 4: login, inventory, preview, confirm, apply, then update credentials.json only if every box took the new password."""
     warn_insecure_transport()
@@ -299,6 +352,7 @@ def main() -> None:
     collectives = _parse_collectives(creds)
     require_collectives(collectives)
     prepare_collectives(creds, collectives, need_new_password=True)
+    _require_stig_new_passwords(collectives)
     if DEBUG:
         print(
             f"      DEBUG czpw: collectives={len(collectives)}",
@@ -312,7 +366,7 @@ def main() -> None:
     try:
         preview_then_apply(
             selected,
-            preview=lambda: _preview(selected),
+            preview=lambda: _preview(selected, collectives),
             apply=lambda go: _apply_live(go, collectives),
             report=lambda dry, at: _emit_report(collectives, selected, dry_run=dry, started_at=at),
             prompt="Change the SSH password on {boxes} now?",

@@ -1,4 +1,5 @@
 credentials.json
+Old credentials/
 __pycache__/
 *.pyc
 app/vendor/wheels/
@@ -12,3 +13,6 @@ AGENTS.md
 .kilo/
 .claude/settings.local.json
 .claude/commands/
+# Local editor and Kilo app settings, not part of the toolkit.
+.vscode/
+kilo.json

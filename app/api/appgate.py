@@ -46,6 +46,7 @@ from config import (
     LOGIN_BODY_PREVIEW,
     APPLIANCE_LIST_MAX,
     APPLIANCE_LIST_PAGE,
+    STATUS_RIGHT_MIN_PEER,
     APPLIANCE_STATUS_PATH,
     insecure_api_enabled,
 )
@@ -58,7 +59,7 @@ import socket
 import ssl
 import time
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.ca_pin import CaPinError, require_ca_file
 from core.inventory import (
@@ -71,13 +72,22 @@ from core.inventory import (
     is_selectable,
     status_self_ips,
 )
-from core.utils import clean_for_terminal, is_ip, print_error, redact_preview
+from core.utils import clean_for_terminal, is_ip, peer_major, print_error, redact_preview
 
 
 from .allow_sources import AllowSourcesMixin
 from .errors import AppliancePutError
 from .ntp import NtpMixin
 from .snmp import SnmpMixin
+
+def _privilege_name(value: Any) -> str:
+    """A privilege type or target name for comparing: no spaces, underscores or case.
+
+    One rule for the rights check and the extra-rights list, so "Check
+    Status", "CheckStatus" and "check_status" are the same right in both.
+    """
+    return str(value or "").replace(" ", "").replace("_", "").lower()
+
 
 def _strip_controls(text: str) -> str:
     """A Controller error must not rewrite the operator terminal. Multi-line text keeps its line breaks."""
@@ -207,7 +217,7 @@ class _DebugHttp:
 
 
 def _http():
-    """requests itself, or a CNSA-only session when CNSA_STRICT is on. Read per call so menu C applies at once.
+    """requests itself, or a CNSA-only session when CNSA_STRICT is on. Read per call so menu S applies at once.
 
     With DEBUG, the choice is wrapped so every request prints one line.
     """
@@ -281,6 +291,17 @@ def _range_total(body_range: str) -> Optional[int]:
     except ValueError:
         # print(f"DEBUG paging: unreadable range total {text[:40]!r}")
         return None
+
+
+def _cert_name_mismatch(exc: Any) -> bool:
+    """True when a TLS failure is the certificate not listing the host name we dialed.
+
+    That is not "unreachable" and not "untrusted CA": the Controller answered
+    and its CA is trusted, but its certificate does not name this FQDN. Saying
+    so points the operator at the certificate, not at the network.
+    """
+    text = str(exc).lower()
+    return "hostname mismatch" in text or "doesn't match" in text or "not valid for" in text
 
 
 def _status_lacks_details(items: Any) -> bool:
@@ -443,6 +464,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         self._appliance_match: Dict[str, str] = {}
         self._rollback: Dict[str, tuple] = {}
         self._logout_registered = False
+        # Set at login from the reply's user.privileges (None until then, or when not listed).
+        self.login_privileges: Optional[list] = None
         self.headers: Dict[str, str] = {
             "Accept": f"application/vnd.appgate.peer-v{self.api_version}+json",
             "Content-Type": "application/json",
@@ -547,7 +570,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     allow_redirects=False,
                 )
             except requests.exceptions.RequestException as exc:
-                last = str(exc)
+                # A certificate that does not name this host gets a short reason, not the urllib3 chain.
+                last = "the certificate does not list this name" if _cert_name_mismatch(exc) else str(exc)
                 if DEBUG:
                     print(f"      DEBUG version GET failed accept={accept!r} err={exc}", file=sys.stderr)
                 continue
@@ -582,12 +606,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         print(f"      API version probe failed ({last}); login stays on v{self.api_version}", file=sys.stderr)
 
     def _peer_major(self) -> int:
-        """peerVersion is '24' or '25'. A non-numeric value stays on the v24 login body."""
-        raw = str(self.api_version).split(".", 1)[0]
-        try:
-            return int(raw)
-        except ValueError:
-            return 24
+        """This Controller's peer version (core.utils.peer_major). A non-numeric value stays on the v24 login body."""
+        return peer_major(self.api_version)
 
     def _identity_provider_names(self) -> list:
         """Provider display names are public. A mismatch is a 403, not a bad password.
@@ -669,6 +689,9 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         """
         provider_name = provider or self.provider
         last_connect_error: Optional[Exception] = None
+        # Why the FQDN failed, for the fallback line: "unreachable" was printed
+        # even when the FQDN answered but its certificate did not name it.
+        fqdn_failure = ""
         pinned = ""
         for host in self.endpoints:
             self._set_endpoint(host)
@@ -736,6 +759,11 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                         f"{host} does not offer CNSA-grade TLS (TLS 1.2, ECDHE AES-256-GCM, P-384, "
                         "RSA keys of 3072 bits or more). CNSA_STRICT is on.",
                     )
+                elif _cert_name_mismatch(exc):
+                    print(f"      TLS: the certificate from {host} does not list that name; trying the next address.",
+                          file=sys.stderr)
+                    if host == self.fqdn:
+                        fqdn_failure = "certificate does not list this name"
                 else:
                     print(
                         f"      TLS verify failed for {host} (self-signed or untrusted CA).",
@@ -813,11 +841,22 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     f"HTTP {response.status_code}."
                 )
             self.headers["Authorization"] = f"Bearer {token}"
+            # The admin's privileges, when the Controller lists them in the login
+            # reply (user.privileges). Menu C reads Edit rights from here: Edit
+            # cannot be probed without a real change. None when not listed.
+            user_info = data.get("user")
+            privs = user_info.get("privileges") if isinstance(user_info, dict) else None
+            self.login_privileges = privs if isinstance(privs, list) else None
+            # print(f"DEBUG login: privileges listed={self.login_privileges is not None} n={len(self.login_privileges or [])}")
             if not self._logout_registered:
                 atexit.register(self.logout)
                 self._logout_registered = True
             if host != self.fqdn and self.fqdn:
-                print(f"      Using IP fallback {host} (FQDN {self.fqdn} unreachable)", file=sys.stderr)
+                why = fqdn_failure or "unreachable"
+                print(f"      Using IP fallback {host} (FQDN {self.fqdn}: {why})", file=sys.stderr)
+                if fqdn_failure:
+                    print("      Hint: reissue the Controller certificate with this FQDN in its subject alternative "
+                          "names, so login does not depend on the IP.", file=sys.stderr)
             if DEBUG:
                 self._debug_tls(host, tls_info)
             return token
@@ -895,20 +934,32 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             print(f"      DEBUG tls {host}: probe failed ({type(exc).__name__})", file=sys.stderr)
 
     def logout(self) -> None:
-        """Drop the bearer token on the Controller. A logout failure must not turn a finished job into a failure."""
+        """Revoke the bearer token on the Controller. A logout failure must not turn a finished job into a failure.
+
+        AppGate's API 24 and 25 specs document logout as POST
+        /admin/authentication/logout (204: "The tokens are revoked
+        immediately"). The old DELETE /admin/login is not in either spec and
+        both Controllers answered 405, so tokens were never revoked.
+        """
         token = self.headers.pop("Authorization", "")
         if not token:
             return
         try:
-            _http().delete(
-                f"{self.base_url}/login",
+            response = _http().post(
+                f"{self.base_url}/authentication/logout",
                 headers={**self.headers, "Authorization": token},
                 verify=self._verify(),
                 timeout=API_TIMEOUT,
                 allow_redirects=False,
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - logout is best effort
+            if DEBUG:
+                print(f"      DEBUG logout: {self.fqdn or self.agip} failed ({type(exc).__name__})", file=sys.stderr)
             return
+        if DEBUG and response.status_code != 204:
+            # Status only: the token is gone from this process either way.
+            print(f"      DEBUG logout: {self.fqdn or self.agip} answered HTTP {response.status_code}, not 204",
+                  file=sys.stderr)
 
     def _handle_login_error(self, response: requests.Response, _username: str, provider: str) -> None:
         """Provide actionable guidance for common 401/403 responses."""
@@ -955,6 +1006,124 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             print(f"ERROR: Login failed (HTTP {response.status_code}): {msg}", file=sys.stderr)
 
         raise RuntimeError(f"Login failed (HTTP {response.status_code})")
+
+    # Rights the tools need (README "API Admin Role"): label, collection probed by a
+    # one-item read-only GET. Edit Appliance has no safe probe; it is read from
+    # the login reply instead.
+    RIGHTS_VIEW_PROBES = (
+        ("View Appliance", "/appliances"),
+        ("View Site", "/sites"),
+        ("View Client Profile", "/client-profiles"),
+    )
+
+    def check_rights(self) -> List[Dict[str, Any]]:
+        """Which of the tools' required admin rights this login has. Read-only; changes nothing.
+
+        Each entry: {"right", "ok" (True / False / None = could not tell), "note"}.
+        Views are proven with a one-item GET (403 = missing). Edit Appliance is
+        read from the privileges in the login reply (type Edit or All on target
+        Appliance or All); a scope limited to tags or IDs is noted, because it
+        may not cover every box. Client Profile View matters on portals only.
+        """
+        out: List[Dict[str, Any]] = []
+        for label, path in self.RIGHTS_VIEW_PROBES:
+            try:
+                # Same request shape as _paged_get (vendor Accept, a 0-49 page): a
+                # one-item "0-0" range was refused with HTTP 422 on a live Controller.
+                response = _http().get(
+                    f"{self.base_url}{path}",
+                    headers=self.headers,
+                    params={"range": f"0-{APPLIANCE_LIST_PAGE - 1}"},
+                    verify=self._verify(),
+                    timeout=API_TIMEOUT,
+                    allow_redirects=False,
+                )
+                code = response.status_code
+            except Exception as exc:  # noqa: BLE001 - one probe failing must not hide the others
+                out.append({"right": label, "ok": None, "note": f"could not check: {type(exc).__name__}"})
+                continue
+            # print(f"DEBUG rights: GET {path} -> {code}")
+            if code in (200, 206):
+                out.append({"right": label, "ok": True, "note": ""})
+            elif code == 403:
+                out.append({"right": label, "ok": False, "note": "missing (HTTP 403)"})
+            else:
+                out.append({"right": label, "ok": None, "note": f"could not check (HTTP {code})"})
+                if DEBUG:
+                    # The Controller's reason (redacted, short) so a 4xx can be explained.
+                    reason = _strip_controls(redact_preview(getattr(response, "text", "") or "", DEBUG_BODY_PREVIEW))
+                    print(f"      DEBUG rights: GET {path} -> {code} {reason!r}", file=sys.stderr)
+        privs = getattr(self, "login_privileges", None)
+        needs_status = self._peer_major() >= STATUS_RIGHT_MIN_PEER
+        if privs is None:
+            out.append({"right": "Edit Appliance", "ok": None,
+                        "note": "the Controller did not list privileges at login; check the Admin Role"})
+            if needs_status:
+                out.append({"right": "Check Status Appliance", "ok": None,
+                            "note": "the Controller did not list privileges at login; check the Admin Role"})
+            return out
+        out.append(self._privilege_entry(privs, "Edit Appliance", ("edit",)))
+        if needs_status:
+            # 7.0 answers the status call with "n/a" for every box (no health,
+            # no CPU) when this right is missing, instead of refusing it.
+            entry = self._privilege_entry(privs, "Check Status Appliance", ("checkstatus",))
+            if entry["ok"] is False:
+                entry["note"] = "missing: appliance health reads n/a on 7.0 without it"
+            out.append(entry)
+        else:
+            out.append({"right": "Check Status Appliance", "ok": True,
+                        "note": f"not needed on this v{self.api_version} Controller"})
+        return out
+
+    def extra_privileges(self) -> List[str]:
+        """Change rights in the login reply that the tools never use, as "Type on Target" lines.
+
+        Least privilege: a leaked API password should not open policy,
+        entitlement or full-admin rights the toolkit does not need. View rights
+        are read-only and not listed. Edit (and Check Status on 7.0) on
+        Appliance are what the tools need; type All, target All, or any other
+        change right is listed. Empty when the Controller did not list
+        privileges at login (nothing to judge). Advisory only: nothing fails on it.
+        """
+        privs = getattr(self, "login_privileges", None)
+        if not isinstance(privs, list):
+            return []
+        # Check Status on Appliance is a read of the box status; it is needed on
+        # 7.0 and harmless on 6.7, so it is never listed as extra.
+        needed = {("edit", "appliance"), ("checkstatus", "appliance")}
+        out: List[str] = []
+        for p in privs:
+            if not isinstance(p, dict) or not str(p.get("type") or "").strip():
+                # An entry with no type grants nothing nameable; "? on ?" was noise.
+                continue
+            kind, target = _privilege_name(p.get("type")), _privilege_name(p.get("target"))
+            if kind == "view" or (kind, target) in needed:
+                continue
+            # Controller text goes to the console: cleaned like names and health elsewhere.
+            line = f"{_strip_display(str(p.get('type')))} on {_strip_display(str(p.get('target') or '?'))}"
+            if line not in out:
+                out.append(line)
+        # print(f"DEBUG rights: extra change rights n={len(out)}")
+        return out
+
+    @staticmethod
+    def _privilege_entry(privs: List[Any], label: str, types: Tuple[str, ...]) -> Dict[str, Any]:
+        """One rights-check line from the login privileges: `types` (or All) on target Appliance (or All).
+
+        Type names are compared without spaces, underscores or case, so
+        "Check Status", "CheckStatus" and "check_status" all match.
+        """
+        found = [
+            p for p in privs
+            if isinstance(p, dict)
+            and _privilege_name(p.get("type")) in (*types, "all")
+            and _privilege_name(p.get("target")) in ("appliance", "all")
+        ]
+        if not found:
+            return {"right": label, "ok": False, "note": "missing from the Admin Role"}
+        scoped = all(not (isinstance(p.get("scope"), dict) and p["scope"].get("all")) for p in found)
+        return {"right": label, "ok": True,
+                "note": "scope limited to tags or IDs; make sure it covers every box" if scoped else ""}
 
     def _paged_get(
         self, path: str, start: int = 0, seed: Optional[list] = None, ranged: bool = True
@@ -1095,10 +1264,25 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             # Not a toolkit failure: the Controller itself returned no live status.
             # Say so once, because the health column and APPLIANCE_SKIP_STATUS
             # depend on it and an operator would otherwise trust the blank column.
+            # On 7.0 (v25) the usual cause is the API user's role lacking Check
+            # Status on Appliance: the Controller then answers "n/a" for every box
+            # instead of refusing. When the login reply shows that right is
+            # missing, name it; otherwise keep the general hint.
+            privs = getattr(self, "login_privileges", None)
+            lacks_status_right = (
+                self._peer_major() >= STATUS_RIGHT_MIN_PEER
+                and privs is not None
+                and self._privilege_entry(privs, "Check Status Appliance", ("checkstatus",))["ok"] is False
+            )
+            # print(f"DEBUG step2: n/a status; lacks Check Status right={lacks_status_right}")
+            if lacks_status_right:
+                hint = (f"The API user's admin role on this v{self.api_version} Controller has no Check Status "
+                        "on Appliance; add it to get health, CPU and roles.")
+            else:
+                hint = "Check the appliance status in this Controller's Admin UI."
             print(
                 f"      Note: {self.agip} returned no live status for its appliances (status n/a, no stats). "
-                "Health shows a dash and offline boxes cannot be skipped for this collective. "
-                "Check the appliance status in this Controller's Admin UI.",
+                "Health shows a dash and offline boxes cannot be skipped for this collective. " + hint,
                 file=sys.stderr,
             )
         out: Dict[str, Dict[str, Any]] = {}
@@ -1122,8 +1306,15 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         collective: int = 1,
         fallback_ip: str = "",
         collective_fqdn: str = "",
+        skipped_out: Optional[List[Target]] = None,
     ) -> List[Target]:
-        """Activated appliances this token can view, tagged with *collective* index."""
+        """Activated appliances this token can view, tagged with *collective* index.
+
+        A box the health check sets aside (APPLIANCE_SKIP_STATUS) goes to
+        skipped_out with its skip_reason, when the caller passes that list; it
+        was simply dropped before, so a Controller at "warning" vanished from
+        every table and menu 4 could not tell its collective was incomplete.
+        """
         raw = self.get_appliances()
         status_by_id = self.get_appliance_status()
         print(
@@ -1148,8 +1339,15 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     file=sys.stderr,
                 )
                 continue
-            if target is not None:
-                targets.append(target)
+            if target is None:
+                continue
+            if target.skip_reason:
+                if skipped_out is not None:
+                    skipped_out.append(target)
+                else:
+                    print(f"      skip {target.hostname}: {target.skip_reason}", file=sys.stderr)
+                continue
+            targets.append(target)
         if DEBUG:
             # Per-collective summary for comparing a v24 and a v25 Controller in one run.
             print(
@@ -1196,12 +1394,9 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                 f"{'' if item else ' (no status item for this id)'}",
                 file=sys.stderr,
             )
-        if not is_selectable(health, APPLIANCE_SKIP_STATUS):
-            print(
-                f"      skip {name}: not healthy (status={health!r})",
-                file=sys.stderr,
-            )
-            return None
+        # An unhealthy box is built in full and marked, not dropped: the caller
+        # shows it as skipped and may include it after a confirm.
+        skip_reason = "" if is_selectable(health, APPLIANCE_SKIP_STATUS) else f"not healthy ({health})"
         ssh_fqdn, ssh_ips = appliance_hosts(appliance)
         # Admin hostname first, then admin IP. The other NIC IPs stay in ssh_ips as fallbacks.
         ssh_host = appliance_ssh_host(appliance)
@@ -1225,6 +1420,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             functions=appliance_functions(appliance),
             health=health,
             self_ips=_merge_self_ips(ssh_ips, status_by_id.get(aid, {})),
+            skip_reason=skip_reason,
         )
 
     def _get_appliance(self, appliance_id: Optional[str] = None, *, fresh: bool = False) -> Dict[str, Any]:

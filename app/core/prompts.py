@@ -467,10 +467,14 @@ def _exclude_collectives(cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     all_keys = set().union(*(_keys(c) for c in cols))
     while True:
         raw = input(
-            "      Exclude collectives (e.g. 1,3 or 1-3 or FQDN; Enter for all): "
+            "      Exclude collectives (e.g. 1,3 or 1-3 or FQDN; Enter for all; Q cancels): "
         ).strip()
         if not raw:
             return cols
+        if raw.lower() in ("q", "quit"):
+            # Ctrl+C was the only way out; Q now cancels like the other prompts (nothing done yet).
+            print("      Cancelled.")
+            raise SystemExit(0)
         # print(f"DEBUG collectives: exclude raw={raw!r}")
         try:
             tokens = expand_exclude_tokens(raw)
@@ -533,16 +537,13 @@ def _prompt_cred_scope(count: int) -> str:
 
 
 def _require_new_password(bucket: dict, label: str) -> str:
-    """A reused password would look like a rotation. Checked even in lab mode."""
+    """The new cz password for menu 4. It may equal the current one: menu 4 then
+    changes only boxes that reject it (bringing stragglers in line). The STIG
+    rules still apply outside LAB_MODE."""
     while True:
         value = _require(
             bucket, "ssh_password_new", f"{label} New SSH Password", sensitive=True
         )
-        current = str(bucket.get("ssh_password") or "")
-        if current and value == current:
-            print("      New SSH password must differ from the current one.", file=sys.stderr)
-            bucket["ssh_password_new"] = ""
-            continue
         if LAB_MODE:
             return value
         errs = stig_password_errors(value)
@@ -591,7 +592,8 @@ def _col_secrets_ready(
         return False
     if need_new_password:
         pw = (col.get("ssh_password_new") or "").strip()
-        if not pw or pw == (col.get("ssh_password") or "").strip():
+        if not pw:
+            # Equal to the current password is allowed (menu 4 then only fixes stragglers).
             return False
         if not LAB_MODE and stig_password_errors(pw):
             return False
@@ -831,6 +833,14 @@ def _prepare_collectives(
         _fill_secret_fields(
             collectives[0], f"Collective {collectives[0].get('index', '1')}", **flags
         )
+        return collectives
+
+    # Every needed field is already in every row: a row is "not ready" only
+    # because a value fails a check (for example a new password below the STIG
+    # rules). The scope question would then ask nothing; the tool checks the
+    # value itself (menu 4 refuses a non-STIG new password before login).
+    if set(_secret_keys(**flags)) <= _global_skip_keys(collectives, **flags):
+        # print("DEBUG prepare: every field present; no scope question")
         return collectives
 
     scope = _prompt_cred_scope(len(collectives))

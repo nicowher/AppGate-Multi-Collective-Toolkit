@@ -231,10 +231,16 @@ MENU_CHOICE_ALIASES = {
     "allowed": "6",
     "allowed-sources": "6",
     "allow-sources": "6",
+    # C = credentials (menu C, credentials.json), S = settings (menu S, config.py).
     "c": "c",
-    "config": "c",
-    "configure-settings": "c",
-    "settings": "c",
+    "creds": "c",
+    "setup": "c",
+    "setup-credentials": "c",
+    "edit-credentials": "c",
+    "s": "s",
+    "config": "s",
+    "configure-settings": "s",
+    "settings": "s",
     "d": "d",
     "deps": "d",
     "download": "d",
@@ -319,6 +325,11 @@ SNMP_WALK_OID = "1.3.6.1.2.1.1"
 SNMPWALK_PROBE_TIMEOUT = 4
 SNMPWALK_RETRIES = 1
 CREDENTIALS_FILENAME = "credentials.json"
+# Menu C copies the old credentials.json here before each save (project root,
+# owner-only, gitignored). Each copy holds every secret, so only the newest
+# CREDENTIALS_BACKUP_KEEP are kept.
+CREDENTIALS_BACKUP_DIR = "Old credentials"
+CREDENTIALS_BACKUP_KEEP = 10
 
 SNMP_PERSISTENT_CONF = "/var/lib/snmp/snmpd.conf"
 SNMP_PERSISTENT_CONF_ALT = "/var/net-snmp/snmpd.conf"
@@ -426,6 +437,18 @@ NTP_VERIFY_DELAY = 3
 # passed since the restart. One check after a fixed wait made the result a race.
 NTP_VERIFY_TIMEOUT = 30
 NTP_VERIFY_INTERVAL = 3
+# The appliance customization appends the keyed NTP line to chrony's config
+# only when the key is already on the box when cz-customization runs. Menu 5
+# pulls the configuration from the Controller first, restarts the
+# customization, then looks for "server <host> key <keyNo> ... version <n>"
+# here; if it is missing it pulls and restarts again, up to this many times.
+NTP_CHRONY_CONF = "/etc/chrony/chrony.conf"
+NTP_KEY_LINE_VERSION = "4"
+NTP_KEY_LINE_ATTEMPTS = 3
+# Seconds to wait after cz-config pull-configuration before restarting
+# cz-customization on 6.7, so the pulled key is on the box when the
+# customization runs (the first restart was usually too early without it).
+NTP_PULL_WAIT = 3
 # 6.7 ntp.servers[].key: SHA256 values without this prefix get it prepended.
 NTP_KEY_HEX_PREFIX = "HEX:"
 # DISA: reject these NTP MAC algorithms when LAB_MODE=False. SHA256 and stronger are allowed.
@@ -446,3 +469,12 @@ NTP_KEY_TYPE_MAP = {
 NTP_HEX_KEY_TYPES = ("SHA256", "SHA384", "SHA512")
 # Lowest peer API version whose NTP keyType list includes SHA384.
 NTP_SHA384_MIN_PEER = 25
+# 7.0 (peer v25) has a per-server NTP protocol version (ntp.servers[].version,
+# 3 or 4). A keyed server needs version 4 there, sent in the same PUT as the
+# key; 6.7 (v24) has no such field and gets it from the appliance customization.
+NTP_VERSION_MIN_PEER = 25
+# From 7.0 (peer v25) GET /appliances/status returns live health only when the
+# API user's role has Check Status on Appliance; without it every box reads
+# "n/a". 6.7 (v24) returns status without that right.
+STATUS_RIGHT_MIN_PEER = 25
+NTP_KEYED_VERSION = 4

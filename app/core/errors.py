@@ -30,10 +30,11 @@ CODES: Dict[str, Tuple[str, str]] = {
     "E17": ("NTP chronyc or cz-customization failed", "chronyc ntpdata must show the configured server in sync within NTP_VERIFY_TIMEOUT; Stratum 0 means no reply from it yet."),
     "E18": ("CNSA_STRICT refused the Controller or box crypto", "Fix the peer's TLS or SSH settings first. CNSA_STRICT is global: turning it off relaxes every Controller and box."),
     "E19": ("Allowed sources missing", "Add allowed_sources (all, or on that collectives[] row) in credentials.json."),
-    "E20": ("This computer would lose SSH or HTTPS access", "Add this computer's address, use Add, or turn off the lockout check in menu C."),
+    "E20": ("This computer would lose SSH or HTTPS access", "Add this computer's address, use Add, or turn off the lockout check in menu S."),
     "E21": ("credentials.json cannot be read, or a value cannot be used", "Fix the file or the value named in the message."),
     "E22": ("config.py setting error", "Fix the setting named in the message in app/config.py."),
     "E23": ("Report or backup file could not be written", "Check free space and permissions on reports/."),
+    "E24": ("Menu C could not open or save credentials.json", "Fix or move aside the file named in the message, or reopen menu C if it changed on disk."),
 }
 
 

@@ -6,12 +6,24 @@
 #   ./MultiCollectiveToolkit-Linux.sh walk
 cd "$(dirname "$0")"
 if command -v python3 >/dev/null 2>&1; then
-  python3 app/main.py "$@"
-  rc=$?
+  PY=python3
 else
-  python app/main.py "$@"
-  rc=$?
+  PY=python
 fi
+# Tells main.py this launcher restarts it on exit code 75 (menu S saved settings).
+AGTK_LAUNCHER=1
+export AGTK_LAUNCHER
+while :; do
+  "$PY" app/main.py "$@"
+  rc=$?
+  # Restart only for the interactive menu: with arguments, main.py never asks for it.
+  if [ -z "$1" ] && [ "$rc" -eq 75 ]; then
+    AGTK_RESTARTED=1
+    export AGTK_RESTARTED
+    continue
+  fi
+  break
+done
 if [ -z "$1" ]; then
   echo
   printf "Press Enter to close..."

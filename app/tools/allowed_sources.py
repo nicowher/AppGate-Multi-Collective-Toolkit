@@ -10,6 +10,9 @@ Each slot is address/netmask/nic. Multi-function boxes merge per slot.
 Host routes /32 and /128 matching this box's own IPs are dropped.
 Replace: E20 if this workstation or ALLOW_SOURCES_PROTECTED would miss new SSH/Admin/SPA HTTPS CIDRs
 (any prefix length); then two-step confirm (y, then YES) — confirm is not optional.
+Add onto a slot that is empty today (open to any address) limits it to the new rows, so
+that slot gets the same lockout check and two-step confirm; Add onto a slot with rows
+only gains rows and keeps the plain y/N.
 """
 import ipaddress
 import os
@@ -21,7 +24,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from api.appgate import AppliancePutError
 from config import (
@@ -38,6 +41,7 @@ from config import (
     YES_ANSWERS,
     warn_insecure_transport,
 )
+from core.color import caution
 from core.inventory import STATUS_FAILED, STATUS_OK, STATUS_PREVIEW, STATUS_UNCHANGED, Target
 from core.ui import boxes, step_banner
 from core.prompts import (
@@ -107,8 +111,13 @@ def _normalize_source(entry: Any) -> Dict[str, Any]:
 
 
 def _source_key(entry: Dict[str, Any]) -> Tuple[str, int, str]:
-    """Dedupe key: address, prefix length, nic (empty = Any)."""
-    return (entry.get("address") or "", int(entry.get("netmask") or -1), entry.get("nic") or "")
+    """Dedupe key: address, prefix length, nic (empty = Any). The same shape as the API mixin's key.
+
+    Prefix 0 stays 0 (0.0.0.0/0 and ::/0 are valid rows); "netmask or -1"
+    used to turn it into -1, which only matched because both sides did it.
+    """
+    raw = entry.get("netmask")
+    return (entry.get("address") or "", int(raw) if raw is not None and raw != "" else -1, entry.get("nic") or "")
 
 
 def _is_host_route(address: str, netmask: int) -> bool:
@@ -336,31 +345,87 @@ def _rule_allows(local_ip: str, rows: List[Dict[str, Any]]) -> bool:
     return False
 
 
-def _print_plan(label: str, mode: str, desired: Dict[str, List[Dict[str, Any]]]) -> None:
-    """Dry-run: GUI slot names. DEBUG dumps the raw parent dict separately."""
+def _print_plan(
+    label: str,
+    mode: str,
+    desired: Dict[str, List[Dict[str, Any]]],
+    adds: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> None:
+    """Dry-run: GUI slot names. DEBUG dumps the raw parent dict separately.
+
+    adds (Add mode, when the box's slots were read): the rows each slot really
+    gains. The slot then shows "+ rows" and how many planned rows are already
+    there, or "already set"; before, every planned row read as "would add"
+    even when the slot held it. Without adds the planned rows are shown.
+    """
     print(f"      {label}: would {mode}")
     width = max(len(_parent_label(p)) for p in desired) if desired else 3
     for parent, rows in desired.items():
-        print(f"            {_parent_label(parent):<{width}}  {_fmt(rows)}")
+        if adds is None or parent not in adds:
+            print(f"            {_parent_label(parent):<{width}}  {_fmt(rows)}")
+            continue
+        new = adds[parent]
+        there = len(rows) - len(new)
+        if not new:
+            print(f"            {_parent_label(parent):<{width}}  already set")
+            continue
+        tail = f"  (already there: {there})" if there else ""
+        print(f"            {_parent_label(parent):<{width}}  + {_fmt(new)}{tail}")
 
 
-def _counts_line(counts: Dict[str, int]) -> str:
-    """OK-line extra: 'SSH 3, SPA/HTTPS 2'."""
-    return ", ".join(f"{_parent_label(p)} {n}" for p, n in counts.items())
+def _counts_line(
+    counts: Dict[str, int],
+    adds: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    *,
+    overwrite: bool = False,
+) -> str:
+    """OK-line extra per slot: 'SSH +2 (4 total), 3 slot(s) already set' for Add, 'SSH 3 (replaced)' for Replace.
+
+    counts are the slot totals after the PUT; adds are the rows the preview
+    found new. A bare total ("SSH 4") read as four rows added. Without adds
+    (the slots could not be read) the total is shown as "(n total)".
+    """
+    parts = []
+    unchanged = 0
+    for parent, total in counts.items():
+        name = _parent_label(parent)
+        if overwrite:
+            parts.append(f"{name} {total} (replaced)")
+        elif adds is not None and parent in adds:
+            if not adds[parent]:
+                # Listing "+0" slots buried the one real change.
+                unchanged += 1
+                continue
+            parts.append(f"{name} +{len(adds[parent])} ({total} total)")
+        else:
+            parts.append(f"{name} ({total} total)")
+    if unchanged:
+        parts.append(f"{unchanged} slot(s) already set")
+    return ", ".join(parts)
+
+
+def _fmt_slot_keys(keys: Any) -> str:
+    """One slot's current rows from peek_allow_slots keys (address, prefix, nic), sorted for a stable line."""
+    rows = [{"address": a, "netmask": m, "nic": n} for a, m, n in sorted(keys)]
+    return _fmt(rows)
 
 
 def _prompt_merge_mode(clients: ClientMap, selected: List[Target]) -> bool:
     """Ask add vs replace. True = replace. Q cancels."""
     sample = selected[0]
     client = clients.get(int(sample.collective))
-    current: List[Dict[str, Any]] = []
+    # Per slot: one merged list hid which slot each row is in.
+    lines = [f"Current allowed sources on {sample.label()}:"]
     if client is not None:
         try:
-            current = client.peek_allow_sources(sample.appliance_id)
+            slots = client.peek_allow_slots(sample.appliance_id)
+            for parent, slot in slots.items():
+                shown = "(empty: any address)" if slot["empty"] else _fmt_slot_keys(slot["keys"])
+                lines.append(f"        {_parent_label(parent):<10} {shown}")
         except Exception as exc:
             print(f"      Could not read current allowSources: {exc}", file=sys.stderr)
     return prompt_add_or_replace(
-        f"Current allowSources on {sample.label()}: {_fmt(current)}",
+        "\n".join(lines),
         add_line="Add (append onto each matching slot, skip duplicates)",
         replace_line="Replace (overwrite each matching slot that already exists)",
         extra="SSH/SPA/ping/SNMP per type; admin=Controller/LogServer; https=Portal.",
@@ -427,8 +492,15 @@ def _plan_key(target: Target) -> str:
 def _check_lockout(
     selected: List[Target],
     plans: Dict[str, Dict[str, List[Dict[str, Any]]]],
+    *,
+    mode: str = "replace",
 ) -> None:
-    """Halt E20 if replace SSH/Admin/SPA HTTPS rules would not match this host."""
+    """Halt E20 if the SSH/Admin/SPA HTTPS rows a slot will hold afterwards would not match this host.
+
+    plans must hold each slot's rows after the change: Replace's new rows, or
+    for an Add onto an empty (open-to-any) slot, the rows being added. mode
+    only changes the wording ("replace" or "add").
+    """
     checks = []
     if ALLOW_SOURCES_LOCKOUT_SSH:
         checks.append(("sshServer", "SSH"))
@@ -442,6 +514,10 @@ def _check_lockout(
         if target.status == STATUS_FAILED:
             continue
         desired = plans.get(_plan_key(target)) or {}
+        if not any(desired.get(parent) for parent, _label in checks):
+            # Nothing here this check judges (an unchanged box, or only Ping or
+            # SNMP changes): skip the name and route lookups for this box.
+            continue
         # Every route this computer may use to the box: the admin address and, when an
         # earlier menu found one, the address SSH is actually using this session.
         local_ips = []
@@ -461,7 +537,8 @@ def _check_lockout(
             rows = desired.get(parent) or []
             if not rows:
                 continue
-            host = target.hostname or target.ssh_fqdn or target.label()
+            # The label the rest of the run uses (1.hit-agr-001), not the raw appliance name.
+            host = target.label()
             verb = {
                 "SSH": "SSH to",
                 "Admin/API": "reach Admin/API on",
@@ -484,11 +561,19 @@ def _check_lockout(
                         f"Protected {item} would no longer be allowed to {verb} {host}."
                     )
     if blocked:
+        if mode == "add":
+            halt(
+                "E20",
+                "Add would limit a slot that is open to any address and lock this computer out",
+                "Add this computer's IP (and every ALLOW_SOURCES_PROTECTED address) to those slots, "
+                "or turn off lockout in Settings (menu S).",
+                details=blocked,
+            )
         halt(
             "E20",
             "Replace would lock this computer out",
-            *blocked,
-            "Add this computer's IP, use Add instead of Replace, or turn off lockout in Configure.",
+            "Add this computer's IP, use Add instead of Replace, or turn off lockout in Settings (menu S).",
+            details=blocked,
         )
 
 
@@ -547,6 +632,47 @@ def _confirm_replace(
         raise SystemExit(0)
 
 
+def _narrowing_plans(
+    plans: Dict[str, Dict[str, List[Dict[str, Any]]]],
+    narrowing: Dict[str, List[str]],
+) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
+    """Only the slots that are open to any address today, with the rows they will hold after an Add.
+
+    An empty slot holds exactly the added rows afterwards, so these plans are
+    what the lockout check must judge. A slot that already has rows only
+    gains rows in Add mode, so nobody who could connect before loses access.
+    """
+    out: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+    for key, parents in narrowing.items():
+        desired = plans.get(key) or {}
+        picked = {p: desired[p] for p in parents if desired.get(p)}
+        if picked:
+            out[key] = picked
+    return out
+
+
+def _confirm_narrowing(
+    selected: List[Target],
+    narrow_plans: Dict[str, Dict[str, List[Dict[str, Any]]]],
+) -> bool:
+    """Two-step confirm (y, then YES) for an Add that limits an open slot. False cancels; nothing is sent.
+
+    The same strength as Replace's confirm, because the effect is the same:
+    every source not listed loses access to that slot.
+    """
+    print(caution("\n      These slots are open to ANY address now. After this, only the listed rows may connect:",
+                  stream=sys.stderr), file=sys.stderr)
+    for target in selected:
+        desired = narrow_plans.get(_plan_key(target))
+        if not desired:
+            continue
+        for parent, rows in desired.items():
+            print(f"        {target.label()}  {_parent_label(parent)}: {_fmt(rows)}", file=sys.stderr)
+    if not prompt_yes("\n      Limit these slots? [y/N]: "):
+        return False
+    return input("      Type YES to confirm: ").strip() == "YES"
+
+
 def _plan_all(selected: List[Target], collectives: list) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     """Build every box's plan once, before the preview: the preview, the confirm and the live run all use it.
 
@@ -569,48 +695,98 @@ def _plan_all(selected: List[Target], collectives: list) -> Dict[str, Dict[str, 
     return plans
 
 
-def _preview(selected: List[Target], clients: ClientMap, collectives: list, plans, *, overwrite: bool) -> None:
+def _preview(
+    selected: List[Target],
+    clients: ClientMap,
+    collectives: list,
+    plans,
+    *,
+    overwrite: bool,
+    narrowing: Optional[Dict[str, List[str]]] = None,
+    adds: Optional[Dict[str, Dict[str, List[Dict[str, Any]]]]] = None,
+) -> None:
     """Step 4 preview: build each box's plan once (into plans), then show it or "already set"; nothing sent.
 
     The plans are built after the banner, so their "excluded self" and bad-row
     lines print under step 4; the confirm and the live run reuse them.
+
+    Each box's slots are read one by one. In Add mode, "already set" needs
+    every planned row in its own slot (a row in SSH does not cover Admin),
+    and a planned slot that is empty today (open to any address) is recorded
+    in narrowing: Add onto it takes access away, so the confirm treats it like
+    a Replace. When the slots cannot be read, every planned slot is recorded
+    (fail closed: the stricter confirm runs).
     """
     step_banner("[4/4]", "Update allowed sources via the Controller API", boxes(len(selected)))
     plans.update(_plan_all(selected, collectives))
+    if narrowing is None:
+        narrowing = {}
+    if adds is None:
+        adds = {}
     mode = "replace" if overwrite else "add"
     for target in selected:
-        desired = plans.get(_plan_key(target))
+        key = _plan_key(target)
+        desired = plans.get(key)
         if target.status == STATUS_FAILED or not desired:
             continue
         target.status = STATUS_PREVIEW
         client = clients.get(int(target.collective))
-        if client is not None and not overwrite:
+        slots = None
+        if client is not None:
             try:
-                have = {
-                    (e.get("address"), int(e.get("netmask") or -1), e.get("nic") or "")
-                    for e in client.peek_allow_sources(target.appliance_id)
-                }
-                want = set()
-                for rows in desired.values():
-                    for e in rows:
-                        want.add((e.get("address"), int(e.get("netmask") or -1), e.get("nic") or ""))
-                if want and want <= have:
-                    target.status = STATUS_UNCHANGED
-                    print_result(target, "already set")
-                    continue
-            except Exception:
-                pass
-        _print_plan(target.label(), mode, desired)
+                slots = client.peek_allow_slots(target.appliance_id)
+            except Exception as exc:  # noqa: BLE001 - the preview stays up; the confirm fails closed
+                print(f"      {target.label()}: could not read the current allowed sources ({type(exc).__name__}); "
+                      "treating every planned slot as open to any address", file=sys.stderr)
+        if slots is None:
+            open_now = list(desired)
+        else:
+            open_now = [p for p in desired if p in slots and slots[p]["empty"]]
+        if open_now:
+            narrowing[key] = open_now
+        box_adds = None
+        if slots is not None and not overwrite:
+            # The rows each existing slot really gains (a slot the box lacks is not written).
+            box_adds = {
+                p: [e for e in desired[p] if _source_key(e) not in slots[p]["keys"]]
+                for p in desired if p in slots
+            }
+            adds[key] = box_adds
+        if slots is not None and not overwrite:
+            present = [p for p in desired if p in slots]
+            if present and all(
+                {_source_key(e) for e in desired[p]} <= slots[p]["keys"] for p in present
+            ):
+                target.status = STATUS_UNCHANGED
+                print_result(target, "already set")
+                narrowing.pop(key, None)
+                continue
+        _print_plan(target.label(), mode, desired, box_adds)
+        for parent in open_now:
+            print(caution(f"            {_parent_label(parent)}: open to ANY address now -> after this, only the rows above",
+                          stream=sys.stdout))
         if DEBUG:
-            print(f"      DEBUG allow: {target.label()} {mode} {desired!r}", file=sys.stderr)
+            print(f"      DEBUG allow: {target.label()} {mode} {desired!r} open_now={open_now!r}", file=sys.stderr)
 
 
-def _apply_live(confirmed: List[Target], clients: ClientMap, plans, *, overwrite: bool) -> None:
+def _apply_live(
+    confirmed: List[Target],
+    clients: ClientMap,
+    plans,
+    *,
+    overwrite: bool,
+    narrowing: Optional[Dict[str, List[str]]] = None,
+    adds: Optional[Dict[str, Dict[str, List[Dict[str, Any]]]]] = None,
+) -> None:
     """Step 4 live: PUT each confirmed box's plan. A PUT failure rolls back earlier boxes and stops.
 
-    The lockout check and the replace and wide-prefix confirms already ran in
-    main's confirm, on these same plans.
+    The lockout check and the replace, narrowing and wide-prefix confirms
+    already ran in main's confirm, on these same plans. narrowing tells the
+    PUT which open slots were confirmed, so a slot emptied after the preview
+    is refused instead of silently limited.
     """
+    narrowing = narrowing or {}
+    adds = adds or {}
     step_banner("[4/4]", "Update allowed sources via the Controller API", boxes(len(confirmed)))
     if overwrite and plans:
         begin_replaced_run()
@@ -630,10 +806,11 @@ def _apply_live(confirmed: List[Target], clients: ClientMap, plans, *, overwrite
                 desired,
                 overwrite=overwrite,
                 snapshot_label=target.label(),
+                narrowing_ok=narrowing.get(_plan_key(target), ()),
             )
             target.status = STATUS_OK
             done.append((target, client))
-            print_result(target, _counts_line(counts))
+            print_result(target, _counts_line(counts, adds.get(_plan_key(target)), overwrite=overwrite))
             if DEBUG:
                 print(
                     f"      DEBUG allow: {target.label()} counts={counts!r} desired={desired!r}",
@@ -706,29 +883,50 @@ def main() -> None:
     selected = select_appliances(clients, step="[2/4]")
     overwrite = _prompt_merge_mode(clients, selected)
     plans: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}  # filled by the preview
+    # Planned slots that are open to any address today, per box (filled by the preview).
+    narrowing: Dict[str, List[str]] = {}
+    # Add mode: the rows each box's slots really gain (filled by the preview).
+    adds: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 
     def _confirm(waiting) -> bool:
-        """Menu 6's own confirm: replace runs the lockout check and its two-step yes; then wide prefixes."""
-        mine = {k: v for k, v in plans.items() if k in {_plan_key(t) for t in waiting}}
+        """Menu 6's own confirm, then the wide-prefix question.
+
+        Replace: lockout check and its two-step yes. Add that limits an open
+        slot: the lockout check on those slots and the same two-step yes.
+        Any other Add: one y/N.
+        """
+        keys = {_plan_key(t) for t in waiting}
+        mine = {k: v for k, v in plans.items() if k in keys}
+        narrow = _narrowing_plans(mine, {k: v for k, v in narrowing.items() if k in keys})
         if overwrite:
             # print(f"DEBUG plans: n={len(mine)}")
             _check_lockout(selected, mine)
             _confirm_replace(selected, mine)
+        elif narrow:
+            # print(f"DEBUG allow: narrowing boxes={len(narrow)}")
+            _check_lockout(selected, narrow, mode="add")
+            if not _confirm_narrowing(selected, narrow):
+                print("      Cancelled. Nothing was changed.")
+                return False
         else:
             answer = input(
                 f"\n      Apply these allowed-source changes to {boxes(len(waiting))} now? [y/N]: "
             ).strip().lower()
             if answer not in YES_ANSWERS:
                 return False
-        if not _confirm_wide_prefixes(mine):
+        # Ask about wide rows only where they are really being added: a /0
+        # already in a slot was listed again on every Add.
+        wide_from = mine if overwrite else {k: adds.get(k, v) for k, v in mine.items()}
+        if not _confirm_wide_prefixes(wide_from):
             print("      Cancelled. Nothing was changed.")
             return False
         return True
 
     preview_then_apply(
         selected,
-        preview=lambda: _preview(selected, clients, collectives, plans, overwrite=overwrite),
-        apply=lambda go: _apply_live(go, clients, plans, overwrite=overwrite),
+        preview=lambda: _preview(selected, clients, collectives, plans, overwrite=overwrite, narrowing=narrowing,
+                                 adds=adds),
+        apply=lambda go: _apply_live(go, clients, plans, overwrite=overwrite, narrowing=narrowing, adds=adds),
         report=lambda dry, at: _emit_report(collectives, selected, overwrite=overwrite, dry_run=dry, started_at=at),
         prompt="",
         confirm=_confirm,
