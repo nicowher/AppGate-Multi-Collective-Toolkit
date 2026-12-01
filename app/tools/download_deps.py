@@ -15,12 +15,8 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from config import DEBUG, VENDOR_PACKAGES
-from core.utils import (
-    VENDOR_DIR,
-    download_vendor_wheels,
-    print_error,
-    upgrade_vendor_packages,
-)
+from core.utils import print_error
+from core.vendor import VENDOR_DIR, download_vendor_wheels, upgrade_vendor_packages
 
 
 def main() -> None:

@@ -5,7 +5,9 @@ import copy
 from typing import Any, Dict, List, Sequence
 
 from config import ALLOW_SOURCES_PUT_ALLOWED, ALLOW_SOURCES_SLOT_PARENT
-from core.utils import debug_log, normalize_allow_source, write_replaced_snapshot
+from core.utils import debug_log
+from core.checks import normalize_allow_source
+from core.reports import write_replaced_snapshot
 
 from .errors import AppliancePutError
 

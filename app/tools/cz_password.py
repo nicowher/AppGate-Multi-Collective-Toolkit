@@ -44,8 +44,16 @@ from core.prompts import (
     collective_for_target,
     prepare_collectives,
 )
-from core.utils import halt, load_credentials, print_error, read_credentials_text, run_tool, write_json_report
-from ssh.client import iter_primed_targets, run_ssh_batch, ssh_password_for
+from core.utils import (
+    halt,
+    load_credentials,
+    print_error,
+    read_credentials_text,
+    run_tool,
+)
+from core.reports import write_json_report
+from ssh.client import run_ssh_batch, ssh_password_for
+from ssh.prime import iter_primed_targets
 from ssh.password import CzPassword
 
 def _fail(target: Target, message: str) -> None:

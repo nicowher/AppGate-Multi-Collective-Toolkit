@@ -86,7 +86,7 @@ def report_target_fields(target: Target, *, label: bool = True, hide_addresses: 
 
     One place, so a new common field is one edit instead of one per tool. A tool
     adds its own fields to the returned dict. hide_addresses=False is for a
-    report that already lists the box's addresses in their own fields (menus 2
+    report that already lists the box's addresses in their own fields (menus 3
     and 4), where hiding them in the error text would hide nothing.
     """
     out: Dict[str, Any] = {}
@@ -249,7 +249,34 @@ def _print_skipped(skipped: List[Target]) -> None:
     print("\n      Skipped for health (not in this run unless you include them):")
     for n, t in enumerate(skipped, 1):
         host = t.ssh_fqdn or t.ssh_ip or "-"
-        print(f"      S{n:<3} {t.label():<32} {host:<26} {color_health(t.health, stream=sys.stdout)}")
+        note = _recent_change_note(t)
+        print(f"      S{n:<3} {t.label():<32} {host:<26} {color_health(t.health, stream=sys.stdout)}{note}")
+
+
+def _recent_change_note(target: Target) -> str:
+    """'  (changed 3 min ago; often a short sync)' for a warning/busy box the Controller changed within HEALTH_RECENT_CHANGE_MIN, else ''.
+
+    Every change makes an appliance show warning or busy for a short while,
+    so a box set aside right after a menu run is usually fine. The note only
+    helps the operator decide whether to include it; the box stays set aside.
+    """
+    from datetime import datetime, timezone
+
+    from config import HEALTH_RECENT_CHANGE_MIN
+
+    if str(target.health or "").lower() not in ("warning", "busy") or not target.updated:
+        return ""
+    try:
+        when = datetime.fromisoformat(target.updated.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    minutes = (datetime.now(timezone.utc) - when).total_seconds() / 60
+    # print(f"DEBUG skipped: {target.label()} changed {minutes:.1f} min ago")
+    if not 0 <= minutes <= HEALTH_RECENT_CHANGE_MIN:
+        return ""
+    return f"  (changed {max(1, round(minutes))} min ago; often a short sync)"
 
 
 def _offer_skipped(skipped: List[Target], *, listed: bool = False) -> List[Target]:

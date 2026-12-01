@@ -48,16 +48,15 @@ from core.prompts import (
     prepare_collectives,
 )
 from core.utils import (
-    canonical_ntp_key_type,
     cnsa_strict,
     run_tool,
-    begin_replaced_run,
     halt,
-    is_ip,
     load_credentials,
     peer_major,
-    write_json_report,
 )
+from core.checks import is_ip
+from core.reports import begin_replaced_run, write_json_report
+from core.ntp_model import canonical_ntp_key_type
 from core.run import (
     preview_then_apply,
     ClientMap,
@@ -71,7 +70,8 @@ from core.run import (
     ssh_failure_reason,
     select_appliances,
 )
-from ssh.client import prime_target_host_keys, run_ssh_batch, ssh_password_for
+from ssh.client import run_ssh_batch, ssh_password_for
+from ssh.prime import prime_target_host_keys
 from ssh.ntp import NtpSsh
 
 

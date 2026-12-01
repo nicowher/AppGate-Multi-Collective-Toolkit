@@ -1,6 +1,6 @@
 """Appliance table model — not an API client.
 
-HTTP lives in ``api/appgate.py`` (``list_targets``). This module holds the
+HTTP lives in ``api/inventory.py`` (``list_targets``). This module holds the
 ``Target`` dataclass, health/function helpers, and the step-2 exclude prompt
 shared by SNMP credentials and walk.
 
@@ -23,7 +23,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from core.utils import clean_for_terminal, format_scoped_ip, is_ip
+from core.utils import clean_for_terminal
+from core.checks import format_scoped_ip, is_ip
 from config import (
     APPLIANCE_FUNCTION_NAMES,
     HEALTH_STATUS_KEYS,
@@ -31,7 +32,7 @@ from config import (
     INVENTORY_ADDR_WIDTH,
     INVENTORY_NAME_WIDTH,
 )
-from core.utils import expand_exclude_tokens
+from core.checks import expand_exclude_tokens
 
 # Working SSH address per appliance for this process only. Never written to disk:
 # a NIC that answered yesterday may be gone, and the next launch should search again.
@@ -103,8 +104,9 @@ class Target:
     functions: List[str] = field(default_factory=list)
     health: str = "unknown"
     engine_id: str = ""
-    auth_hash: str = ""
-    priv_hash: str = ""
+    # Menu 1 step 5: localized (auth_hex, priv_hex) per SNMP user name for this
+    # box's engine ID. Key material: never printed; reports keep lengths only.
+    snmp_keys: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     status: str = STATUS_PENDING
     error: str = ""
     walk_ok: Optional[bool] = None
@@ -123,6 +125,9 @@ class Target:
     # Empty for a selectable box. A skipped box is still built in full, so the
     # operator can include it, and menu 4 can count it as part of its collective.
     skip_reason: str = ""
+    # The Controller's last-change time for this appliance (ISO 8601, "" when not
+    # given): a box set aside for "warning" right after a change is usually syncing.
+    updated: str = ""
 
     def label(self) -> str:
         """Human handle: 1.ctrl-a (collective index + hostname).

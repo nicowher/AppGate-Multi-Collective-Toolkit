@@ -1,6 +1,6 @@
 """ACAS scan prep — temporary unharden / restore via cz-configd.
 
-Reached via ``python app/main.py 2`` or launcher menu option 2
+Reached via ``python app/main.py 3`` (or ``acas``, ``harden``, ``unharden``) or launcher menu option 3
 (``python app/main.py unharden`` / ``harden``).
 
 Steps:
@@ -49,9 +49,11 @@ from core.prompts import (
     collective_for_target,
     prepare_collectives,
 )
-from core.utils import load_credentials, run_tool, write_json_report
+from core.utils import load_credentials, run_tool
+from core.reports import write_json_report
 from ssh.acas import AcasPrep
-from ssh.client import iter_primed_targets, run_ssh_batch, ssh_password_for
+from ssh.client import run_ssh_batch, ssh_password_for
+from ssh.prime import iter_primed_targets
 
 
 def _fail(target: Target, message: str) -> None:
@@ -264,7 +266,7 @@ def _apply_live(confirmed: List[Target], collectives: list, mode: str) -> None:
 
 
 def main() -> None:
-    """Menu 2: login, inventory and exclude, preview, confirm, then apply and report."""
+    """Menu 3: login, inventory and exclude, preview, confirm, then apply and report."""
     warn_insecure_transport()
     creds = load_credentials(CREDENTIALS_PATH)
     collectives = _parse_collectives(creds)

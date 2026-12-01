@@ -13,7 +13,8 @@ For each passphrase (auth, then priv):
   3. Ku  = H(expanded)
   4. Kul = H(Ku || engineID || Ku)  ← hex stored in createUser
 
-H defaults to SHA-512 (SNMP_HASH_ALGO). MD5/SHA-1 rejected. Walks still use the
+H is the SNMP user's own auth hash (default SHA-512); MD5/SHA-1 only for a user the model
+accepted under LAB_MODE (allow_weak). Walks still use the
 original passphrases; only the agent stores Kul.
 """
 import hashlib
@@ -26,16 +27,32 @@ from config import (
     ENGINE_ID_MAX_OCTETS,
     ENGINE_ID_MIN_OCTETS,
     RFC3414_KDF_LEN,
-    SNMP_HASH_ALGO,
     SNMP_MIN_PASSPHRASE_LEN,
     SNMP_MIN_PASSPHRASE_LEN_LAB,
 )
 
 HASH_HEX_LEN = {
+    "md5": 32,
+    "sha1": 40,
+    "sha224": 56,
     "sha256": 64,
     "sha384": 96,
     "sha512": 128,
 }
+# Localization hashes allowed only when the user's protocol is a LAB_MODE one
+# (core.snmp_model checks LAB_MODE before a user reaches this file).
+WEAK_HASH_ALGOS = ("md5", "sha1")
+# SHA-224 is not in config.ALLOWED_HASH_ALGOS (a config.py from before it would
+# refuse it); it is CNSA-acceptable for SNMP and SolarWinds offers it.
+EXTRA_HASH_ALGOS = ("sha224",)
+
+
+def _default_hash() -> str:
+    """hashlib name for config.py's SNMP_AUTH_PROTOCOL (SHA512 -> sha512), from the one algorithm table."""
+    from config import SNMP_AUTH_PROTOCOL
+    from core.snmp_model import AUTH_PROTOCOLS, canonical_auth
+
+    return AUTH_PROTOCOLS.get(canonical_auth(SNMP_AUTH_PROTOCOL), AUTH_PROTOCOLS["SHA512"])["hash"]
 
 
 class SNMPHashGenerator:
@@ -46,15 +63,22 @@ class SNMPHashGenerator:
         auth: str,
         priv: str,
         engine_id: str,
-        hash_algo: str = SNMP_HASH_ALGO,
+        hash_algo: str = "",
+        priv_bytes: int = 32,
+        allow_weak: bool = False,
     ) -> Dict[str, Any]:
         """Step 5: localize *auth* and *priv* against *engine_id*.
 
         DISA/CNSA floor is SNMP_MIN_PASSPHRASE_LEN (15 when LAB_MODE is off).
         RFC 3414 math still allows 8 in _localize (known test vectors).
+        priv_bytes: how much of the localized priv key the cipher uses (AES-256
+        32, AES-192 24, AES-128 and DES 16). allow_weak: MD5 / SHA-1, for a
+        user the model already accepted under LAB_MODE.
         """
-        algo = hash_algo.lower()
-        if algo not in ALLOWED_HASH_ALGOS or algo not in HASH_HEX_LEN:
+        # No hash given: the one that belongs to config.py's default auth protocol.
+        algo = (hash_algo or _default_hash()).lower()
+        allowed = tuple(ALLOWED_HASH_ALGOS) + EXTRA_HASH_ALGOS + (WEAK_HASH_ALGOS if allow_weak else ())
+        if algo not in allowed or algo not in HASH_HEX_LEN:
             raise ValueError(
                 f"Hash algorithm {hash_algo!r} is not allowed. "
                 f"CNSA 2.0 / DISA require one of: {', '.join(ALLOWED_HASH_ALGOS)}"
@@ -71,9 +95,12 @@ class SNMPHashGenerator:
                 raise ValueError(
                     f"SNMP passphrase must be at least {SNMP_MIN_PASSPHRASE_LEN} characters"
                 )
+        if HASH_HEX_LEN[algo] < 2 * priv_bytes:
+            # No key extension here: vendors do it differently (the model refuses these pairs too).
+            raise ValueError(f"{algo} keys are too short for a {priv_bytes}-byte privacy key")
         auth_hash = self._localize(auth, engine_id, algo)
-        # AES-256 wants 32 bytes. SHA-384/512 Kul is longer; the extra bytes are not a key.
-        priv_hash = self._localize(priv, engine_id, algo)[:64]
+        # The cipher uses the first priv_bytes of Kul; the rest of a longer Kul is not a key.
+        priv_hash = self._localize(priv, engine_id, algo)[: 2 * priv_bytes]
         # Said once per box before; the step result line says it now.
         # print("      DEBUG hashgen: localized in-process (RFC 3414).", file=sys.stderr)
         data = {
@@ -81,7 +108,7 @@ class SNMPHashGenerator:
             "engine": engine_id,
             "hashes": {"auth": auth_hash, "priv": priv_hash},
         }
-        return self._check_lengths(data, algo)
+        return self._check_lengths(data, algo, priv_bytes)
 
     @staticmethod
     def _localize(passphrase: str, engine_id: str, hash_algo: str) -> str:
@@ -100,9 +127,9 @@ class SNMPHashGenerator:
         return digest(ku + engine + ku).hexdigest()
 
     @staticmethod
-    def _check_lengths(data: Dict[str, Any], hash_algo: str) -> Dict[str, Any]:
-        """Refuse a key of the wrong size before it is written into snmpd.conf. AES-256 privacy uses 32 bytes (64 hex)."""
-        expected = {"auth": HASH_HEX_LEN[hash_algo], "priv": 64}
+    def _check_lengths(data: Dict[str, Any], hash_algo: str, priv_bytes: int = 32) -> Dict[str, Any]:
+        """Refuse a key of the wrong size before it is written into snmpd.conf (AES-256 privacy: 32 bytes, 64 hex)."""
+        expected = {"auth": HASH_HEX_LEN[hash_algo], "priv": 2 * priv_bytes}
         for key, expected_len in expected.items():
             value = data.get("hashes", {}).get(key)
             if value and len(value) != expected_len:

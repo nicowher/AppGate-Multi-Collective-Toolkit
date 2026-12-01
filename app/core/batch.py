@@ -1,0 +1,211 @@
+"""The parallel per-box runner every menu uses: one worker per box, output held per box, Ctrl+C-safe stop.
+
+Split out of core/utils.py so the threading and console-routing code sits in
+one place, apart from the input and report helpers.
+"""
+import sys
+import threading
+import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+from typing import Any, Callable, Dict
+
+from config import DEBUG
+
+
+# Per-thread buffer for the box a batch worker is running. None on the main thread.
+_BOX_TLS = threading.local()
+
+
+class _BoxBuffer(list):
+    """One box's held output. closed=True sends later writes straight to the real stream."""
+
+    closed = False
+
+
+class _ThreadRoutedStream:
+    """Stand-in for sys.stdout/sys.stderr while a batch runs.
+
+    A worker's writes go to its box's buffer; the main thread's writes (progress
+    counter, prompts) pass straight through. The buffer is printed as one block
+    when that box finishes, so lines from parallel boxes no longer interleave.
+    """
+
+    def __init__(self, real, name: str) -> None:
+        """Wrap one real stream; name says which one a buffered chunk returns to."""
+        self._real = real
+        self._name = name
+
+    def write(self, text: str) -> int:
+        """Buffer in a batch worker, write through elsewhere."""
+        buf = getattr(_BOX_TLS, "buf", None)
+        if buf is None or buf.closed:
+            return self._real.write(text)
+        buf.append((self._name, text))
+        return len(text)
+
+    def flush(self) -> None:
+        """A worker's flush waits for its block; the main thread flushes for real."""
+        buf = getattr(_BOX_TLS, "buf", None)
+        if buf is None or buf.closed:
+            self._real.flush()
+
+    def __getattr__(self, name: str):
+        """isatty, encoding and the rest come from the real stream (colors check isatty)."""
+        return getattr(self._real, name)
+
+
+def _flush_box(chunks: list, out, err) -> None:
+    """Print one finished box's lines together, after clearing a progress counter line."""
+    if not chunks:
+        return
+    out.flush()
+    try:
+        tty = err.isatty()
+    except (AttributeError, ValueError):
+        tty = False
+    if tty:
+        # Wipe a progress counter line ("SSH 2/5") first; a log file or pipe gets no padding.
+        err.write("\r" + " " * 40 + "\r")
+    for name, text in chunks:
+        stream = out if name == "out" else err
+        stream.write(text)
+        # Flush each piece so stdout and stderr lines keep their order in a pipe or log.
+        stream.flush()
+
+
+def stop_pool_early(pool: ThreadPoolExecutor, futures: Dict[Any, Any], *, wait_running: bool) -> list:
+    """Stop a pool that ended early (Ctrl+C, or an error while feeding it): the one rule for every pool.
+
+    Queued work is cancelled. Work already running either finishes before this
+    returns (wait_running=True: SSH changes, so their results reach the report)
+    or is left to end on its own timeout (False: host-key reads, which change
+    nothing and send no password). Returns the keys of the work that had
+    started. A second Ctrl+C while waiting stops the wait.
+    """
+    running = [key for fut, key in futures.items() if fut.running()]
+    pool.shutdown(wait=False, cancel_futures=True)
+    if wait_running:
+        for fut in list(futures):
+            if not fut.cancelled():
+                try:
+                    fut.exception()  # waits for this one
+                except CancelledError:
+                    pass
+    # print(f"DEBUG pool: early stop, running={len(running)} wait={wait_running}")
+    return running
+
+
+def run_target_batch(
+    targets: list,
+    worker: Callable,
+    concurrency: int,
+    on_fail: Callable,
+    progress: Callable = None,
+) -> None:
+    """Run one worker per target in a pool. One failure does not stop the rest.
+
+    targets may be a list, or an iterator that yields boxes as they become
+    ready (ssh.prime.iter_primed_targets): each box's worker starts as soon as
+    the box is yielded, not after the last one. If the batch ends early (Ctrl+C,
+    including at a later box's host-key prompt, or an error while settling a
+    box), queued boxes are cancelled, the boxes already being worked on are
+    named and finish before this returns, and their failures still go to
+    on_fail, so the report shows what was really changed.
+
+    Each worker's console output is held per box and printed as one block when
+    that box finishes (main thread), so parallel boxes do not interleave; the
+    real stdout/stderr are put back when the batch ends. on_fail and progress
+    run on the main thread, after the box's block.
+    """
+    sized = hasattr(targets, "__len__")
+    if sized and not targets:
+        return
+    workers = max(1, min(concurrency, len(targets)) if sized else concurrency)
+    done = 0
+    n = len(targets) if sized else 0
+    real_out, real_err = sys.stdout, sys.stderr
+    # A nested batch keeps the outer stand-in, so the block still prints once.
+    install = not isinstance(real_err, _ThreadRoutedStream)
+    if install:
+        sys.stdout = _ThreadRoutedStream(real_out, "out")
+        sys.stderr = _ThreadRoutedStream(real_err, "err")
+    out_w = real_out._real if isinstance(real_out, _ThreadRoutedStream) else real_out
+    err_w = real_err._real if isinstance(real_err, _ThreadRoutedStream) else real_err
+    buffers: Dict[int, list] = {}
+    # Boxes still running, so their held lines can be shown if the batch ends early.
+    live: Dict[int, "_BoxBuffer"] = {}
+
+    def _run(target):
+        """Worker wrapper: collect this box's output; keep it even when the worker raises.
+
+        With DEBUG, the box's time in this step is added to its block, so a box
+        that waited on a timeout stands out.
+        """
+        buf = _BoxBuffer()
+        _BOX_TLS.buf = buf
+        live[id(target)] = buf
+        started = time.monotonic()
+        try:
+            return worker(target)
+        finally:
+            if DEBUG:
+                label = target.label() if hasattr(target, "label") else str(target)
+                _BOX_TLS.buf.append(("err", f"      DEBUG {label}: {time.monotonic() - started:.1f} s in this step\n"))
+            buffers[id(target)] = buf
+            live.pop(id(target), None)
+            _BOX_TLS.buf = None
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = {}
+    handled = set()
+    finished = False
+    try:
+        # Submitting inside the try: an iterator can prompt or be interrupted
+        # while it yields, and the streams must still be restored.
+        for t in targets:
+            futures[pool.submit(_run, t)] = t
+        n = len(futures)
+        for future in as_completed(futures):
+            target = futures[future]
+            handled.add(future)
+            try:
+                future.result()
+                _flush_box(buffers.pop(id(target), []), out_w, err_w)
+            except Exception as exc:
+                _flush_box(buffers.pop(id(target), []), out_w, err_w)
+                on_fail(target, exc)
+            done += 1
+            if progress:
+                progress(done, n)
+        finished = True
+    finally:
+        try:
+            if finished:
+                pool.shutdown(wait=True, cancel_futures=True)
+            else:
+                # Ended early: name the boxes already being worked on and let
+                # them finish, so nothing keeps changing after this returns.
+                running = [futures[f] for f in futures if f.running()]
+                if running:
+                    names = ", ".join(t.label() if hasattr(t, "label") else str(t) for t in running)
+                    err_w.write(f"\n      Stopping: waiting for {len(running)} box(es) already started to finish: {names}\n")
+                    err_w.flush()
+                stop_pool_early(pool, futures, wait_running=True)
+                for fut, target in futures.items():
+                    if fut in handled or fut.cancelled() or not fut.done():
+                        continue
+                    exc = fut.exception()
+                    if exc is not None:
+                        on_fail(target, exc)
+        finally:
+            # Finished boxes not printed yet, then any box still running (a
+            # second Ctrl+C stopped the wait): its lines so far are shown, and
+            # anything it writes later goes straight to the console.
+            # print(f"DEBUG batch: flushing {len(buffers)} finished and {len(live)} running box(es)")
+            for chunks in list(buffers.values()):
+                _flush_box(chunks, out_w, err_w)
+            for buf in list(live.values()):
+                buf.closed = True
+                _flush_box(list(buf), out_w, err_w)
+            if install:
+                sys.stdout, sys.stderr = real_out, real_err

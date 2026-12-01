@@ -8,7 +8,7 @@
       oldEngineID. Dry-run skips restart so preview does not bounce snmpd.
       MAC check proves type-3 (enterprise + 0x03 + eth MAC) per RFC 3411.
 
-  purge_persistent_user(host, user, keep_hash)  — step 7
+  purge_persistent_users(host, [(user, keep_hash), ...])  — step 7 (all users at once)
       Why this exists at all:
         - AppGate API createUser only lands in /etc/snmp/snmpd.conf (via cz-configd).
         - net-snmp's *running* user DB is /var/lib/snmp/snmpd.conf (usmUser lines).
@@ -20,7 +20,7 @@
         - createUser is applied asynchronously on start; walking too early
           still sees the old key or an empty DB.
 """
-from core.utils import ensure_package
+from core.vendor import ensure_package
 
 try:
     import paramiko
@@ -32,7 +32,7 @@ import re
 import shlex
 import sys
 import time
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence, Tuple, Union
 
 from config import (
     ENGINE_ID_TYPE,
@@ -76,29 +76,43 @@ class SNMPEngineFetcher(SSHSession):
     def purge_persistent_user(
         self, host: Union[str, Sequence[str]], user: str, keep_hash: str = "", drop_others: bool = False
     ) -> None:
-        """Force snmpd to honor the new createUser by clearing persistent USM.
+        """One user: see purge_persistent_users."""
+        self.purge_persistent_users(host, [(user, keep_hash)], drop_others=drop_others)
 
-        keep_hash: after start, wait until this hex appears in usmUser (proves
-        the new localized key was written, not a stale row).
+    def purge_persistent_users(
+        self, host: Union[str, Sequence[str]], users: Sequence[Tuple[str, str]], drop_others: bool = False
+    ) -> None:
+        """Force snmpd to honor the new createUser lines by clearing persistent USM, for every listed user at once.
+
+        users: (name, keep_hash) pairs. keep_hash: after start, wait until this
+        hex appears in that user's usmUser row (proves the new localized key was
+        written, not a stale row). One stop/clear/start per box for all users:
+        a restart per user would bounce snmpd once per user.
         drop_others=True (menu 1 Replace): clear every user's persistent rows, not
-        only this user's. Replace drops the other users from snmpd.conf; their
+        only the listed ones. Replace drops the other users from snmpd.conf; their
         saved rows (with localized keys) used to stay on disk and the users could
-        still authenticate. snmpd recreates only the configured user. All rows
-        are backed up first and put back if the new key never appears.
+        still authenticate. snmpd recreates only the configured users. All rows
+        are backed up first and put back if a new key never appears.
         """
-        if not re.fullmatch(SNMP_NAME_RE, user):
-            raise ValueError(f"Unsafe SNMP username for remote edit: {user!r}")
+        names = [u for u, _k in users]
+        if not names:
+            return
+        for name in names:
+            if not re.fullmatch(SNMP_NAME_RE, name):
+                raise ValueError(f"Unsafe SNMP username for remote edit: {name!r}")
         # sed and grep read the name as a regex. SNMP_NAME_RE allows ".", which would
         # match any character and delete another user's row ("a.b" also hits "axb").
-        pat = user.replace(".", r"\.")
-        # print(f"DEBUG step7: purge pattern={pat!r}")
-        keep = (keep_hash or "").lower()
-        if keep and not re.fullmatch(r"[0-9a-f]+", keep):
-            keep = ""
+        pats = {name: name.replace(".", r"\.") for name in names}
+        keeps = {}
+        for name, keep_hash in users:
+            keep = (keep_hash or "").lower()
+            keeps[name] = keep if re.fullmatch(r"[0-9a-f]+", keep or "") else ""
+        who_all = ", ".join(names)
+        # print(f"DEBUG step7: purge users={len(names)} drop_others={drop_others}")
 
         def _purge(client: paramiko.SSHClient) -> bool:
             # Purges run in parallel. Each line names its box, or the lines cannot be told apart.
-            """Runs on the pooled session: stop snmpd, back up and delete the user's persistent rows, start snmpd, and restore the backup if the new key never appears."""
+            """Runs on the pooled session: stop snmpd, back up and delete the users' persistent rows, start snmpd, and restore the backup if a new key never appears."""
             tag = self._tag() or "snmpd"
             # Must stop first — running snmpd flushes USM back to disk on exit
             # and would resurrect the rows we are about to delete.
@@ -106,23 +120,25 @@ class SNMPEngineFetcher(SSHSession):
             if not self._stop_snmpd(client):
                 return False
             paths = (SNMP_PERSISTENT_CONF, SNMP_PERSISTENT_CONF_ALT)
-            # Keep this user's current rows so they can be put back if the new key
+            # Keep these users' current rows so they can be put back if a new key
             # never appears. Without them a failed recreate leaves the box with no
             # SNMP user. The rows hold localized keys and are never printed.
             # _sudo returns the word "timeout" when a read times out. That is not
             # data: without a real backup nothing is deleted, snmpd is started
-            # again, and the box keeps its current user. Before, the word was kept
-            # as a row, the real rows were deleted, and a restore wrote "timeout"
-            # into the file.
+            # again, and the box keeps its current users.
             if drop_others:
                 grep_rows = "-e '^[[:space:]]*usmUser' -e '^[[:space:]]*createUser'"
-                sed_rows = ("/^[[:space:]]*usmUser/d", "/^[[:space:]]*createUser/d")
-                left_rows = "'^[[:space:]]*usmUser'"
+                sed_rows = ["/^[[:space:]]*usmUser/d", "/^[[:space:]]*createUser/d"]
+                sed_usm = ["/^[[:space:]]*usmUser/d"]
+                left_rows = "-e '^[[:space:]]*usmUser'"
             else:
-                grep_rows = f"-e 'usmUser.*\"{pat}\"' -e 'createUser[[:space:]]\\+{pat}\\b'"
-                sed_rows = (f"/usmUser.*\"{pat}\"/d", f"/createUser[[:space:]]\\+{pat}\\b/d")
-                left_rows = f"'usmUser.*\"{pat}\"'"
-            # print(f"DEBUG step7: purge scope={'all users' if drop_others else 'this user'}")
+                grep_rows = " ".join(
+                    f"-e 'usmUser.*\"{pat}\"' -e 'createUser[[:space:]]\\+{pat}\\b'" for pat in pats.values()
+                )
+                sed_usm = [f"/usmUser.*\"{pat}\"/d" for pat in pats.values()]
+                sed_rows = sed_usm + [f"/createUser[[:space:]]\\+{pat}\\b/d" for pat in pats.values()]
+                left_rows = " ".join(f"-e 'usmUser.*\"{pat}\"'" for pat in pats.values())
+            # print(f"DEBUG step7: purge scope={'all users' if drop_others else 'listed users'}")
             backup = {}
             for path in paths:
                 rows = self._sudo(
@@ -161,7 +177,8 @@ class SNMPEngineFetcher(SSHSession):
                     file=sys.stderr,
                 )
                 for path in paths:
-                    self._sudo(client, f"sed -i '{sed_rows[0]}' {path} || true", check=False)
+                    for expr in sed_usm:
+                        self._sudo(client, f"sed -i '{expr}' {path} || true", check=False)
             if leftover.strip():
                 n_left = len([ln for ln in leftover.splitlines() if ln.strip()])
                 print(
@@ -172,46 +189,51 @@ class SNMPEngineFetcher(SSHSession):
                 self._start_snmpd(client)
                 return False
             self._log(
-                (f"{tag}: Removed persistent usmUser rows for all users. Starting snmpd so createUser can recreate '{user}'..."
+                (f"{tag}: Removed persistent usmUser rows for all users. Starting snmpd so createUser can recreate {who_all}..."
                  if drop_others else
-                 f"{tag}: Removed persistent usmUser '{user}'. Starting snmpd so createUser can recreate it..."),
+                 f"{tag}: Removed persistent usmUser rows for {who_all}. Starting snmpd so createUser can recreate them..."),
                 noise=True,
             )
             if not self._start_snmpd(client):
                 return False
-            if not keep:
+            waiting = {name: keep for name, keep in keeps.items() if keep}
+            if not waiting:
                 return True
             for attempt in range(1, USM_RECREATE_WAITS + 1):
                 time.sleep(SNMP_RELOAD_DELAY)
-                created = self._sudo(
-                    client,
-                    f"grep -h 'usmUser.*\"{pat}\"' {SNMP_PERSISTENT_CONF} "
-                    f"{SNMP_PERSISTENT_CONF_ALT} 2>/dev/null || true",
-                    check=False,
-                )
-                # print(f"DEBUG step7: recreate attempt={attempt} keep={keep[:8]} file={(created or '')[:80]!r}")
-                if keep in (created or "").lower():
-                    self._log(f"{tag}: snmpd recreated usmUser '{user}' with the new key.", noise=True)
+                for name in list(waiting):
+                    created = self._sudo(
+                        client,
+                        f"grep -h 'usmUser.*\"{pats[name]}\"' {SNMP_PERSISTENT_CONF} "
+                        f"{SNMP_PERSISTENT_CONF_ALT} 2>/dev/null || true",
+                        check=False,
+                    )
+                    # print(f"DEBUG step7: recreate attempt={attempt} user={name} found={waiting[name] in (created or '').lower()}")
+                    if waiting[name] in (created or "").lower():
+                        del waiting[name]
+                if not waiting:
+                    self._log(f"{tag}: snmpd recreated usmUser {who_all} with the new keys.", noise=True)
                     return True
                 print(
-                    f"      {tag}: Waiting for createUser to persist "
+                    f"      {tag}: Waiting for createUser to persist {', '.join(waiting)} "
                     f"(attempt {attempt}/{USM_RECREATE_WAITS})...",
                     file=sys.stderr,
                 )
             print(
-                f"      {tag}: createUser has not written the new key yet; leaving the API line in place.",
+                f"      {tag}: createUser has not written the new key for {', '.join(waiting)} yet; "
+                "leaving the API lines in place.",
                 file=sys.stderr,
             )
-            self._restore_usm_rows(client, tag, user, backup, all_users=drop_others)
+            self._restore_usm_rows(client, tag, who_all, backup, all_users=drop_others)
             return False
 
         ok = self._with_ssh_endpoints(
             host,
             _purge,
-            error=f"Could not purge persistent SNMP user '{user}' via SSH",
+            error=f"Could not purge persistent SNMP users ({who_all}) via SSH",
         )
         if not ok:
-            raise RuntimeError(f"Could not purge persistent SNMP user '{user}' via SSH")
+            raise RuntimeError(f"Could not purge persistent SNMP users ({who_all}) via SSH")
         time.sleep(SNMP_RELOAD_DELAY)
 
     def _restore_usm_rows(self, client: paramiko.SSHClient, tag: str, user: str, backup: dict, all_users: bool = False) -> bool:

@@ -1,9 +1,8 @@
 """Allowed sources tool (menu 6).
 
-  1/4  API login
-  2/4  inventory / exclude
-  3/4  add vs replace
-  4/4  GET/PUT existing allowSources arrays (no SSH)
+  1/3  API login
+  2/3  inventory / exclude, then the Add / Replace question (not a step of its own)
+  3/3  GET/PUT existing allowSources arrays (no SSH)
 
 JSON is per appliance type, then slot (ssh, spa, admin, https, ping, snmp).
 Each slot is address/netmask/nic. Multi-function boxes merge per slot.
@@ -66,15 +65,13 @@ from core.run import (
 )
 from core.utils import (
     run_tool,
-    begin_replaced_run,
-    format_scoped_ip,
-    normalize_allow_source,
     halt,
     load_credentials,
     prompt_yes,
     resolve_with_timeout,
-    write_json_report,
 )
+from core.checks import format_scoped_ip, normalize_allow_source
+from core.reports import begin_replaced_run, write_json_report
 
 
 def _human_allow_error(exc: Exception) -> str:
@@ -717,7 +714,7 @@ def _preview(
     a Replace. When the slots cannot be read, every planned slot is recorded
     (fail closed: the stricter confirm runs).
     """
-    step_banner("[4/4]", "Update allowed sources via the Controller API", boxes(len(selected)))
+    step_banner("[3/3]", "Update allowed sources via the Controller API", boxes(len(selected)))
     plans.update(_plan_all(selected, collectives))
     if narrowing is None:
         narrowing = {}
@@ -787,7 +784,7 @@ def _apply_live(
     """
     narrowing = narrowing or {}
     adds = adds or {}
-    step_banner("[4/4]", "Update allowed sources via the Controller API", boxes(len(confirmed)))
+    step_banner("[3/3]", "Update allowed sources via the Controller API", boxes(len(confirmed)))
     if overwrite and plans:
         begin_replaced_run()
     done = []
@@ -879,8 +876,8 @@ def main() -> None:
             missing.append(col.get("fqdn") or col.get("agip") or str(col.get("index")))
     if missing:
         halt("E19", "Allowed sources are missing for: " + ", ".join(missing))
-    clients = login_collectives(collectives, step="[1/4]")
-    selected = select_appliances(clients, step="[2/4]")
+    clients = login_collectives(collectives, step="[1/3]")
+    selected = select_appliances(clients, step="[2/3]")
     overwrite = _prompt_merge_mode(clients, selected)
     plans: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}  # filled by the preview
     # Planned slots that are open to any address today, per box (filled by the preview).

@@ -1,7 +1,8 @@
 """AppGate admin API: login, list appliances, snmpd.conf PUT.
 
-Inventory *shape* (Target, health, exclude) lives in ``core/inventory.py``.
-This file only talks HTTP.
+Inventory *shape* (Target, health, exclude) lives in ``core/inventory.py``; the
+appliance-list calls are the ``api/inventory.py`` mixin, and the TLS session is
+``api/tls.py``. This file only talks HTTP.
 
 One AppGateClient per collective (own bearer token) so a token from site A
 is never sent to site B (403 / wrong collective).
@@ -13,7 +14,7 @@ is never sent to site B (403 / wrong collective).
    2  list_targets() — Controller inventory is source of truth; status endpoint
       is 6.3+ /appliances/status (not removed /stats/appliances).
    3  ensure_engine_id_type3() — type-3 MAC engine IDs are stable for ESXi USM.
-   6  delete_snmp_user / update_snmp_config — full appliance PUT because
+   6  push_snmp_config (every user, view, system and extra line) — full appliance PUT because
       cz-configd owns /etc/snmp/snmpd.conf; SSH edits get overwritten.
 
 Why no exactEngineID: cz-configd has truncated type-3 IDs and broken localization.
@@ -23,7 +24,8 @@ top-level keys are preserved on PUT (DEBUG lists them). Portal PUT may 422
 if the API user lacks Client Profile View (`portal.profiles[]`). Any other
 field diff refuses the PUT and dumps GET/PUT when DEBUG.
 """
-from core.utils import cnsa_strict, ensure_package
+from core.utils import cnsa_strict
+from core.vendor import ensure_package
 
 try:
     import requests
@@ -33,7 +35,6 @@ except ImportError:
 
 from config import (
     API_TIMEOUT,
-    APPLIANCE_SKIP_STATUS,
     APPGATE_ADMIN_PORT,
     APPGATE_ADMIN_PREFIX,
     APPGATE_API_VERSION,
@@ -47,7 +48,6 @@ from config import (
     APPLIANCE_LIST_MAX,
     APPLIANCE_LIST_PAGE,
     STATUS_RIGHT_MIN_PEER,
-    APPLIANCE_STATUS_PATH,
     insecure_api_enabled,
 )
 import copy
@@ -62,23 +62,17 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.ca_pin import CaPinError, require_ca_file
-from core.inventory import (
-    Target,
-    appliance_admin_ip,
-    appliance_functions,
-    appliance_health,
-    appliance_hosts,
-    appliance_ssh_host,
-    is_selectable,
-    status_self_ips,
-)
-from core.utils import clean_for_terminal, is_ip, peer_major, print_error, redact_preview
+from core.utils import peer_major, print_error
+from core.reports import redact_preview
 
 
 from .allow_sources import AllowSourcesMixin
+from .common import _range_total, _strip_controls, _strip_display
 from .errors import AppliancePutError
+from .inventory import InventoryMixin
 from .ntp import NtpMixin
 from .snmp import SnmpMixin
+from .tls import _cnsa_context_for, _cnsa_tls_refused, _disable_tls_verify, _http
 
 def _privilege_name(value: Any) -> str:
     """A privilege type or target name for comparing: no spaces, underscores or case.
@@ -89,168 +83,10 @@ def _privilege_name(value: Any) -> str:
     return str(value or "").replace(" ", "").replace("_", "").lower()
 
 
-def _strip_controls(text: str) -> str:
-    """A Controller error must not rewrite the operator terminal. Multi-line text keeps its line breaks."""
-    return clean_for_terminal(text, keep_newlines=True)
-
-
 # Peer version per Controller address, for this process only (see _use_controller_api_version).
 _PEER_VERSION_SEEN: Dict[str, str] = {}
-# Controllers (agip, lowercased) whose no-range status retry returned no live
-# status this session; the retry is skipped for them on later menu runs.
-_STATUS_RETRY_USELESS: set = set()
 # Identity-provider names per Controller address, for this process only.
 _PROVIDERS_SEEN: Dict[str, list] = {}
-
-_CNSA_TLS_CIPHERS = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
-_cnsa_session = None
-
-
-_cnsa_contexts: Dict[Any, ssl.SSLContext] = {}
-
-
-def _cnsa_context_for(verify: Any) -> ssl.SSLContext:
-    """One CNSA context per CA file, so each Controller trusts only its own CA.
-
-    urllib3 loads the verify file into the context it is given. A single shared
-    context would collect every Controller's CA, and collective 1's CA would then
-    be trusted for collective 2. The pool key includes the context, so each CA
-    also gets its own connection pool.
-    """
-    key = verify if isinstance(verify, str) else bool(verify)
-    ctx = _cnsa_contexts.get(key)
-    if ctx is None:
-        ctx = _cnsa_context(verify_off=(key is False))
-        if isinstance(verify, str):
-            ctx.load_verify_locations(cafile=verify)
-        _cnsa_contexts[key] = ctx
-        # print(f"DEBUG cnsa: TLS context for {('CA file' if isinstance(verify, str) else verify)!r}")
-    return ctx
-
-
-def _cnsa_context(verify_off: bool = False) -> ssl.SSLContext:
-    """TLS 1.2 with ECDHE AES-256-GCM-SHA384 on P-384 only.
-
-    TLS 1.3 is turned off because Python cannot limit its cipher list, and
-    OpenSSL would also offer AES-128-GCM and ChaCha20 there. PROTOCOL_TLS_CLIENT
-    loads no system CAs: the hand-placed Controller CA is still the only trust.
-    """
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-    # SECLEVEL=3 makes OpenSSL refuse an RSA server key under 3072 bits. A P-256
-    # server certificate still passes this check; the cipher and curve are P-384.
-    ctx.set_ciphers(_CNSA_TLS_CIPHERS + ":@SECLEVEL=3")
-    ctx.set_ecdh_curve("secp384r1")
-    # Same certificate checks as the normal (urllib3) path, so strict is never laxer.
-    ctx.verify_flags |= getattr(ssl, "VERIFY_X509_STRICT", 0) | getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
-    if verify_off:
-        # Only reached with verify=False, which _verify() returns only for INSECURE_API.
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    return ctx
-
-
-class _CnsaAdapter(requests.adapters.HTTPAdapter):
-    """Every HTTPS connection in this session uses the CNSA context for its own CA file."""
-
-    def build_connection_pool_key_attributes(self, request, verify, cert=None):
-        """Give each request the context for its own CA file, so the pool key (and the trust) differ per Controller."""
-        host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)
-        pool_kwargs["ssl_context"] = _cnsa_context_for(verify)
-        return host_params, pool_kwargs
-
-
-def _cnsa_tls_refused(exc: BaseException) -> bool:
-    """True when CNSA_STRICT is on and the failure is a handshake mismatch, not a trust problem."""
-    text = str(exc).lower()
-    return cnsa_strict() and any(
-        word in text for word in ("handshake failure", "no shared cipher", "unsupported protocol",
-                                  "wrong version number", "no ciphers available", "sslv3 alert",
-                                  "key too small", "ca md too weak")
-    )
-
-
-class _DebugHttp:
-    """DEBUG wrapper: one line per Controller request (method, path, status, time).
-
-    Only the URL path is printed: never the query values, body, headers or
-    token. Used for every call so a failed step shows exactly which request it
-    sent and what came back.
-    """
-
-    def __init__(self, inner) -> None:
-        """inner is the requests module or the CNSA session."""
-        self._inner = inner
-
-    def _call(self, method: str, url: str, **kwargs):
-        """Time one request and print its line, also when it raises."""
-        from urllib.parse import urlsplit
-
-        path = urlsplit(url).path
-        started = time.monotonic()
-        try:
-            response = getattr(self._inner, method)(url, **kwargs)
-        except Exception as exc:
-            ms = (time.monotonic() - started) * 1000
-            print(f"      DEBUG api {method.upper()} {path} -> {type(exc).__name__} ({ms:.0f} ms)", file=sys.stderr)
-            raise
-        ms = (time.monotonic() - started) * 1000
-        print(f"      DEBUG api {method.upper()} {path} -> {response.status_code} ({ms:.0f} ms)", file=sys.stderr)
-        return response
-
-    def get(self, url, **kwargs):
-        """GET through the wrapper."""
-        return self._call("get", url, **kwargs)
-
-    def post(self, url, **kwargs):
-        """POST through the wrapper."""
-        return self._call("post", url, **kwargs)
-
-    def put(self, url, **kwargs):
-        """PUT through the wrapper."""
-        return self._call("put", url, **kwargs)
-
-    def delete(self, url, **kwargs):
-        """DELETE through the wrapper."""
-        return self._call("delete", url, **kwargs)
-
-
-def _http():
-    """requests itself, or a CNSA-only session when CNSA_STRICT is on. Read per call so menu S applies at once.
-
-    With DEBUG, the choice is wrapped so every request prints one line.
-    """
-    import config as _config
-
-    inner = _http_inner()
-    return _DebugHttp(inner) if getattr(_config, "DEBUG", False) else inner
-
-
-def _http_inner():
-    """The plain transport: requests, or the CNSA-only session."""
-    global _cnsa_session
-    # A config.py from before this setting gets the strict default too.
-    if not cnsa_strict():
-        return requests
-    if _cnsa_session is None:
-        session = requests.Session()
-        session.trust_env = False  # no proxy or CA bundle from the environment
-        session.mount("https://", _CnsaAdapter())
-        _cnsa_session = session
-        # print("DEBUG cnsa: TLS session created")
-    return _cnsa_session
-
-
-def _strip_display(text: str) -> str:
-    """A one-line name for the table, result lines and reports: no control, escape or format characters."""
-    return clean_for_terminal(text).strip()
-
-
-def _disable_tls_verify() -> None:
-    """INSECURE_API only. Hides urllib3 noise when verify is off."""
-    from requests.packages.urllib3.exceptions import InsecureRequestWarning
-    requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 
 if insecure_api_enabled():
@@ -277,22 +113,6 @@ def _copy_saved_path(src: Dict[str, Any], dest: Dict[str, Any], path: str) -> No
         cur_d.pop(leaf, None)
 
 
-def _range_total(body_range: str) -> Optional[int]:
-    """The total count from a collection's JSON range ("0-49/123" -> 123), or None when absent or not a number.
-
-    One parser for both paging paths (the first appliance page and the paging
-    loop), so a change to how pages are counted is made once.
-    """
-    text = str(body_range or "")
-    if "/" not in text:
-        return None
-    try:
-        return int(text.rsplit("/", 1)[-1])
-    except ValueError:
-        # print(f"DEBUG paging: unreadable range total {text[:40]!r}")
-        return None
-
-
 def _cert_name_mismatch(exc: Any) -> bool:
     """True when a TLS failure is the certificate not listing the host name we dialed.
 
@@ -302,28 +122,6 @@ def _cert_name_mismatch(exc: Any) -> bool:
     """
     text = str(exc).lower()
     return "hostname mismatch" in text or "doesn't match" in text or "not valid for" in text
-
-
-def _status_lacks_details(items: Any) -> bool:
-    """True when a status reply has rows but none carries a details object.
-
-    A v25 Controller has returned status "n/a" with no stats for every box. That
-    reply has no health, so one documented retry (no range parameter) is worth
-    one call, and the operator is told if it stays that way. An empty list is not
-    "lacking": there is nothing to improve.
-    """
-    rows = [i for i in (items or []) if isinstance(i, dict)]
-    return bool(rows) and not any(isinstance(i.get("details"), dict) for i in rows)
-
-
-def _merge_self_ips(nic_ips: List[str], status: Dict[str, Any]) -> List[str]:
-    """Status addresses are not always on the NIC list. Exclude-self misses them if they are dropped."""
-    out: List[str] = []
-    for ip in list(nic_ips) + status_self_ips(status):
-        text = str(ip or "").strip()
-        if text and text not in out:
-            out.append(text)
-    return out
 
 
 # Top-level keys we already know. Unknown GET keys are still PUT unchanged;
@@ -392,7 +190,7 @@ def _log_unknown_appliance_keys(appliance: Dict[str, Any], where: str) -> None:
 
 def _redact_appliance_for_debug(obj: Any) -> Any:
     """Same secret list as replace backups. DEBUG dumps must not keep keys or tokens."""
-    from core.utils import redact_for_backup
+    from core.reports import redact_for_backup
 
     return redact_for_backup(obj)
 
@@ -437,7 +235,7 @@ def _path_allowed(item: str, allowed: tuple) -> bool:
     return False
 
 
-class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
+class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
     """One Controller session. Each collective gets its own client so a bearer token is never sent to another collective's Controller."""
     def __init__(
         self,
@@ -1185,243 +983,6 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             if start > APPLIANCE_LIST_MAX:
                 break
         return items
-
-    def get_appliances(self) -> list:
-        """Every appliance this token can view. Paginate if JSON range says so."""
-        response = _http().get(
-            f"{self.base_url}/appliances",
-            headers=self.headers,
-            verify=self._verify(),
-            timeout=API_TIMEOUT,
-            allow_redirects=False,
-        )
-        response.raise_for_status()
-        try:
-            payload = response.json()
-        except ValueError:
-            raise RuntimeError("GET /appliances returned non-JSON")
-        if isinstance(payload, list):
-            return payload
-        if not isinstance(payload, dict):
-            return []
-        chunk = payload.get("data")
-        if not isinstance(chunk, list):
-            chunk = []
-        total = _range_total(payload.get("range"))
-        if total is not None and total > len(chunk):
-            # print(f"DEBUG appliances: first page n={len(chunk)} total={total}")
-            return self._paged_get("/appliances", start=len(chunk), seed=chunk)
-        return chunk
-
-    def get_appliance_status(self) -> Dict[str, Dict[str, Any]]:
-        """6.3+ replacement for GET /stats/appliances → GET /appliances/status."""
-        # A failed status read must not look like n/a and stay selectable.
-        # print(f"DEBUG step2: GET {APPLIANCE_STATUS_PATH} host={self.agip}")
-        if DEBUG:
-            print(f"      DEBUG step2: GET {APPLIANCE_STATUS_PATH} on {self.agip}", file=sys.stderr)
-        # AppGate's spec allows only the vendor Accept here (application/json is for
-        # /admin/version only, and these Controllers refuse it), so no other
-        # Accept is tried.
-        items = self._paged_get(APPLIANCE_STATUS_PATH)
-        retried = False
-        ctrl = (self.agip or "").lower()
-        if _status_lacks_details(items) and ctrl not in _STATUS_RETRY_USELESS:
-            # A v25 Controller has answered with status "n/a" and no live stats
-            # (no cpu, no details) for every box. The spec says a plain GET makes
-            # the Controller query each active appliance, so ask once more with
-            # no range parameter, exactly as documented. If that is no better,
-            # the first reply is kept and the operator is told below.
-            # print(f"DEBUG step2: status rows lack details; one retry with no range on {self.agip}")
-            retried = True
-            try:
-                retry = self._paged_get(APPLIANCE_STATUS_PATH, ranged=False)
-            except (requests.exceptions.RequestException, RuntimeError) as exc:
-                retry = None
-                if DEBUG:
-                    resp = getattr(exc, "response", None)
-                    code = getattr(resp, "status_code", "-")
-                    body = _strip_controls(redact_preview(getattr(resp, "text", "") or "", DEBUG_BODY_PREVIEW))
-                    print(f"      DEBUG step2: status retry failed: {type(exc).__name__} HTTP {code} body={body!r}", file=sys.stderr)
-            if retry and not _status_lacks_details(retry):
-                items = retry
-            else:
-                # The status call queries every appliance and can be slow, so a
-                # retry that gave nothing better is not repeated this session.
-                _STATUS_RETRY_USELESS.add(ctrl)
-        if DEBUG:
-            # Field names and status words only, never other values.
-            rows = [i for i in items if isinstance(i, dict)]
-            first = rows[0] if rows else {}
-            details = first.get("details") if isinstance(first.get("details"), dict) else {}
-            print(
-                f"      DEBUG step2: peer v{self.api_version} status items={len(items)} retried={retried} "
-                f"has cpu={'cpu' in first} has details={bool(details)} "
-                f"status values={sorted({str(r.get('status')) for r in rows})[:6]} "
-                f"details keys={sorted(details)[:20]}",
-                file=sys.stderr,
-            )
-        if _status_lacks_details(items):
-            # Not a toolkit failure: the Controller itself returned no live status.
-            # Say so once, because the health column and APPLIANCE_SKIP_STATUS
-            # depend on it and an operator would otherwise trust the blank column.
-            # On 7.0 (v25) the usual cause is the API user's role lacking Check
-            # Status on Appliance: the Controller then answers "n/a" for every box
-            # instead of refusing. When the login reply shows that right is
-            # missing, name it; otherwise keep the general hint.
-            privs = getattr(self, "login_privileges", None)
-            lacks_status_right = (
-                self._peer_major() >= STATUS_RIGHT_MIN_PEER
-                and privs is not None
-                and self._privilege_entry(privs, "Check Status Appliance", ("checkstatus",))["ok"] is False
-            )
-            # print(f"DEBUG step2: n/a status; lacks Check Status right={lacks_status_right}")
-            if lacks_status_right:
-                hint = (f"The API user's admin role on this v{self.api_version} Controller has no Check Status "
-                        "on Appliance; add it to get health, CPU and roles.")
-            else:
-                hint = "Check the appliance status in this Controller's Admin UI."
-            print(
-                f"      Note: {self.agip} returned no live status for its appliances (status n/a, no stats). "
-                "Health shows a dash and offline boxes cannot be skipped for this collective. " + hint,
-                file=sys.stderr,
-            )
-        out: Dict[str, Dict[str, Any]] = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            # API may key by id, applianceId, or nest under appliance.
-            aid = (
-                item.get("id")
-                or item.get("applianceId")
-                or item.get("appliance_id")
-            )
-            if not aid and isinstance(item.get("appliance"), dict):
-                aid = item["appliance"].get("id")
-            if aid:
-                out[str(aid)] = item
-        return out
-
-    def list_targets(
-        self,
-        collective: int = 1,
-        fallback_ip: str = "",
-        collective_fqdn: str = "",
-        skipped_out: Optional[List[Target]] = None,
-    ) -> List[Target]:
-        """Activated appliances this token can view, tagged with *collective* index.
-
-        A box the health check sets aside (APPLIANCE_SKIP_STATUS) goes to
-        skipped_out with its skip_reason, when the caller passes that list; it
-        was simply dropped before, so a Controller at "warning" vanished from
-        every table and menu 4 could not tell its collective was incomplete.
-        """
-        raw = self.get_appliances()
-        status_by_id = self.get_appliance_status()
-        print(
-            f"      [{collective}] {self.fqdn or self.agip}: {len(raw)} appliance(s)",
-            file=sys.stderr,
-        )
-        targets: List[Target] = []
-        for appliance in raw:
-            if not isinstance(appliance, dict):
-                print("      skip one appliance: the Controller returned a non-object entry", file=sys.stderr)
-                continue
-            try:
-                target = self._appliance_target(
-                    appliance, status_by_id, collective, collective_fqdn, fallback_ip
-                )
-            except (AttributeError, TypeError, ValueError, KeyError) as exc:
-                # One odd appliance must not drop every box of this Controller.
-                label = _strip_controls(str(appliance.get("name") or appliance.get("id") or "?"))
-                # print(f"DEBUG list_targets: skip {label!r} {type(exc).__name__}: {exc}")
-                print(
-                    f"      skip {label}: unexpected appliance data from the Controller ({type(exc).__name__})",
-                    file=sys.stderr,
-                )
-                continue
-            if target is None:
-                continue
-            if target.skip_reason:
-                if skipped_out is not None:
-                    skipped_out.append(target)
-                else:
-                    print(f"      skip {target.hostname}: {target.skip_reason}", file=sys.stderr)
-                continue
-            targets.append(target)
-        if DEBUG:
-            # Per-collective summary for comparing a v24 and a v25 Controller in one run.
-            print(
-                f"      DEBUG collective {collective}: peer v{self.api_version} login id={self._login_id_field} "
-                f"appliances={len(raw)} selectable={len(targets)} "
-                f"health={sorted({t.health for t in targets})}",
-                file=sys.stderr,
-            )
-        return targets
-
-    def _appliance_target(
-        self,
-        appliance: Dict[str, Any],
-        status_by_id: Dict[str, Dict[str, Any]],
-        collective: int,
-        collective_fqdn: str,
-        fallback_ip: str,
-    ) -> Optional[Target]:
-        """One appliance row to a Target, or None when it is skipped (not activated, unhealthy, no address).
-
-        A field of an unexpected type raises, and list_targets skips only this box.
-        """
-        # The name is printed in the table, every result line and the reports, so
-        # control and bidi characters from the Controller are removed here once.
-        name = _strip_display(str(appliance.get("name") or appliance.get("id") or "?")) or "?"
-        aid = appliance.get("id") or ""
-        if not aid:
-            return None
-        if appliance.get("activated") is False:
-            print(
-                f"      skip {name}: not activated",
-                file=sys.stderr,
-            )
-            return None
-        health = appliance_health(appliance, status_by_id.get(aid, {}))
-        if DEBUG:
-            item = status_by_id.get(aid, {})
-            det = item.get("details") if isinstance(item.get("details"), dict) else {}
-            where = [f"{k}" for k in ("status", "state") if isinstance(item.get(k), str) and item.get(k)]
-            where += [f"details.{k}" for k in ("status", "state") if isinstance(det.get(k), str) and det.get(k)]
-            # Which fields carried a health string for this box (the value is the health shown).
-            print(
-                f"      DEBUG health v{self.api_version} {name}: {health!r} from fields {where or ['none']}"
-                f"{'' if item else ' (no status item for this id)'}",
-                file=sys.stderr,
-            )
-        # An unhealthy box is built in full and marked, not dropped: the caller
-        # shows it as skipped and may include it after a confirm.
-        skip_reason = "" if is_selectable(health, APPLIANCE_SKIP_STATUS) else f"not healthy ({health})"
-        ssh_fqdn, ssh_ips = appliance_hosts(appliance)
-        # Admin hostname first, then admin IP. The other NIC IPs stay in ssh_ips as fallbacks.
-        ssh_host = appliance_ssh_host(appliance)
-        admin_ip = appliance_admin_ip(appliance)
-        ssh_ip = admin_ip or (ssh_host if is_ip(ssh_host) else (ssh_ips[0] if ssh_ips else ""))
-        if ssh_host and not is_ip(ssh_host):
-            ssh_fqdn = ssh_host
-        # print(f"DEBUG list_targets: {name} admin={ssh_fqdn!r} admin_ip={admin_ip!r} ips={ssh_ips!r}")
-        if not ssh_fqdn and not ssh_ip:
-            print(f"      skip {name}: no FQDN or IP for SSH", file=sys.stderr)
-            return None
-        return Target(
-            appliance_id=aid,
-            hostname=name,
-            ssh_fqdn=ssh_fqdn,
-            ssh_ip=ssh_ip,
-            ssh_ips=ssh_ips,
-            collective=collective,
-            collective_fqdn=collective_fqdn or self.fqdn,
-            collective_ip=fallback_ip or self.fallback_ip,
-            functions=appliance_functions(appliance),
-            health=health,
-            self_ips=_merge_self_ips(ssh_ips, status_by_id.get(aid, {})),
-            skip_reason=skip_reason,
-        )
 
     def _get_appliance(self, appliance_id: Optional[str] = None, *, fresh: bool = False) -> Dict[str, Any]:
         """GET one appliance and remember its ETag or version. The later PUT sends it as If-Match so a parallel edit is not overwritten.

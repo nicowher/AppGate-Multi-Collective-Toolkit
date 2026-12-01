@@ -5,12 +5,15 @@ boxes require (allowed_types has keyboard-interactive but not password).
 kbd-int uses Transport, so host keys are checked with the same policy.
 Connect, channel reads, and the exit-status wait use SSH_TIMEOUT.
 SSH_STRICT_HOST_KEY follows LAB_MODE. The main thread asks once per appliance before connect. A worker must not ask.
-Before parallel work, prime_target_host_keys finds one answering address per box
-by reading host keys without a password (all boxes at once, addresses in order
-within a box), and keeps it in memory for the session.
+Before parallel work, ssh.prime finds one answering address per box by reading
+host keys without a password (all boxes at once, addresses in order within a
+box), and keeps it in memory for the session. The host-key store itself
+(certs/known_hosts, lookups, saves) is ssh.hostkeys.
 """
-from core.utils import cnsa_strict, ensure_package, is_ip, resolve_with_timeout, run_target_batch, stop_pool_early
-from core.inventory import STATUS_FAILED
+from core.utils import cnsa_strict, resolve_with_timeout
+from core.batch import run_target_batch
+from core.checks import is_ip
+from core.vendor import ensure_package
 
 try:
     import paramiko
@@ -21,8 +24,6 @@ except ImportError:
 import base64
 import hashlib
 import logging
-import os
-import tempfile
 import threading
 import shlex
 from contextlib import contextmanager
@@ -31,7 +32,6 @@ import sys
 from getpass import getpass
 
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
-from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 # SHA-1, CBC, and group14-sha1 are below the SSH STIG floor. Fail closed if the box needs them.
@@ -129,14 +129,20 @@ from config import (
     DEBUG,
     SSH_AUTH_FAIL_CAP,
     SSH_AUTH_TIMEOUT,
-    SSH_KNOWN_HOSTS,
-    SSH_KNOWN_HOSTS_MODE,
     SSH_LOG_PREVIEW,
     SSH_PORT,
     SSH_STRICT_HOST_KEY,
     SSH_PRIME_TIMEOUT,
     SSH_TIMEOUT,
     YES_ANSWERS,
+)
+from .hostkeys import (
+    _any_stored_key,
+    _box_key,
+    _known_hosts_path,
+    _save_host_key,
+    _stored_host_key,
+    host_key_store_provisioned,
 )
 
 
@@ -171,7 +177,7 @@ class _LabHostKeyPolicy(paramiko.MissingHostKeyPolicy):
 
 
 def _addr_is_ip(value: str) -> bool:
-    """Prompts name a box by hostname when one exists, not by the last IPv6 tried. Same test as core.utils.is_ip."""
+    """Prompts name a box by hostname when one exists, not by the last IPv6 tried. Same test as core.checks.is_ip."""
     return is_ip(value)
 
 
@@ -434,7 +440,7 @@ class SSHSession:
             print(f"      {msg}", file=sys.stderr)
             return
         # No newline before the line: batch output is buffered per box and printed
-        # after the progress counter line is cleared (core.utils.run_target_batch).
+        # after the progress counter line is cleared (core.batch.run_target_batch).
         from core.color import fail, ok, warn
 
         low = msg.lower()
@@ -844,105 +850,6 @@ class SSHSession:
         return output
 
 
-_oob_known_hosts = ""
-
-
-def _attach_existing_known_hosts() -> None:
-    """A key accepted on a previous run lives in certs/known_hosts. Load it before the strict check."""
-    global _oob_known_hosts
-    if _oob_known_hosts:
-        return
-    path = SSH_KNOWN_HOSTS.strip()
-    if path:
-        _oob_known_hosts = os.path.expanduser(path)
-        return
-    from core.utils import REPO_ROOT
-
-    path = os.path.join(REPO_ROOT, "certs", "known_hosts")
-    if os.path.isfile(path) and os.path.getsize(path) > 0:
-        _oob_known_hosts = path
-
-
-def host_key_store_provisioned() -> bool:
-    """True when an out-of-band known_hosts file or ssh_host_keys was supplied."""
-    return bool(SSH_KNOWN_HOSTS.strip() or _oob_known_hosts)
-
-
-def _known_hosts_path() -> str:
-    """The toolkit store set by install_oob_host_keys, else SSH_KNOWN_HOSTS or the user file."""
-    if _oob_known_hosts:
-        return _oob_known_hosts
-    path = SSH_KNOWN_HOSTS.strip() or str(Path.home() / ".ssh" / "known_hosts")
-    return os.path.expanduser(path)
-
-
-def _checked_host_key_line(line: str) -> str:
-    """A wildcard or negation in known_hosts would trust more than the pinned box."""
-    from paramiko.hostkeys import HostKeyEntry
-
-    text = (line or "").strip()
-    entry = HostKeyEntry.from_line(text)
-    if entry is None:
-        raise ValueError("ssh_host_keys line is not a known_hosts entry")
-    names = getattr(entry, "hostnames", None) or []
-    for name in names:
-        if "*" in name or "?" in name or str(name).startswith("!"):
-            raise ValueError(f"Refusing wildcard or negated host key pattern: {name}")
-    return text
-
-
-def install_oob_host_keys(collectives) -> None:
-    """Load appliance host keys from credentials. Not from the Controller API."""
-    global _oob_known_hosts
-    lines = []
-    for col in collectives or []:
-        raw = col.get("ssh_host_keys")
-        if raw is None:
-            raw = col.get("ssh_host_key")
-        if isinstance(raw, str) and raw.strip():
-            lines.append(raw.strip())
-        elif isinstance(raw, list):
-            lines.extend(str(item).strip() for item in raw if str(item).strip())
-    path = SSH_KNOWN_HOSTS.strip()
-    if not lines and not path:
-        return
-    if not path:
-        from core.utils import REPO_ROOT
-
-        path = os.path.join(REPO_ROOT, "certs", "known_hosts")
-        _oob_known_hosts = path
-    else:
-        path = os.path.expanduser(path)
-        _oob_known_hosts = path
-    parent = os.path.dirname(path)
-    if parent:
-            os.makedirs(parent, mode=0o700, exist_ok=True)
-            try:
-                os.chmod(parent, 0o700)
-            except OSError:
-                pass
-    existing = ""
-    if os.path.isfile(path):
-        with open(path, encoding="utf-8") as fh:
-            existing = fh.read()
-    accepted = [_checked_host_key_line(line) for line in lines]
-    with open(path, "a", encoding="utf-8") as fh:
-        for line in accepted:
-            if line not in existing:
-                fh.write(line + "\n")
-                existing += line + "\n"
-    try:
-        os.chmod(path, SSH_KNOWN_HOSTS_MODE)
-    except OSError as exc:
-        raise ValueError(f"Could not restrict {path}: {exc}") from exc
-
-
-def _host_key_fingerprint(key) -> str:
-    """SHA256 fingerprint only. The raw key is not shown."""
-    digest = hashlib.sha256(key.asbytes()).digest()
-    return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
-
-
 # The words ssh_failure_kind can return for a network-level failure, longest first
 # so "SSH banner timed out" is matched before "timed out". core.run uses this list
 # to word its messages, so every step and every menu says the same thing.
@@ -1024,135 +931,6 @@ def _read_remote_host_key(host: str, timeout: int = SSH_PRIME_TIMEOUT):
                 pass
 
 
-def _ensure_known_hosts_path() -> str:
-    """Toolkit store, not the user known_hosts file. An empty SSH_KNOWN_HOSTS must not trust that file."""
-    global _oob_known_hosts
-    path = SSH_KNOWN_HOSTS.strip()
-    if path:
-        path = os.path.expanduser(path)
-    else:
-        from core.utils import REPO_ROOT
-
-        path = os.path.join(REPO_ROOT, "certs", "known_hosts")
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-    _oob_known_hosts = path
-    return path
-
-
-# One parsed copy of the toolkit known_hosts file: (path, mtime_ns, size, HostKeys).
-_known_cache = None
-_KNOWN_CACHE_LOCK = threading.Lock()
-
-
-def _load_known():
-    """The parsed toolkit known_hosts, or None when the file does not exist.
-
-    The address search asks several questions per box (any key for this name,
-    the key of this type, any key under the box's other names), and each used to
-    read and parse the whole file again. The parsed copy is reused until the
-    file's mtime or size changes or _save_host_key drops it, so an edit made
-    outside the toolkit is still picked up. Callers only read the object.
-    """
-    global _known_cache
-    path = _ensure_known_hosts_path()
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    with _KNOWN_CACHE_LOCK:
-        cached = _known_cache
-        if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
-            return cached[3]
-        from paramiko.hostkeys import HostKeys
-
-        known = HostKeys()
-        known.load(path)
-        # print(f"DEBUG known_hosts: parsed {path} entries={len(known)}")
-        _known_cache = (path, st.st_mtime_ns, st.st_size, known)
-        return known
-
-
-def _drop_known_cache() -> None:
-    """Forget the parsed copy, so the next lookup sees a key just saved."""
-    global _known_cache
-    with _KNOWN_CACHE_LOCK:
-        _known_cache = None
-
-
-def _any_stored_key(host: str):
-    """A previous yes is enough. A timed-out probe must not throw that pin away."""
-    known = _load_known()
-    if known is None:
-        return None
-    entry = known.lookup(host)
-    if not entry:
-        return None
-    for key in entry.values():
-        return key
-    return None
-
-
-def _stored_host_key(host: str, key):
-    """The saved key of the same type as the one the server showed, or None."""
-    known = _load_known()
-    if known is None:
-        return None
-    entry = known.lookup(host)
-    if not entry:
-        return None
-    return entry.get(key.get_name())
-
-
-# One writer at a time for the toolkit known_hosts file (see _save_host_key).
-_KNOWN_HOSTS_LOCK = threading.Lock()
-
-
-def _save_host_key(host: str, key) -> None:
-    """Append one accepted key. A wildcard name is already refused by the line check.
-
-    The address search saves on the main thread, and a fallback address saves from
-    SSH worker threads. The lock keeps two saves from losing each other's key. The
-    new file is written beside the old one and swapped in with os.replace, so a
-    reader in another thread sees the old file or the new one, never half of it.
-    """
-    # print(f"DEBUG known_hosts: save host={host!r} type={key.get_name()} thread={threading.current_thread().name}")
-    from paramiko.hostkeys import HostKeys
-
-    path = _ensure_known_hosts_path()
-    with _KNOWN_HOSTS_LOCK:
-        known = HostKeys()
-        if os.path.isfile(path):
-            known.load(path)
-        known.add(host, key.get_name(), key)
-        fd, tmp = tempfile.mkstemp(prefix=".known_hosts.", dir=os.path.dirname(path) or ".")
-        os.close(fd)
-        try:
-            known.save(tmp)
-            try:
-                os.chmod(tmp, SSH_KNOWN_HOSTS_MODE)
-            except OSError:
-                pass
-            os.replace(tmp, path)
-            _drop_known_cache()
-        except BaseException:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
-
-
-def _box_key(names: Sequence[str]):
-    """The key already approved for this appliance under any of its names, or None."""
-    for name in names:
-        key = _any_stored_key(name)
-        if key is not None:
-            return key
-    return None
-
-
 def _login_allowed(host: str, pinned: list) -> bool:
     """Send the password only if this address already has a saved key, or presents that same key.
 
@@ -1169,235 +947,6 @@ def _login_allowed(host: str, pinned: list) -> bool:
         _save_host_key(host, remote)
         return True
     return False
-
-
-def _session_pin_ok(target) -> bool:
-    """True when this box's address from earlier this session still has a saved key, so no probe is needed."""
-    pinned = target.session_ssh_host()
-    return bool(pinned) and _any_stored_key(pinned) is not None
-
-
-def _probe_box(target) -> dict:
-    """Network part of the address search: read host keys in address order, no login, no prompt.
-
-    Safe in a worker thread: it prints nothing and changes nothing on the
-    target. It stops at the first address that shows a key, or at a CNSA
-    refusal (every NIC runs the same sshd), so a box costs the same connections
-    as before: one for a good admin address. The console lines are returned and
-    printed later, in box order, by the main thread.
-    """
-    out = {"host": "", "key": None, "cnsa": "", "kind": "", "missed": [], "lines": []}
-    for host in target.ssh_endpoints():
-        if DEBUG and not _addr_is_ip(host):
-            found = _resolved_list(host)
-            out["lines"].append(f"      DEBUG dns {host} -> {', '.join(found) or 'no answer'}")
-        if not _host_resolves(host):
-            out["missed"].append(f"{host} (no DNS)")
-            continue
-        # print(f"DEBUG find_addr: {target.label()} probe {host}")
-        key, cnsa_reason, kind = _read_remote_host_key(host)
-        if key is None and cnsa_reason:
-            out.update(host=host, cnsa=cnsa_reason, kind=kind)
-            return out
-        if key is None:
-            kind = kind or "no answer"
-            out["missed"].append(f"{host} ({kind})")
-            out["lines"].append(f"      {target.label()}: {host} port {SSH_PORT}: {kind}; trying next")
-            continue
-        out.update(host=host, key=key)
-        return out
-    return out
-
-
-def _find_ssh_address(target, probe: Optional[dict] = None) -> bool:
-    """Main thread. Pick this box's SSH address without sending a password.
-
-    1. An address found earlier in this toolkit session is reused with no probe.
-    2. Otherwise the host keys are read in address order (_probe_box, no login);
-       prime_target_host_keys does that for all boxes in parallel and passes the
-       result in. No DNS, a timeout, or a refused port moves to the next address.
-    3. The first address that answers decides. A key that matches the one saved
-       for this box pins it. An unknown or changed key is shown once: yes saves
-       it and pins the address, no skips the box.
-    The worker then logs in once on the pinned address. A separate test login
-    here used to double the SSH connections per box and trip SSHBRUTE.
-    """
-    from config import YES_ANSWERS
-
-    if _session_pin_ok(target):
-        pinned = target.session_ssh_host()
-        target.pin_ssh_host(pinned)
-        print(f"      {target.label()}: using {pinned} (found earlier this session)", file=sys.stderr)
-        return True
-    if probe is None:
-        probe = _probe_box(target)
-    for line in probe["lines"]:
-        print(line, file=sys.stderr)
-    names = target.ssh_endpoints()
-    missed = probe["missed"]
-    host, key = probe["host"], probe["key"]
-    if host and key is None and probe["cnsa"]:
-        target.status = STATUS_FAILED
-        target.error = f"{host}: {probe['cnsa']}"
-        target.code = "E18"
-        target.detail = f"host key read on {host}:{SSH_PORT}: {probe['kind'] or 'failed'}"
-        print(f"      {target.label()}: {target.code} {target.error}", file=sys.stderr)
-        return False
-    if host and key is not None:
-        problem = _cnsa_key_problem(key)
-        if problem:
-            target.status = STATUS_FAILED
-            target.error = f"{host}: {problem} (CNSA_STRICT is on)"
-            target.code = "E18"
-            target.detail = f"host key on {host}: {key.get_name()}"
-            print(f"      {target.label()}: {target.code} {target.error}", file=sys.stderr)
-            return False
-        stored = _stored_host_key(host, key)
-        if stored is not None and stored == key:
-            target.pin_ssh_host(host)
-            print(f"      {target.label()}: using {host} (stored host key)", file=sys.stderr)
-            return True
-        if _any_stored_key(host) is None and _box_key([n for n in names if n != host]) == key:
-            # Same box under another name. That name's key was already approved.
-            _save_host_key(host, key)
-            target.pin_ssh_host(host)
-            print(f"      {target.label()}: using {host} (same host key as this box's other name)", file=sys.stderr)
-            return True
-        if not sys.stdin.isatty():
-            target.status = STATUS_FAILED
-            target.error = "SSH host key prompt needs a terminal"
-            target.code = "E07"
-            target.detail = f"{host}: " + "SSH host key prompt needs a terminal"
-            return False
-        changed = _any_stored_key(host) is not None
-        print(
-            f"      {target.label()}: {'changed' if changed else 'unknown'} SSH host key for {host}",
-            file=sys.stderr,
-        )
-        print(f"      {key.get_name()} {_host_key_fingerprint(key)}", file=sys.stderr)
-        verb = "Replace the stored key" if changed else "Store this key and continue"
-        ans = input(f"      {verb}? [y/N]: ").strip().lower()
-        if ans not in YES_ANSWERS:
-            target.status = STATUS_FAILED
-            target.error = "SSH host key was not stored"
-            target.code = "E07"
-            target.detail = f"{host}: " + "SSH host key was not stored"
-            return False
-        _save_host_key(host, key)
-        target.pin_ssh_host(host)
-        return True
-    target.status = STATUS_FAILED
-    target.error = "No SSH address answered: " + (", ".join(missed) or "no address")
-    target.code = "E07"
-    # The report's detail keeps the per-address reasons even when a caller rewrites error.
-    target.detail = f"port {SSH_PORT}: " + (", ".join(missed) or "no address")
-    print(f"      {target.label()}: {target.code} {target.error}", file=sys.stderr)
-    if missed and all("timed out" in m for m in missed):
-        print(
-            f"      {target.label()}: every address timed out; check SSHBRUTE or a firewall from the appliance console.",
-            file=sys.stderr,
-        )
-    return False
-
-
-def iter_primed_targets(targets, collectives):
-    """Yield each appliance as soon as its SSH address and host key are settled, before any password.
-
-    Host keys are read for all boxes in parallel (SSH_CONCURRENCY at a time, no
-    login, addresses in order within a box). Each box is decided on the main
-    thread as soon as its own read finishes, so a reachable box can start its
-    SSH work while an unreachable box is still timing out (before, every box
-    waited for the slowest search). Host-key prompts stay on the main thread;
-    workers must not ask. Boxes are decided in the order their reads finish.
-    A box that fails (missing username, no answering address, key refused) is
-    marked failed and not yielded.
-    """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    import config as _config
-    from core.prompts import collective_for_target
-
-    install_oob_host_keys(collectives)
-    _attach_existing_known_hosts()
-    # print(f"DEBUG prime_keys: n={len(targets)}")
-    print(
-        "      SSH: finding each appliance's address and checking host keys before parallel work starts.",
-        file=sys.stderr,
-    )
-    ready = []
-    for target in targets:
-        try:
-            col = collective_for_target(target, collectives)
-            if not (col.get("ssh_username") or "").strip():
-                raise KeyError("ssh_username")
-        except (KeyError, ValueError, RuntimeError) as exc:
-            target.status = STATUS_FAILED
-            target.error = f"missing SSH setting {exc}"
-            target.code = "E21"
-            target.detail = target.error
-            print(f"      {target.label()}: {target.code} {target.error}", file=sys.stderr)
-            continue
-        ready.append(target)
-
-    def _decide(target, probe=None, exc=None) -> bool:
-        """Main thread: settle one box from its read (or reuse its session address)."""
-        print(f"      {target.label()}: checking SSH address and host key", file=sys.stderr)
-        try:
-            if exc is not None:
-                raise exc
-            return bool(_find_ssh_address(target, probe))
-        except (OSError, paramiko.SSHException, ValueError) as err:
-            target.status = STATUS_FAILED
-            target.error = str(err)
-            target.detail = f"address search: {type(err).__name__}: {err}"
-            target.code = "E07"
-            print(f"      {target.label()}: {err}", file=sys.stderr)
-            return False
-
-    # Boxes with an address from earlier this session need no read: first out.
-    to_probe = []
-    for target in ready:
-        if _session_pin_ok(target):
-            if _decide(target):
-                yield target
-        else:
-            to_probe.append(target)
-    if not to_probe:
-        return
-    width = max(1, min(int(getattr(_config, "SSH_CONCURRENCY", 5) or 1), len(to_probe)))
-    pool = ThreadPoolExecutor(max_workers=width, thread_name_prefix="ssh-probe")
-    finished = False
-    futures = {}
-    try:
-        futures.update({pool.submit(_probe_box, t): t for t in to_probe})
-        for future in as_completed(futures):
-            target = futures[future]
-            try:
-                probe, err = future.result(), None
-            except (OSError, paramiko.SSHException, ValueError) as exc:
-                probe, err = None, exc
-            if _decide(target, probe, err):
-                yield target
-        finished = True
-    finally:
-        # After Ctrl+C (or a caller that stops early) do not wait for the reads
-        # still running: each has its own timeout and sends no password.
-        # print(f"DEBUG prime_keys: finished={finished}")
-        if finished:
-            pool.shutdown(wait=True)
-        else:
-            stop_pool_early(pool, futures, wait_running=False)
-
-
-def prime_target_host_keys(targets, collectives) -> None:
-    """Settle every box's SSH address and host key, for a caller that is not a parallel SSH batch.
-
-    Menu 5 uses this before its PUTs. Parallel SSH steps pass
-    iter_primed_targets straight to run_ssh_batch instead, so reachable boxes
-    start work early. Callers must skip boxes left failed.
-    """
-    for _target in iter_primed_targets(targets, collectives):
-        pass
 
 
 def ssh_password_for(target, col: dict) -> str:

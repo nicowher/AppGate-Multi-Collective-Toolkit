@@ -20,21 +20,18 @@ from config import (
     CREDENTIALS_FILENAME,
     DEBUG,
     LAB_MODE,
-    SNMP_MIN_PASSPHRASE_LEN,
-    SNMP_NAME_RE,
     STIG_PASSWORD_MIN_LEN,
 )
 from getpass import getpass
 
+from core.ntp_model import NTP_KEY_NO_MAX, ntp_key_error, ntp_key_no_ok, parse_ntp_servers, resolve_ntp_servers
 from core.utils import (
     REPO_ROOT,
-    expand_exclude_tokens,
     halt,
-    is_valid_host,
-    ntp_key_error,
     prompt_until_valid,
     prompt_yes,
 )
+from core.checks import expand_exclude_tokens, is_valid_host
 
 CREDENTIALS_PATH = os.path.join(REPO_ROOT, CREDENTIALS_FILENAME)
 
@@ -45,11 +42,11 @@ COLLECTIVE_OPTIONAL_STR = (
     "ssh_password_new",
     "api_username",
     "api_password",
-    "snmp_user",
-    "snmp_auth",
-    "snmp_priv",
-    "rouser",
 )
+
+# SNMP settings a collectives[] row may set (core.snmp_model checks them). A row
+# that sets one uses only its own value; otherwise the top-level one applies.
+COLLECTIVE_SNMP_KEYS = ("snmp_users", "snmp_system", "snmp_extra_lines")
 
 
 def _require(
@@ -94,17 +91,6 @@ def _optional_str(item: dict, key: str) -> str:
     return str(val).strip()
 
 
-def _parse_mibs(value: Any) -> List[str]:
-    """MIB list for walks. A non-list is ignored rather than split into characters."""
-    if not isinstance(value, list):
-        return []
-    bad = [x for x in value if not isinstance(x, (str, int)) or isinstance(x, bool)]
-    if bad:
-        # str(None) is "None", which would be walked as a MIB name.
-        halt("E21", "credentials.json mibs must be a list of names", "Remove null, true/false, and nested values.")
-    return [str(x).strip() for x in value if str(x).strip()]
-
-
 def resolve_field(col: dict, creds: dict, key: str) -> str:
     """Collective override if set, else top-level credentials.json."""
     local = col.get(key)
@@ -133,95 +119,6 @@ def stig_password_errors(password: str) -> List[str]:
     return errors
 
 
-def resolve_mibs(col: dict, creds: dict) -> List[str]:
-    """The collective's MIB list wins when it is set; otherwise the top-level list."""
-    local = col.get("mibs")
-    if isinstance(local, list) and local:
-        return _parse_mibs(local)
-    return _parse_mibs(creds.get("mibs"))
-
-
-def _reject_controls(label: str, text: str) -> str:
-    """A newline in an NTP field can become a second chrony line."""
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
-        raise ValueError(f"NTP {label} contains a control character")
-    return text
-
-
-# chrony key IDs are unsigned 32-bit and 0 is not a usable key.
-NTP_KEY_NO_MAX = 4294967295
-
-
-def ntp_key_no_ok(text: str) -> bool:
-    """keyNo must be 1-4294967295. 0, a negative or a huge number would be refused by the Controller after the PUT."""
-    value = (text or "").strip()
-    return value.isascii() and value.isdigit() and 1 <= int(value) <= NTP_KEY_NO_MAX
-
-
-def _parse_ntp_servers(value: Any) -> List[Dict[str, str]]:
-    """A bad row must stop the load with a halt. A traceback hides the row the operator has to fix."""
-    try:
-        return _parse_ntp_servers_checked(value)
-    except ValueError as exc:
-        halt(
-            "E12",
-            str(exc),
-            "Each ntp_servers entry must be a hostname or an object with hostname.",
-        )
-
-
-def _parse_ntp_servers_checked(value: Any) -> List[Dict[str, str]]:
-    """Raise on a bad row or a non-array so the caller can halt. Ignoring an object would look like no servers were set.
-
-    The hostname must be an IP or FQDN and keyNo 1-4294967295. key and keyType
-    must be text (a JSON list or number is refused, not turned into its printed
-    form), and the key settings pass ntp_key_error, so a row the push would refuse
-    stops the load here, before any box is changed.
-    """
-    # print(f"DEBUG ntp key fields: types={[(type(i.get('key')).__name__, type(i.get('keyType')).__name__) for i in value if isinstance(i, dict)] if isinstance(value, list) else []}")
-    # print(f"DEBUG ntp rows: n={len(value) if isinstance(value, list) else type(value).__name__}")
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise ValueError("ntp_servers must be an array")
-    out: List[Dict[str, str]] = []
-    for item in value:
-        if isinstance(item, str):
-            host = _reject_controls("hostname", item.strip())
-            if not host:
-                raise ValueError("NTP row is empty")
-            if not is_valid_host(host):
-                raise ValueError(f"NTP hostname is not an IP or FQDN: {host!r}")
-            out.append({"hostname": host, "keyType": "", "keyNo": "", "key": ""})
-            continue
-        if not isinstance(item, dict):
-            raise ValueError("NTP row must be a hostname or an object")
-        host = _reject_controls("hostname", str(item.get("hostname") or "").strip())
-        if not host:
-            raise ValueError("NTP row is missing hostname")
-        if not is_valid_host(host):
-            raise ValueError(f"NTP hostname is not an IP or FQDN: {host!r}")
-        kn = item.get("keyNo")
-        # print(f"DEBUG ntp keyNo: {host} keyNo={kn!r}")
-        if isinstance(kn, (bool, float, list, dict)):
-            raise ValueError(f"NTP keyNo for {host} must be a whole number or text")
-        key_no = "" if kn is None else _reject_controls("keyNo", str(kn).strip())
-        if key_no and not ntp_key_no_ok(key_no):
-            raise ValueError(f"NTP keyNo for {host} must be 1-{NTP_KEY_NO_MAX}")
-        if key_no:
-            key_no = str(int(key_no))  # 007 is key 7
-        for field in ("keyType", "key"):
-            if item.get(field) is not None and not isinstance(item.get(field), str):
-                raise ValueError(f"NTP {field} for {host} must be text")
-        key_type = _reject_controls("keyType", (item.get("keyType") or "").strip())
-        key = _reject_controls("key", (item.get("key") or "").strip())
-        problem = ntp_key_error(host, key_type, key_no, key)
-        if problem:
-            raise ValueError(problem)
-        out.append({"hostname": host, "keyType": key_type, "keyNo": key_no, "key": key})
-    return out
-
-
 def resolve_allowed_sources(col: dict, creds: dict) -> Dict[str, list]:
     """An empty row inherits the global map. A missing map stays empty so the tool halts before login."""
     local = col.get("allowed_sources")
@@ -229,14 +126,6 @@ def resolve_allowed_sources(col: dict, creds: dict) -> Dict[str, list]:
         return local
     top = creds.get("allowed_sources")
     return top if isinstance(top, dict) else {}
-
-
-def resolve_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
-    """The collective's NTP list wins when it is non-empty; otherwise top-level. Both go through the same row checks, and a bad row halts with E12."""
-    local = col.get("ntp_servers")
-    if isinstance(local, list) and local:
-        return _parse_ntp_servers(local)
-    return _parse_ntp_servers(creds.get("ntp_servers"))
 
 
 def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
@@ -305,8 +194,7 @@ def _row_from_item(item: dict) -> Dict[str, Any]:
     row: Dict[str, Any] = {
         "fqdn": str(item.get("fqdn") or item.get("hostname") or "").strip(),
         "agip": str(item.get("agip") or "").strip(),
-        "mibs": _parse_mibs(item.get("mibs")),
-        "ntp_servers": _parse_ntp_servers(item.get("ntp_servers")),
+        "ntp_servers": parse_ntp_servers(item.get("ntp_servers")),
         "ssh_host_keys": item.get("ssh_host_keys", item.get("ssh_host_key")),
     }
     for key in COLLECTIVE_OPTIONAL_STR:
@@ -318,6 +206,10 @@ def _row_from_item(item: dict) -> Dict[str, Any]:
     src = item.get("allowed_sources")
     if isinstance(src, dict) and src:
         row["allowed_sources"] = src
+    for key in COLLECTIVE_SNMP_KEYS:
+        # Kept as written; core.snmp_model checks them when a tool needs SNMP.
+        if item.get(key) not in (None, "", [], {}):
+            row[key] = item[key]
     return row
 
 
@@ -325,8 +217,9 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
     """Turn credentials into a numbered list of Controllers.
 
     Prefer collectives[]. Required: fqdn (prompted). agip optional but preferred
-    for IP fallback. Extra keys (ssh_*, snmp_*, mibs, ssh_password_new) are
-    kept if present; omitted keys inherit top-level via resolve_field.
+    for IP fallback. Extra keys (ssh_*, ssh_password_new, snmp_users,
+    snmp_system, snmp_extra_lines) are kept if present; omitted keys inherit
+    top-level via resolve_field (SNMP: core.snmp_model.resolve_snmp).
     allowed_sources on a collective row is copied (was dropped, which caused E19).
     """
     raw = creds.get("collectives")
@@ -387,13 +280,15 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
             "agip": agip,
             "api_username": user,
             "api_password": password,
-            "mibs": list(row.get("mibs") or []),
             "ntp_servers": list(row.get("ntp_servers") or []),
         }
         for key in COLLECTIVE_OPTIONAL_STR:
             entry[key] = _optional_str(row, key)
         if isinstance(row.get("allowed_sources"), dict) and row["allowed_sources"]:
             entry["allowed_sources"] = row["allowed_sources"]
+        for snmp_key in COLLECTIVE_SNMP_KEYS:
+            if snmp_key in row:
+                entry[snmp_key] = row[snmp_key]
         host_keys = row.get("ssh_host_keys")
         if host_keys is None:
             host_keys = row.get("ssh_host_key") or creds.get("ssh_host_keys") or creds.get("ssh_host_key")
@@ -565,12 +460,15 @@ def _field_filled(bucket: dict, key: str, *, min_len: int = 0) -> bool:
 
 
 def _secret_keys(*, need_ssh: bool, need_snmp: bool, need_new_password: bool) -> List[str]:
-    """Secret fields this tool needs, so a tool never prompts for secrets it does not use."""
+    """Secret fields this tool prompts for, so a tool never asks for secrets it does not use.
+
+    SNMP users are not prompted: a list of users with their own passphrases
+    and views is set in menu C. need_snmp only makes prepare_collectives load
+    and check them (require_snmp_settings).
+    """
     keys: List[str] = []
     if need_ssh:
         keys.extend(("ssh_username", "ssh_password"))
-    if need_snmp:
-        keys.extend(("snmp_user", "snmp_auth", "snmp_priv"))
     if need_new_password:
         keys.append("ssh_password_new")
     return keys
@@ -582,12 +480,6 @@ def _col_secrets_ready(
     """Ready means the prompt can be skipped. Priv is required with auth so a missing passphrase is asked here, not at hash time."""
     if need_ssh and not (
         _field_filled(col, "ssh_username") and _field_filled(col, "ssh_password")
-    ):
-        return False
-    if need_snmp and not (
-        _field_filled(col, "snmp_user")
-        and _field_filled(col, "snmp_auth", min_len=SNMP_MIN_PASSPHRASE_LEN)
-        and _field_filled(col, "snmp_priv", min_len=SNMP_MIN_PASSPHRASE_LEN)
     ):
         return False
     if need_new_password:
@@ -612,12 +504,7 @@ def _global_skip_keys(
     for key in _secret_keys(
         need_ssh=need_ssh, need_snmp=need_snmp, need_new_password=need_new_password
     ):
-        min_len = SNMP_MIN_PASSPHRASE_LEN if key in ("snmp_auth", "snmp_priv") else 0
-        if key == "snmp_priv":
-            if all(_field_filled(c, "snmp_priv", min_len=min_len) for c in collectives):
-                skip.add(key)
-            continue
-        if all(_field_filled(c, key, min_len=min_len) for c in collectives):
+        if all(_field_filled(c, key) for c in collectives):
             skip.add(key)
     return skip
 
@@ -641,35 +528,6 @@ def _fill_secret_fields(
         if "ssh_password" not in skip:
             bucket["ssh_password"] = _require(
                 bucket, "ssh_password", f"{label} SSH Password", sensitive=True
-            )
-    if need_snmp:
-        if "snmp_user" not in skip:
-            bucket["snmp_user"] = _require(
-                bucket,
-                "snmp_user",
-                f"{label} SNMP User",
-                pattern=SNMP_NAME_RE,
-                pattern_msg="Use 1-32 letters, digits, underscore, dot, or hyphen.",
-            )
-        if "snmp_auth" not in skip:
-            bucket["snmp_auth"] = _require(
-                bucket,
-                "snmp_auth",
-                f"{label} SNMP Auth",
-                sensitive=True,
-                min_len=SNMP_MIN_PASSPHRASE_LEN,
-                validator=snmp_secret_ok,
-                validator_msg="No spaces or control characters in an SNMP passphrase.",
-            )
-        if "snmp_priv" not in skip:
-            bucket["snmp_priv"] = _require(
-                bucket,
-                "snmp_priv",
-                f"{label} SNMP Priv",
-                sensitive=True,
-                min_len=SNMP_MIN_PASSPHRASE_LEN,
-                validator=snmp_secret_ok,
-                validator_msg="No spaces or control characters in an SNMP passphrase.",
             )
     if need_new_password and "ssh_password_new" not in skip:
         bucket["ssh_password_new"] = _require_new_password(bucket, label)
@@ -706,20 +564,6 @@ def _clear_secret_fields(
         col[key] = ""
 
 
-def promote_shared_fields(creds: dict, keys: tuple) -> None:
-    """If top-level is empty and every collective has the key, copy the first."""
-    raw = creds.get("collectives")
-    rows = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
-    if not rows:
-        return
-    for key in keys:
-        if str(creds.get(key) or "").strip():
-            continue
-        vals = [_optional_str(r, key) for r in rows]
-        if vals and all(vals):
-            creds[key] = vals[0]
-
-
 def prepare_collectives(
     creds: dict,
     collectives: List[Dict[str, Any]],
@@ -742,37 +586,48 @@ def prepare_collectives(
         need_new_password=need_new_password,
     )
     if need_snmp:
-        require_snmp_settings(out)
+        require_snmp_settings(creds, out)
     return out
 
 
-def snmp_secret_ok(value: str) -> bool:
-    """A passphrase goes into the walk's snmp.conf as one token. A space cuts it short; CR or LF adds a directive."""
-    return bool(value) and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+def snmp_config(col: Dict[str, Any]) -> Any:
+    """A collective's loaded SNMP configuration (core.snmp_model.SnmpConfig), set by require_snmp_settings; empty when not loaded.
+
+    One accessor for menu 1 and menu 2, so both read the same object the
+    loader checked.
+    """
+    from core.snmp_model import SnmpConfig
+
+    return col.get("snmp") or SnmpConfig()
 
 
-def snmp_setting_errors(col: Dict[str, Any]) -> List[str]:
-    """Problems with one collective's SNMP user and passphrases. Names fields only, never the values."""
-    label = f"collective {col.get('index', '?')} ({col.get('fqdn') or 'no FQDN'})"
-    errors = []
-    user = str(col.get("snmp_user") or "")
-    if user and not re.fullmatch(SNMP_NAME_RE, user):
-        errors.append(
-            f"{label}: snmp_user must be 1-32 letters, digits, underscore, dot, or hyphen (USM limit)."
-        )
-    for key in ("snmp_auth", "snmp_priv"):
-        value = str(col.get(key) or "")
-        if value and not snmp_secret_ok(value):
-            errors.append(f"{label}: {key} contains a space or a control character.")
-    return errors
+def require_snmp_settings(creds: dict, collectives: List[Dict[str, Any]]) -> None:
+    """Load each collective's SNMP users, system info and extra lines into col["snmp"]; stop before login on a problem.
 
+    E21 lists every bad value (field names only, never a passphrase). A
+    collective with no SNMP users stops with E25: menu 1 and menu 2 have
+    nothing to push or walk with, and a Replace would delete every user.
+    """
+    from core.snmp_model import resolve_snmp
 
-def require_snmp_settings(collectives: List[Dict[str, Any]]) -> None:
-    """Stop before login when any collective's SNMP settings would fail on the box or in the walk."""
-    errors = [msg for col in collectives for msg in snmp_setting_errors(col)]
-    # print(f"DEBUG snmp settings: errors={len(errors)}")
+    errors: List[str] = []
+    missing: List[str] = []
+    for col in collectives:
+        label = f"collective {col.get('index', '?')} ({col.get('fqdn') or 'no FQDN'})"
+        try:
+            cfg = resolve_snmp(col, creds)
+        except ValueError as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        if not cfg.users:
+            missing.append(label)
+        col["snmp"] = cfg
+    # print(f"DEBUG snmp settings: errors={len(errors)} missing={len(missing)}")
     if errors:
         halt("E21", "SNMP settings in credentials.json cannot be used", *errors)
+    if missing:
+        halt("E25", "No SNMP users for " + ", ".join(missing),
+             "Add SNMP users in menu C (Global defaults or the collective).")
 
 
 def _prepare_collectives(
@@ -802,15 +657,7 @@ def _prepare_collectives(
         for key in COLLECTIVE_OPTIONAL_STR:
             if not (col.get(key) or "").strip():
                 inherited = resolve_field(col, creds, key)
-                if (
-                    key in ("snmp_auth", "snmp_priv")
-                    and inherited
-                    and len(inherited) < SNMP_MIN_PASSPHRASE_LEN
-                ):
-                    inherited = ""
                 col[key] = inherited
-        if not col.get("mibs"):
-            col["mibs"] = resolve_mibs(col, creds)
         if not col.get("ntp_servers"):
             col["ntp_servers"] = resolve_ntp_servers(col, creds)
 

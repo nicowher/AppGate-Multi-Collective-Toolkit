@@ -15,7 +15,9 @@ from config import (
     NTP_VERSION_MIN_PEER,
     NTP_WEAK_KEY_TYPES,
 )
-from core.utils import canonical_ntp_key_type, cnsa_strict, ntp_key_error, write_replaced_snapshot
+from core.utils import cnsa_strict
+from core.reports import write_replaced_snapshot
+from core.ntp_model import canonical_ntp_key_type, ntp_key_error
 
 
 class NtpMixin:

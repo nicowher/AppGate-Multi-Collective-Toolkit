@@ -114,16 +114,57 @@ def _normalize_menu_choice(raw: str) -> str:
     return choice
 
 
+def _status_line() -> str:
+    """One line under the menu title: credentials.json state and the settings that change what a run does.
+
+    A risky value (DEBUG, LAB_MODE, INSECURE_API or DRY_RUN on, CNSA_STRICT
+    off) is yellow, so the mode is visible before any tool runs, not only in
+    menu S. The file is only read for its collective count: no value is
+    printed, and a file that cannot be read just says so.
+    """
+    import json
+
+    import config as _config
+    from config import CREDENTIALS_FILENAME
+    from core.color import caution, dim
+
+    path = os.path.join(os.path.dirname(_APP_DIR), CREDENTIALS_FILENAME)
+    if not os.path.isfile(path):
+        creds = f"{CREDENTIALS_FILENAME}: missing"
+    else:
+        try:
+            from core.utils import read_credentials_text
+
+            # The tools' own decoder (UTF-16 or UTF-8, with or without BOM), so a
+            # file every tool loads never reads as "cannot be read" here.
+            doc = json.loads(read_credentials_text(path))
+            cols = doc.get("collectives") if isinstance(doc, dict) else None
+            n = len([c for c in cols if isinstance(c, dict)]) if isinstance(cols, list) else (1 if isinstance(doc, dict) and doc.get("fqdn") else 0)
+            creds = f"{CREDENTIALS_FILENAME}: {n} collective{'s' if n != 1 else ''}"
+        except (OSError, ValueError):
+            creds = f"{CREDENTIALS_FILENAME}: cannot be read"
+    parts = [dim(creds)]
+    for name, risky_when in (("DEBUG", True), ("LAB_MODE", True), ("INSECURE_API", True), ("DRY_RUN", True),
+                             ("CNSA_STRICT", False)):
+        on = bool(getattr(_config, name, False))
+        text = f"{name} {'on' if on else 'off'}"
+        parts.append(caution(text) if on == risky_when else dim(text))
+    # print(f"DEBUG cli: status line built")
+    return "  " + dim(" | ").join(parts)
+
+
 def _prompt_menu_choice() -> str:
     """Interactive 1/2/3/D/U/Q menu (launchers only start this file)."""
     from core.color import dim, fail, heading, step
 
     print(heading("AppGate Multi-Collective Toolkit"))
+    print(_status_line())
     print()
-    print(f"  {step('1)')} SNMP Credential Tool  {dim('(configure SNMPv3 USM)')}")
-    print(f"  {step('2)')} ACAS scan prep        {dim('(unharden / harden)')}")
-    print(f"  {step('3)')} SNMP Walk             {dim('(validate only)')}")
-    print(f"  {step('4)')} Update cz SSH password")
+    print(f"  {step('1)')} SNMP configuration    {dim('(SNMPv3 users and views)')}")
+    # The SNMP walk sits under SNMP configuration (menu 1), which it checks.
+    print(f"  {step('2)')} SNMP Walk             {dim('(check each user answers)')}")
+    print(f"  {step('3)')} ACAS scan prep        {dim('(unharden / harden)')}")
+    print(f"  {step('4)')} Update SSH password   {dim('(appliance login)')}")
     print(f"  {step('5)')} NTP servers           {dim('(Controller API)')}")
     print(f"  {step('6)')} Allowed sources       {dim('(who can reach this box)')}")
     print(f"  {step('C)')} Credentials           {dim('(set up credentials.json)')}")
@@ -148,12 +189,12 @@ def _dispatch_tool(choice: str) -> int:
         creds_main()
         return 0
     if choice == "2":
-        from tools.acas import main as acas_main
-        acas_main()
-        return 0
-    if choice == "3":
         from tools.snmp_walk import main as walk_main
         walk_main()
+        return 0
+    if choice == "3":
+        from tools.acas import main as acas_main
+        acas_main()
         return 0
     if choice == "4":
         from tools.cz_password import main as czpw_main
@@ -205,17 +246,19 @@ def _forget_session_state() -> None:
     api = mods.get("api.appgate")
     if api is not None:
         api._PEER_VERSION_SEEN.clear()
-        api._STATUS_RETRY_USELESS.clear()
         api._PROVIDERS_SEEN.clear()
+    inv_api = mods.get("api.inventory")
+    if inv_api is not None:
+        inv_api._STATUS_RETRY_USELESS.clear()
     inv = mods.get("core.inventory")
     if inv is not None:
         inv._SESSION_SSH_HOST.clear()
     pin = mods.get("core.ca_pin")
     if pin is not None:
         pin._seen_safe.clear()
-    ssh = mods.get("ssh.client")
-    if ssh is not None:
-        ssh._drop_known_cache()
+    hostkeys = mods.get("ssh.hostkeys")
+    if hostkeys is not None:
+        hostkeys._drop_known_cache()
     # print("DEBUG cli: session state forgotten after a credentials save")
 
 
@@ -285,7 +328,7 @@ def _run_selected_tool(choice: str, rest: List[str]) -> int:
         if DEBUG:
             print(f"      DEBUG cli: choice={choice} rest={rest!r}", file=sys.stderr)
             _debug_run_header()
-        if choice in ("1", "2", "4", "5"):
+        if choice in ("1", "3", "4", "5"):
             # One SSH login per box for the whole run (see ssh_session_pool).
             from ssh.client import ssh_session_pool
 
@@ -431,7 +474,7 @@ def _cli(argv: Optional[List[str]] = None) -> None:
                 raw0 = args[0].strip().lower()
                 choice = _normalize_menu_choice(args[0])
                 rest = args[1:]
-                # "harden"/"unharden" alias to tool 2 — keep the token as the ACAS mode.
+                # "harden"/"unharden" alias to tool 3 — keep the token as the ACAS mode.
                 if raw0 in ACAS_MODES:
                     rest = [raw0] + rest
             else:

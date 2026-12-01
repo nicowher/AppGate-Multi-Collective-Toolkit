@@ -16,7 +16,7 @@ if _APP_DIR not in sys.path:
 
 import config
 from config import YES_ANSWERS
-from core.utils import print_error
+from core.utils import display_path, print_error
 
 CONFIG_PATH = os.path.join(_APP_DIR, "config.py")
 
@@ -209,7 +209,7 @@ def main() -> bool:
                     pass
                 raise
             # print(f"DEBUG settings: wrote {CONFIG_PATH}")
-            print(f"      Saved {CONFIG_PATH}")
+            print(f"      Saved {display_path(CONFIG_PATH)}")
             # main.py restarts the toolkit (through the launcher) so every module reads the new values.
             return True
         try:

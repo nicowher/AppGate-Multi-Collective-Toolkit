@@ -1,0 +1,193 @@
+"""Menu C's allowed-sources levels: appliance type, slot, then rows checked as they are typed."""
+import sys
+from typing import Any, Dict, Optional
+
+from config import ALLOW_SOURCES_SLOT_PARENT
+from core.color import bad
+from core.utils import clean_for_terminal, prompt_yes
+from core.checks import normalize_allow_source
+from tools.credentials.ask import _ask, _cancellable, _pick
+from tools.credentials.rules import ALLOW_TYPES, _has_control, allow_slots
+
+
+class AllowPages:
+    """Mixed into CredentialsEditor (tools/credentials_editor.py), which provides doc, nav and the shared display helpers."""
+
+    @staticmethod
+    def _allow_count(src: Any) -> int:
+        """Total rows in an allowed_sources map (all types and slots)."""
+        if not isinstance(src, dict):
+            return 0
+        total = 0
+        for block in src.values():
+            if isinstance(block, dict):
+                total += sum(len(rows) for rows in block.values() if isinstance(rows, list))
+        return total
+
+    @staticmethod
+    def _type_key(src: Dict[str, Any], kind: str) -> str:
+        """The key already used in the file for this type (any case), else the canonical name."""
+        for key in src:
+            if str(key).replace(" ", "").lower() == kind.lower():
+                return key
+        return kind
+
+    def allow_types_page(self, bucket: Dict[str, Any], title: str) -> None:
+        """Level 1: appliance type ("all" applies to every box)."""
+        while True:
+            src = bucket.get("allowed_sources")
+            if not isinstance(src, dict):
+                src = {}
+                bucket["allowed_sources"] = src
+            print(f"\n  {title} > Allowed sources")
+            for n, kind in enumerate(ALLOW_TYPES, 1):
+                block = src.get(self._type_key(src, kind))
+                count = self._allow_count({kind: block}) if isinstance(block, dict) else 0
+                print(f"  {n:>2}) {kind:<20} {count} row(s)")
+            print("   B) Back")
+            print(self.NAV_LINE)
+            choice = _ask("Select a number, B, V, S or Q: ").lower()
+            if choice == "b":
+                return
+            if self.nav(choice):
+                continue
+            if not choice.isdigit() or not 1 <= int(choice) <= len(ALLOW_TYPES):
+                print("      Invalid choice.", file=sys.stderr)
+                continue
+            kind = ALLOW_TYPES[int(choice) - 1]
+            self.allow_slots_page(src, kind, title)
+
+    def allow_slots_page(self, src: Dict[str, Any], kind: str, title: str) -> None:
+        """Level 2: the slots that exist for this type (SSH, SPA, Admin, HTTPS, Ping, SNMP)."""
+        standard = allow_slots(kind)
+        while True:
+            key = self._type_key(src, kind)
+            block = src.get(key) if isinstance(src.get(key), dict) else {}
+            # A slot already in the file with rows is listed even when it is not a
+            # GUI slot for this type: menu 6 still applies it (or ignores an
+            # unknown name), so it must be visible here to be reviewed or deleted.
+            extra = [s for s, rows in block.items()
+                     if s not in standard and isinstance(rows, list) and rows]
+            slots = list(standard) + extra
+            print(f"\n  {title} > Allowed sources > {kind}")
+            for n, slot in enumerate(slots, 1):
+                rows = block.get(slot)
+                note = ""
+                if slot in extra:
+                    note = ("  (not a standard slot for this type)" if slot in ALLOW_SOURCES_SLOT_PARENT
+                            else "  (unknown slot; menu 6 ignores it)")
+                print(f"  {n:>2}) {clean_for_terminal(str(slot)):<8} {len(rows) if isinstance(rows, list) else 0} row(s){note}")
+            print("   B) Back")
+            print(self.NAV_LINE)
+            choice = _ask("Select a number, B, V, S or Q: ").lower()
+            if choice == "b":
+                return
+            if self.nav(choice):
+                continue
+            if not choice.isdigit() or not 1 <= int(choice) <= len(slots):
+                print("      Invalid choice.", file=sys.stderr)
+                continue
+            self.allow_rows_page(src, kind, slots[int(choice) - 1], title)
+
+    def allow_rows_page(self, src: Dict[str, Any], kind: str, slot: str, title: str) -> None:
+        """Level 3: rows of address / netmask / NIC. Each row passes the same check menu 6 uses before a PUT."""
+        while True:
+            key = self._type_key(src, kind)
+            block = src.get(key)
+            rows = block.get(slot) if isinstance(block, dict) else None
+            rows = rows if isinstance(rows, list) else []
+            print(f"\n  {title} > Allowed sources > {kind} > {slot}")
+            if not rows:
+                print("      (none)")
+            for n, row in enumerate(rows, 1):
+                print(f"  {n:>2}) {self._allow_line(row)}")
+            print("   A) Add   E) Edit   D) Delete   B) Back")
+            print(self.NAV_LINE)
+            choice = _pick("Select A, E, D, B, V, S or Q: ", ["a", "e", "d", "b", "v", "s", "q"])
+            if choice == "b":
+                return
+            if self.nav(choice):
+                continue
+            if choice == "a":
+                row = _cancellable(self._allow_form, {})
+                if row:
+                    # Type and slot are created only when the first row is added.
+                    if not isinstance(src.get(key), dict):
+                        src[key] = {}
+                    if not isinstance(src[key].get(slot), list):
+                        src[key][slot] = []
+                    src[key][slot].append(row)
+                continue
+            if not rows:
+                print("      No rows yet.", file=sys.stderr)
+                continue
+            n = self._row_number(len(rows))
+            if n is None:
+                continue
+            if choice == "d":
+                if prompt_yes(f"      Delete {self._allow_line(rows[n - 1])}? [y/N]: "):
+                    rows.pop(n - 1)
+                continue
+            row = _cancellable(self._allow_form, rows[n - 1] if isinstance(rows[n - 1], dict) else {})
+            if row:
+                rows[n - 1] = row
+
+    @staticmethod
+    def _allow_line(row: Any) -> str:
+        """address/netmask on NIC (or Any); a row the tools would refuse says so."""
+        try:
+            good = normalize_allow_source(row)
+        except ValueError as exc:
+            return f"(invalid: {exc}; edit or delete it)"
+        return f"{good['address']}/{good['netmask']} on {good.get('nic') or 'Any'}"
+
+    @staticmethod
+    def _allow_form(start: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Ask address, netmask and NIC (Enter = Any). The row is normalized exactly as menu 6 will send it.
+
+        Each field is checked as it is typed, so a bad entry is refused at the
+        prompt that took it, with its own message. Before, a control character
+        was taken as an address and the operator went through all three fields
+        to be told only that the netmask was wrong.
+        """
+        import ipaddress
+
+        cur_addr = str(start.get("address") or "")
+        cur_mask = str(start.get("netmask") if start.get("netmask") is not None else "")
+        cur_nic = str(start.get("nic") or "")
+        print("      Address: IPv4 or IPv6 network (example 192.0.2.0). Netmask: prefix length (example 24).")
+        while True:
+            addr = _ask(f"      Address [{cur_addr or 'Enter cancels'}]: ") or cur_addr
+            if not addr:
+                print("      Not added.")
+                return None
+            try:
+                if _has_control(addr):
+                    raise ValueError
+                ipaddress.ip_address(addr.split("%", 1)[0])
+                break
+            except ValueError:
+                # print("DEBUG editor: allow address refused")
+                print(bad("      Not an IP address (for example 192.0.2.0 or 2001:db8::). Try again "
+                          "(Enter on an empty address cancels).", stream=sys.stderr), file=sys.stderr)
+        while True:
+            mask = _ask(f"      Netmask [{cur_mask or 'Enter cancels'}]: ") or cur_mask
+            if not mask:
+                print("      Not added.")
+                return None
+            try:
+                # The shared rule menu 6 uses: whole number, in range for the
+                # address family, 0 only on 0.0.0.0 or ::.
+                normalize_allow_source({"address": addr, "netmask": mask})
+                break
+            except ValueError as exc:
+                print(bad(f"      {exc}. Try again (Enter on an empty netmask cancels).", stream=sys.stderr), file=sys.stderr)
+        while True:
+            nic = _ask(f"      NIC (Enter = {cur_nic or 'Any'}, '-' = Any): ") or cur_nic
+            if nic == "-":
+                nic = ""
+            try:
+                return normalize_allow_source({"address": addr, "netmask": mask, "nic": nic})
+            except ValueError as exc:
+                print(bad(f"      {exc}. Try again ('-' = Any).", stream=sys.stderr), file=sys.stderr)
+

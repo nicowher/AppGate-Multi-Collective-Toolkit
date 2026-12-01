@@ -20,6 +20,9 @@ sys.path.insert(0, os.path.join(ROOT, "app"))
 
 import config  # noqa: E402
 from tools import credentials_editor as ce  # noqa: E402
+from tools.credentials import ask as ask_mod  # noqa: E402
+from tools.credentials import document as doc_mod  # noqa: E402
+from tools.credentials import rules as rules_mod  # noqa: E402
 
 
 class BackupTests(unittest.TestCase):
@@ -36,11 +39,11 @@ class BackupTests(unittest.TestCase):
     def test_name_uses_local_time_and_suffix_on_clash(self) -> None:
         """Same minute twice gets _2, then _3."""
         stamp = time.mktime((2026, 11, 30, 15, 40, 0, 0, 0, -1))
-        first = ce.backup_name(stamp, set())
+        first = doc_mod.backup_name(stamp, set())
         self.assertEqual(first, "credentials-2026-11-30_1540.json")
-        self.assertEqual(ce.backup_name(stamp, {first}), "credentials-2026-11-30_1540_2.json")
+        self.assertEqual(doc_mod.backup_name(stamp, {first}), "credentials-2026-11-30_1540_2.json")
         self.assertEqual(
-            ce.backup_name(stamp, {first, "credentials-2026-11-30_1540_2.json"}),
+            doc_mod.backup_name(stamp, {first, "credentials-2026-11-30_1540_2.json"}),
             "credentials-2026-11-30_1540_3.json",
         )
 
@@ -50,7 +53,7 @@ class BackupTests(unittest.TestCase):
         names.append("credentials-2026-11-12_1200_2.json")
         for name in names + ["notes.txt"]:
             open(os.path.join(self.dir, name), "w").close()
-        removed = ce.rotate_backups(self.dir, 10)
+        removed = doc_mod.rotate_backups(self.dir, 10)
         self.assertEqual(removed, names[:3])
         left = sorted(os.listdir(self.dir))
         self.assertIn("notes.txt", left)
@@ -159,13 +162,13 @@ class FieldCheckTests(unittest.TestCase):
     def test_snmp_rules_follow_lab_mode(self) -> None:
         """15 characters outside LAB_MODE, 8 inside; spaces are refused either way."""
         with mock.patch.object(config, "LAB_MODE", False):
-            self.assertIn("15", ce.field_error("snmp_auth", "short1234", {}, {}))
-            self.assertEqual(ce.field_error("snmp_auth", "a" * 15, {}, {}), "")
-            self.assertIn("STIG", ce.field_hint("snmp_auth"))
+            self.assertIn("15", ce.field_error("auth", "short1234", {}, {}))
+            self.assertEqual(ce.field_error("auth", "a" * 15, {}, {}), "")
+            self.assertIn("STIG", ce.field_hint("auth"))
         with mock.patch.object(config, "LAB_MODE", True):
-            self.assertEqual(ce.field_error("snmp_auth", "short123", {}, {}), "")
-            self.assertIn("LAB_MODE", ce.field_hint("snmp_auth"))
-        self.assertIn("spaces", ce.field_error("snmp_priv", "a" * 10 + " " + "b" * 10, {}, {}))
+            self.assertEqual(ce.field_error("auth", "short123", {}, {}), "")
+            self.assertIn("LAB_MODE", ce.field_hint("auth"))
+        self.assertIn("spaces", ce.field_error("priv", "a" * 10 + " " + "b" * 10, {}, {}))
 
     def test_new_cz_password(self) -> None:
         """May equal the current SSH password; STIG rules unless LAB_MODE."""
@@ -179,8 +182,8 @@ class FieldCheckTests(unittest.TestCase):
 
     def test_names_hosts_and_controls(self) -> None:
         """SNMP user pattern, host check, no spaces in user names, no control characters anywhere."""
-        self.assertNotEqual(ce.field_error("snmp_user", "bad user", {}, {}), "")
-        self.assertEqual(ce.field_error("snmp_user", "AGAdmin", {}, {}), "")
+        self.assertNotEqual(ce.field_error("snmp_name", "bad user", {}, {}), "")
+        self.assertEqual(ce.field_error("snmp_name", "AGAdmin", {}, {}), "")
         self.assertNotEqual(ce.field_error("fqdn", "not a host", {}, {}), "")
         self.assertEqual(ce.field_error("fqdn", "ctrl.example.com", {}, {}), "")
         self.assertNotEqual(ce.field_error("api_username", "a b", {}, {}), "")
@@ -188,10 +191,10 @@ class FieldCheckTests(unittest.TestCase):
 
     def test_allow_slots(self) -> None:
         """admin only on controller/logServer, https only on portal."""
-        self.assertIn("admin", ce.allow_slots("controller"))
-        self.assertIn("https", ce.allow_slots("portal"))
-        self.assertNotIn("admin", ce.allow_slots("gateway"))
-        self.assertNotIn("https", ce.allow_slots("all"))
+        self.assertIn("admin", rules_mod.allow_slots("controller"))
+        self.assertIn("https", rules_mod.allow_slots("portal"))
+        self.assertNotIn("admin", rules_mod.allow_slots("gateway"))
+        self.assertNotIn("https", rules_mod.allow_slots("all"))
 
 
 class PromptTests(unittest.TestCase):
@@ -199,11 +202,11 @@ class PromptTests(unittest.TestCase):
 
     def test_secret_keep_clear_and_mismatch(self) -> None:
         """Blank keeps (""), clear is None, a mismatch asks again."""
-        with mock.patch.object(ce, "getpass", side_effect=[""]):
+        with mock.patch.object(ask_mod, "getpass", side_effect=[""]):
             self.assertEqual(ce.ask_secret("pw"), "")
-        with mock.patch.object(ce, "getpass", side_effect=["CLEAR"]):
+        with mock.patch.object(ask_mod, "getpass", side_effect=["CLEAR"]):
             self.assertIsNone(ce.ask_secret("pw"))
-        with mock.patch.object(ce, "getpass", side_effect=["one", "two", "good", "good"]), \
+        with mock.patch.object(ask_mod, "getpass", side_effect=["one", "two", "good", "good"]), \
                 mock.patch("sys.stderr"):
             self.assertEqual(ce.ask_secret("pw"), "good")
 

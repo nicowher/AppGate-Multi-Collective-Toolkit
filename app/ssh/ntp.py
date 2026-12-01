@@ -8,7 +8,7 @@ import re
 import shlex
 
 from config import ACAS_SSH_TIMEOUT, NTP_CHRONY_CONF, NTP_CUSTOMIZATION_UNIT
-from core.utils import is_ip, is_valid_host
+from core.checks import is_ip, is_valid_host
 
 from .client import SSHSession
 
