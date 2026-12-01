@@ -32,7 +32,7 @@ import threading
 import zipfile
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from getpass import getpass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
 from core.fileperm import FilePermError, require_private_file
 from config import (
@@ -72,21 +72,52 @@ def debug_log(msg: str) -> None:
         print(f"      DEBUG {msg}", file=sys.stderr)
 
 
-def print_error(code: str, message: str, *hints: str) -> None:
+def print_error(code: str, message: str, *hints: str, details: Sequence[str] = ()) -> None:
     """Always-on (DEBUG off too). code is a key of core.errors.CODES; hints are next steps.
 
     With no hint of its own, the registry's default next step is printed, so every
     code tells the operator what to try. An unregistered code still prints (never
-    hide an error), and tests/test_error_codes.py fails on it.
+    hide an error), and tests/test_error_codes.py fails on it. details are facts
+    (which boxes, which values) printed as "- ..." lines under the error, so a
+    reason is not shown as a "Next:" step.
     """
     from core.color import fail
     from core.errors import default_hint
 
     print(f"{fail('ERROR', stream=sys.stderr)} {code}: {message}", file=sys.stderr)
+    for line in details:
+        if line:
+            print(f"      - {line}", file=sys.stderr)
     shown = [h for h in hints if h] or [default_hint(code)]
     for hint in shown:
         if hint:
             print(f"      Next: {hint}", file=sys.stderr)
+
+
+def peer_major(version: Any) -> int:
+    """A Controller's peer API version as a whole number: "25" or "25.1" -> 25; unknown -> 24.
+
+    The one rule every version gate uses (login body, Check Status right,
+    NTP version field, SHA384 keys, menu 5's keyed-line check). Two copies
+    with different "unknown" values could disagree about one Controller.
+    Unknown is 24, the oldest supported peer, so a gate for a newer feature
+    stays closed.
+    """
+    raw = str(version or "").split(".", 1)[0].strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 24
+
+
+class OperatorStop(KeyboardInterrupt):
+    """Ctrl+C the operator already confirmed ("Cancel this job? y").
+
+    Still a KeyboardInterrupt, so every cleanup path that handles Ctrl+C runs
+    the same way. The menu catches it by name and does not ask a second time;
+    the shared run flow prints the closing counts first, so the console says
+    which boxes finished before the stop.
+    """
 
 
 class HaltError(Exception):
@@ -158,10 +189,10 @@ def run_tool(main_fn: Callable[[], None]) -> None:
         sys.exit(1)
 
 
-def halt(code: str, message: str, *hints: str) -> None:
-    """Print ERROR code and stop this tool."""
+def halt(code: str, message: str, *hints: str, details: Sequence[str] = ()) -> None:
+    """Print ERROR code (with optional detail lines, see print_error) and stop this tool."""
     debug_log(f"halt: {code} {message}")
-    print_error(code, message, *hints)
+    print_error(code, message, *hints, details=details)
     raise HaltError(f"{code}: {message}")
 
 
@@ -229,7 +260,11 @@ def normalize_allow_source(entry: Any) -> Dict[str, Any]:
     except ValueError:
         raise ValueError("allowSources address or netmask is invalid") from None
     ceiling = 32 if parsed.version == 4 else 128
-    if mask < 1 or mask > ceiling:
+    # Prefix 0 is allowed only on 0.0.0.0 or ::, the "any address" rows a box
+    # can ship with. On any other address /0 is a typo (192.0.2.3/0 would open
+    # the slot to everything), so it stays refused.
+    # print(f"DEBUG allow: mask={mask} unspecified={parsed.is_unspecified}")
+    if mask > ceiling or mask < 0 or (mask == 0 and not parsed.is_unspecified):
         raise ValueError(f"allowSources prefix {mask} is not allowed")
     out = {
         "address": address if parsed.is_link_local and "%" in address else str(parsed),

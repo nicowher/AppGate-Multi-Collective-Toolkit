@@ -13,7 +13,7 @@ from config import SSH_LOG_PREVIEW
 from core.color import fail as color_fail
 from core.color import ok as color_ok
 from core.inventory import STATUS_FAILED, STATUS_PENDING, STATUS_PREVIEW, Target, mark_label_collisions, prompt_exclusions
-from core.utils import debug_log, halt, print_error, prompt_yes
+from core.utils import OperatorStop, debug_log, halt, print_error, prompt_yes
 from core.ui import step_banner
 
 ClientMap = Dict[int, AppGateClient]
@@ -231,16 +231,29 @@ def select_appliances(
     if inventory_out is not None:
         inventory_out.extend(inventory)
         inventory_out.extend(skipped)
-    selected = prompt_exclusions(inventory) if inventory else []
-    selected += _offer_skipped(skipped)
+    if inventory:
+        selected = prompt_exclusions(inventory, after_table=(lambda: _print_skipped(skipped)) if skipped else None)
+        selected += _offer_skipped(skipped, listed=True)
+    else:
+        selected = _offer_skipped(skipped)
     if not selected:
         halt("E04", "Nothing left after exclusions", "Press Enter to keep all.")
     print(f"      Selected {len(selected)} appliance(s)")
     return selected
 
 
-def _offer_skipped(skipped: List[Target]) -> List[Target]:
-    """List the boxes set aside for their health and let the operator include some, after a confirm.
+def _print_skipped(skipped: List[Target]) -> None:
+    """The boxes set aside for their health, numbered S1, S2, ... (printed under the appliance table)."""
+    from core.color import health as color_health
+
+    print("\n      Skipped for health (not in this run unless you include them):")
+    for n, t in enumerate(skipped, 1):
+        host = t.ssh_fqdn or t.ssh_ip or "-"
+        print(f"      S{n:<3} {t.label():<32} {host:<26} {color_health(t.health, stream=sys.stdout)}")
+
+
+def _offer_skipped(skipped: List[Target], *, listed: bool = False) -> List[Target]:
+    """Let the operator include boxes set aside for their health, after a confirm. listed: already printed under the table.
 
     They used to vanish behind one "skip ..." line, so a Controller at
     "warning" could never be configured and nobody noticed why. Default is
@@ -248,12 +261,8 @@ def _offer_skipped(skipped: List[Target]) -> List[Target]:
     """
     if not skipped:
         return []
-    from core.color import health as color_health
-
-    print("\n      Skipped for health (not in this run unless you include them):")
-    for n, t in enumerate(skipped, 1):
-        host = t.ssh_fqdn or t.ssh_ip or "-"
-        print(f"      S{n:<3} {t.label():<32} {host:<26} {color_health(t.health, stream=sys.stdout)}")
+    if not listed:
+        _print_skipped(skipped)
     raw = input("      Include skipped boxes? (e.g. S1 or S1,S3; Enter for none): ").strip()
     if not raw:
         return []
@@ -347,6 +356,12 @@ def preview_then_apply(
         apply(confirmed)
         if summary:
             run_summary(selected, preview=False)
+    except OperatorStop:
+        # A confirmed Ctrl+C: the started boxes finished, so the counts are
+        # real. Without this the console never said what completed.
+        if summary:
+            run_summary(selected, preview=False)
+        raise
     finally:
         report(False, live_started)
     return True

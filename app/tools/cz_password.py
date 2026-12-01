@@ -44,7 +44,7 @@ from core.prompts import (
     collective_for_target,
     prepare_collectives,
 )
-from core.utils import load_credentials, print_error, read_credentials_text, run_tool, write_json_report
+from core.utils import halt, load_credentials, print_error, read_credentials_text, run_tool, write_json_report
 from ssh.client import iter_primed_targets, run_ssh_batch, ssh_password_for
 from ssh.password import CzPassword
 
@@ -320,6 +320,31 @@ def _save_passwords(
     print("      credentials.json updated with the new SSH password.", file=sys.stderr)
 
 
+def _require_stig_new_passwords(collectives: list) -> None:
+    """Stop before login when a collective's new cz password fails the STIG rules (LAB_MODE off).
+
+    The prompt is the other place this rule is checked, and it is skipped
+    when the value is already in credentials.json, so a weak password from the
+    file used to reach every box. The message names the collective and the
+    missing character classes, never the password.
+    """
+    import config as _config
+
+    if getattr(_config, "LAB_MODE", False):
+        return
+    from core.prompts import stig_password_errors
+
+    problems = []
+    for col in collectives:
+        errs = stig_password_errors(str(col.get("ssh_password_new") or ""))
+        if errs:
+            problems.append(f"collective {col.get('index')} ({col.get('fqdn')}): needs {', '.join(errs)}")
+    # print(f"DEBUG czpw: STIG check problems={len(problems)}")
+    if problems:
+        halt("E21", "New cz password does not meet the STIG rules (LAB_MODE off)", *problems,
+             "Set a compliant ssh_password_new in credentials.json (menu C), then run menu 4 again.")
+
+
 def main() -> None:
     """Menu 4: login, inventory, preview, confirm, apply, then update credentials.json only if every box took the new password."""
     warn_insecure_transport()
@@ -327,6 +352,7 @@ def main() -> None:
     collectives = _parse_collectives(creds)
     require_collectives(collectives)
     prepare_collectives(creds, collectives, need_new_password=True)
+    _require_stig_new_passwords(collectives)
     if DEBUG:
         print(
             f"      DEBUG czpw: collectives={len(collectives)}",

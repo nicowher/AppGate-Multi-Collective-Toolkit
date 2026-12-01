@@ -79,6 +79,7 @@ from core.prompts import (
 from core.snmp_hashgen import SNMPHashGenerator
 from core.snmp_validate import SNMPValidator
 from core.utils import (
+    OperatorStop,
     print_unexpected_error,
     run_tool,
     HaltError,
@@ -241,8 +242,18 @@ def main() -> None:
         )
 
         def _phases(dry: bool, targets: Optional[List[Target]] = None) -> None:
-            """Steps 3-8 on targets (the live run gets only the confirmed boxes), then menu 1's table for every box."""
-            _run_phases_3_to_8(dry_run=dry, **dict(phase_args, selected=targets if targets is not None else selected))
+            """Steps 3-8 on targets (the live run gets only the confirmed boxes), then menu 1's table for every box.
+
+            A confirmed Ctrl+C (OperatorStop) still prints the table: the boxes
+            already started finished, and this table is menu 1's only closing
+            summary (it runs preview_then_apply with summary=False).
+            """
+            try:
+                _run_phases_3_to_8(dry_run=dry, **dict(phase_args, selected=targets if targets is not None else selected))
+            except OperatorStop:
+                # print("DEBUG snmp: operator stop, printing the table for what finished")
+                _print_summary(selected, user=user, rouser_line=rouser_line, dry_run=dry)
+                raise
             _print_summary(selected, user=user, rouser_line=rouser_line, dry_run=dry)
 
         def _report(dry: bool, at: str) -> None:
@@ -275,8 +286,10 @@ def main() -> None:
         if any(t.status == STATUS_FAILED for t in selected):
             sys.exit(1)
 
-    except KeyboardInterrupt:
-        print("\nOperation cancelled by user", file=sys.stderr)
+    except KeyboardInterrupt as exc:
+        # A confirmed stop is reported once by the menu; this line would contradict it.
+        if not isinstance(exc, OperatorStop):
+            print("\nOperation cancelled by user", file=sys.stderr)
         raise
     except HaltError:
         sys.exit(1)

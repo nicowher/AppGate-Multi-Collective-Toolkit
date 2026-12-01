@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence
 
 from config import ALLOW_SOURCES_PUT_ALLOWED, ALLOW_SOURCES_SLOT_PARENT
 from core.utils import debug_log, normalize_allow_source, write_replaced_snapshot
@@ -28,42 +28,37 @@ class AllowSourcesMixin:
     def _allow_source_body(entry: Any) -> Dict[str, Any]:
         """GUI blank NIC = Any: omit nic. Empty string 422s (must not be empty)."""
         key = AllowSourcesMixin._allow_source_key(entry)
-        if not key[0] or key[1] < 1:
+        # A refused row comes back as ("", -1, ""); prefix 0 is valid for 0.0.0.0 and ::.
+        if not key[0] or key[1] < 0:
             raise AppliancePutError("allowSources address or netmask is invalid")
         out: Dict[str, Any] = {"address": key[0], "netmask": key[1]}
         if key[2]:
             out["nic"] = key[2]
         return out
 
-    def peek_allow_sources(self, appliance_id: str) -> List[Dict[str, Any]]:
-        """Preview must see every parent. A hostname-only peek would hide a key or nic change."""
-        appliance = self._get_appliance(appliance_id)
-        return self._collect_allow_sources(appliance)
+    def peek_allow_slots(self, appliance_id: str) -> Dict[str, Dict[str, Any]]:
+        """Each parent's allowSources as it is now: {parent: {"keys": set of (address, prefix, nic), "empty": bool}}.
 
-    @staticmethod
-    def _collect_allow_sources(appliance: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Exclude-self has to see every slot, or a /32 on one parent is left in place."""
-        found: List[Dict[str, Any]] = []
-        seen = set()
+        Per slot, not merged: a row in the SSH slot says nothing about the
+        Admin slot, and an empty slot means any address may connect, so Add
+        onto it takes access away. A parent with no allowSources array is
+        left out (menu 6 never creates one). "empty" is judged on the raw
+        list, so a slot holding only rows this toolkit cannot parse is not
+        mistaken for an open one.
+        """
+        appliance = self._get_appliance(appliance_id)
+        out: Dict[str, Dict[str, Any]] = {}
         for parent in ALLOW_SOURCES_PARENTS:
             block = appliance.get(parent)
-            if not isinstance(block, dict):
+            if not isinstance(block, dict) or "allowSources" not in block:
                 continue
             rows = block.get("allowSources")
-            if not isinstance(rows, list):
-                continue
-            for item in rows:
-                key = AllowSourcesMixin._allow_source_key(item)
-                if key[0] and key not in seen:
-                    seen.add(key)
-                    found.append(
-                        {
-                            "address": key[0],
-                            "netmask": key[1],
-                            "nic": key[2],
-                        }
-                    )
-        return found
+            rows = rows if isinstance(rows, list) else []
+            keys = {self._allow_source_key(item) for item in rows}
+            keys.discard(("", -1, ""))
+            out[parent] = {"keys": keys, "empty": not rows}
+        # print(f"DEBUG allow: slots={ {p: (len(v['keys']), v['empty']) for p, v in out.items()} }")
+        return out
 
     def update_allow_sources(
         self,
@@ -72,8 +67,16 @@ class AllowSourcesMixin:
         *,
         overwrite: bool,
         snapshot_label: str = "",
+        narrowing_ok: Sequence[str] = (),
     ) -> Dict[str, int]:
-        """PUT each slot onto its parent.allowSources only if that array already exists."""
+        """PUT each slot onto its parent.allowSources only if that array already exists.
+
+        narrowing_ok: the parents the operator confirmed as open-to-any today
+        (empty list) and about to be limited. In Add mode a parent that is
+        empty on this fresh GET but not in that list is refused: the slot
+        changed after the preview, so the confirm did not cover taking its
+        access away. Replace has its own lockout check and two-step confirm.
+        """
         appliance = self._get_appliance(appliance_id)
         original = copy.deepcopy(appliance)
         self.note_rollback(appliance_id, original, ALLOW_SOURCES_PUT_ALLOWED, "allowSources")
@@ -107,6 +110,12 @@ class AllowSourcesMixin:
             if overwrite:
                 new_rows = built
             else:
+                if not rows and parent not in narrowing_ok:
+                    # print(f"DEBUG allow: {parent} empty at PUT, not confirmed as narrowing")
+                    raise AppliancePutError(
+                        f"allowSources on {parent} is open to any address now but was not when previewed; "
+                        "nothing was changed on this appliance. Run menu 6 again to review it"
+                    )
                 seen = {self._allow_source_key(x) for x in rows}
                 new_rows = [x for x in rows if isinstance(x, dict)]
                 for body in built:

@@ -18,14 +18,6 @@ from config import (
 from core.utils import canonical_ntp_key_type, cnsa_strict, ntp_key_error, write_replaced_snapshot
 
 
-def _peer_major(client: Any) -> int:
-    """The Controller's peer API version as a number, 0 when unknown."""
-    try:
-        return int(str(getattr(client, "api_version", "") or "0"))
-    except ValueError:
-        return 0
-
-
 class NtpMixin:
     """Menu 5 NTP reads and PUTs. Mixed into AppGateClient so it reuses that client's token, CA pin and If-Match handling."""
     @staticmethod
@@ -132,7 +124,7 @@ class NtpMixin:
     ) -> List[Dict[str, Any]]:
         """PUT appliance.ntp so cz-configd applies (survives reboot)."""
         for s in servers:
-            if canonical_ntp_key_type((s or {}).get("keyType")) == "SHA384" and _peer_major(self) < NTP_SHA384_MIN_PEER:
+            if canonical_ntp_key_type((s or {}).get("keyType")) == "SHA384" and self._peer_major() < NTP_SHA384_MIN_PEER:
                 # The v24 API has no SHA384 NTP key type; the Controller would refuse the PUT.
                 raise ValueError(
                     f"NTP keyType SHA384 for {s.get('hostname')} needs a v{NTP_SHA384_MIN_PEER} Controller "
@@ -143,7 +135,7 @@ class NtpMixin:
         self.note_rollback(appliance_id, original, NTP_PUT_ALLOWED, "NTP servers")
         existing_list = self._ntp_list_from_appliance(appliance)
         desired = [self._ntp_key_for_api(s) for s in servers if self._ntp_hostname(s)]
-        if _peer_major(self) >= NTP_VERSION_MIN_PEER:
+        if self._peer_major() >= NTP_VERSION_MIN_PEER:
             # 7.0+: a keyed server needs NTP version 4 in the same PUT as the key
             # (there is no appliance customization to add it on these boxes).
             for row in desired:

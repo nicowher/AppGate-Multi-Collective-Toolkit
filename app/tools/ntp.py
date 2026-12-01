@@ -19,7 +19,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from datetime import datetime, timezone
-from typing import List
+from typing import Dict, List, Tuple
 
 from config import (
     DEBUG,
@@ -27,6 +27,7 @@ from config import (
     SSH_CONCURRENCY,
     SSH_LOG_PREVIEW,
     NTP_KEY_LINE_ATTEMPTS,
+    NTP_PULL_WAIT,
     NTP_VERSION_MIN_PEER,
     NTP_KEY_LINE_VERSION,
     NTP_VERIFY_DELAY,
@@ -35,6 +36,7 @@ from config import (
     WRITE_RUN_REPORT,
     warn_insecure_transport,
 )
+from core.color import caution
 from core.inventory import STATUS_FAILED, STATUS_OK, STATUS_PENDING, STATUS_PREVIEW, STATUS_UNCHANGED, Target
 from core.ui import boxes, step_banner
 from core.prompts import (
@@ -53,6 +55,7 @@ from core.utils import (
     halt,
     is_ip,
     load_credentials,
+    peer_major,
     write_json_report,
 )
 from core.run import (
@@ -70,7 +73,6 @@ from core.run import (
 )
 from ssh.client import prime_target_host_keys, run_ssh_batch, ssh_password_for
 from ssh.ntp import NtpSsh
-from api.ntp import _peer_major
 
 
 def _fail(target: Target, message: str, code: str = "E11") -> None:
@@ -169,6 +171,55 @@ def _has_key_line(conf_lines: str, host: str, key_no: str) -> bool:
             continue
         return True
     return False
+
+
+# Add mode: the servers already on each box that the PUT kept (not in
+# credentials.json), keyed by collective and appliance id. Filled by step 3,
+# read by step 4. Cleared at the start of each live step 3.
+_KEPT_SERVERS: Dict[Tuple[int, str], List[dict]] = {}
+
+
+def _kept_servers(merged: list, servers: list) -> List[dict]:
+    """The rows of the PUT list that did not come from credentials.json (Add keeps them as they were)."""
+    mine = {str((s or {}).get("hostname") or "").strip().lower() for s in servers or [] if isinstance(s, dict)}
+    out = []
+    for row in merged or []:
+        if not isinstance(row, dict):
+            continue
+        host = str(row.get("hostname") or "").strip()
+        if host and host.lower() not in mine:
+            out.append({k: row.get(k) for k in ("hostname", "keyType", "keyNo")})
+    return out
+
+
+def _kept_not_answering(session, target: Target, kept: List[dict], deadline: float, interval: int) -> List[str]:
+    """Hostnames of kept servers still not in sync (or, with a key, not authenticated) at deadline.
+
+    Add only verified the new servers, so an Add that broke a server it kept
+    still passed. Each kept server is checked on its own (its counters must
+    not be summed with the others) and re-checked until the same deadline as
+    the main verify: right after the restart a healthy server can still show
+    Reach 0 for a few seconds. A server whose check errors counts as not
+    answering. The result is a warning, never a failure.
+    """
+    pending = list(kept)
+    while True:
+        still = []
+        for row in pending:
+            try:
+                out = session.ntpdata(target, [row])
+            except Exception:  # noqa: BLE001 - one kept server's check must not fail the box
+                still.append(row)
+                continue
+            counters = _ntp_counters(out)
+            keyed = bool(row.get("keyType") and row.get("keyNo"))
+            if not (_ntpdata_ok(out, [row]) and (not keyed or counters["authenticated"] == "yes")):
+                still.append(row)
+        pending = still
+        # print(f"DEBUG ntp kept {target.label()}: not answering={[r.get('hostname') for r in pending]}")
+        if not pending or time.monotonic() + interval > deadline:
+            return [str(r.get("hostname")) for r in pending]
+        time.sleep(interval)
 
 
 def _ntpdata_not_answered(output: str, servers: list) -> bool:
@@ -338,7 +389,8 @@ def _preview(selected: List[Target], clients: ClientMap, collectives: list, *, o
         print("\n      No NTP changes to apply.")
         return
     step_banner("[4/4]", "Apply and verify NTP on each box over SSH", boxes(len(changing)))
-    print(f"      Each Plan box above: restart {NTP_CUSTOMIZATION_UNIT}, then check chrony is using the server.")
+    print(f"      Each Plan box above: pull its configuration from the Controller, restart {NTP_CUSTOMIZATION_UNIT}, "
+          "then check chrony syncs with the server (with a key: authenticated, and on 6.7 the customization's keyed line).")
 
 
 def _push_live(selected: List[Target], clients: ClientMap, collectives: list, *, overwrite: bool) -> List[Target]:
@@ -356,6 +408,7 @@ def _push_live(selected: List[Target], clients: ClientMap, collectives: list, *,
     if overwrite:
         begin_replaced_run()
     to_push = [t for t in selected if t.status == STATUS_PENDING]
+    _KEPT_SERVERS.clear()
     # print(f"DEBUG ntp: push={[t.label() for t in to_push]} skip_unchanged={[t.label() for t in selected if t.status == STATUS_UNCHANGED]}")
     prime_target_host_keys(to_push, collectives)
     done = []
@@ -386,6 +439,8 @@ def _push_live(selected: List[Target], clients: ClientMap, collectives: list, *,
             break
         target.status = STATUS_OK
         done.append((target, client))
+        if not overwrite:
+            _KEPT_SERVERS[(int(target.collective), target.appliance_id)] = _kept_servers(merged, servers)
         print_result(target, f"NTP servers set ({len(merged)}, {mode})")
         if DEBUG:
             print(f"      DEBUG ntp hosts={[s.get('hostname') for s in merged if isinstance(s, dict)]}", file=sys.stderr)
@@ -425,8 +480,8 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         # The customization's keyed line exists on 6.7 (v24) only. On 7.0 (v25)
         # the version is set in the PUT, so there is no line to wait for; the
         # authenticated-sync check below is the test there.
-        peer = _peer_major(clients.get(int(target.collective)))
-        line_check = keyed and not (peer and peer >= NTP_VERSION_MIN_PEER)
+        peer = peer_major(getattr(clients.get(int(target.collective)), "api_version", ""))
+        line_check = bool(keyed) and peer < NTP_VERSION_MIN_PEER
         attempts = max(1, int(NTP_KEY_LINE_ATTEMPTS)) if line_check else 1
         missing: List[dict] = []
         for attempt in range(1, attempts + 1):
@@ -437,6 +492,10 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
                 if DEBUG:
                     print(f"      DEBUG {target.label()}: cz-config pull-configuration: {(pulled or '').strip()[:80]!r}",
                           file=sys.stderr)
+                if line_check:
+                    # The pull returns before the box has applied it; without a
+                    # short wait the first restart missed the key on 6.7.
+                    time.sleep(max(0, int(NTP_PULL_WAIT)))
                 session.restart_customization(target)
             except Exception as exc:
                 if "(auth)" in str(exc).lower():
@@ -463,8 +522,9 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         if missing:
             names = ", ".join(f"{s.get('hostname')} (key {s.get('keyNo')})" for s in missing)
             _fail(target, f"the appliance customization did not add the keyed NTP line for {names} after "
-                          f"{attempts} pull and restart attempt(s); chrony will not use the key. Reboot the box "
-                          "(re-runs the customization) or run menu 5 again", code="E17")
+                          f"{attempts} pull and restart attempt(s), so chrony will not use the key: the customization "
+                          "did not run or is not assigned to this box (check it in the Admin UI); then reboot the box "
+                          "or run menu 5 again", code="E17")
             return
         try:
             burst_out = session.burst(target)
@@ -541,6 +601,16 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         # the Controller's GET does not return the key, so usually nothing is removed.
         what = "authenticated with the key" if keyed else "in sync"
         print_result(target, f"NTP applied and verified ({what})" + ("; key removed from the appliance document" if removed else ""))
+        kept = _KEPT_SERVERS.get((int(target.collective), target.appliance_id)) or []
+        if kept:
+            silent = _kept_not_answering(session, target, kept, deadline, interval)
+            if silent:
+                # A warning, not a failure: the new servers are fine, and a kept
+                # server may be slow, unreachable by design, or broken.
+                print(caution(f"      {target.label()}: WARNING kept NTP server(s) not answering (or not "
+                              f"authenticated) after {int(round(time.monotonic() - started))} s: {', '.join(silent)}. "
+                              "Check them on the box: sudo chronyc ntpdata <address>", stream=sys.stderr),
+                      file=sys.stderr)
 
     # print(f"DEBUG ntp step4: boxes={[t.label() for t in live]}")
     run_ssh_batch(live, _one, SSH_CONCURRENCY, lambda t, e: _fail(t, str(e), code="E17"))

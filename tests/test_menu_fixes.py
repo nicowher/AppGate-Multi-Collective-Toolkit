@@ -594,5 +594,579 @@ class StatusNoteTests(unittest.TestCase):
         self.assertIn("Check the appliance status", self._note(None))
 
 
+class EasyBatchSixTests(unittest.TestCase):
+    """Logout endpoint, menu 4 STIG refusal, no empty scope question, skipped list order, Save on sub-pages."""
+
+    def test_logout_posts_documented_endpoint(self) -> None:
+        """POST /admin/authentication/logout with the token; the token leaves the headers."""
+        import api.appgate as appgate
+
+        calls = []
+
+        class _Http:
+            """Records the call."""
+
+            @staticmethod
+            def post(url, **kwargs):
+                calls.append((url, kwargs["headers"].get("Authorization")))
+                return type("R", (), {"status_code": 204})()
+
+        client = appgate.AppGateClient("ctrl.example.com")
+        client.headers["Authorization"] = "Bearer t"
+        with mock.patch.object(appgate, "_http", lambda: _Http()), mock.patch.object(client, "_verify", lambda: True):
+            client.logout()
+        self.assertEqual(calls, [(client.base_url + "/authentication/logout", "Bearer t")])
+        self.assertNotIn("Authorization", client.headers)
+
+    def test_menu4_refuses_non_stig_password(self) -> None:
+        """LAB_MODE off: a weak ssh_password_new stops with E21 naming the collective; LAB_MODE on: allowed."""
+        from core.utils import HaltError
+        from tools import cz_password as cz
+
+        cols = [{"index": "2", "fqdn": "b.example", "ssh_password_new": "weakpass"}]
+        with mock.patch.object(config, "LAB_MODE", False), mock.patch("sys.stderr", io.StringIO()) as err:
+            with self.assertRaises(HaltError):
+                cz._require_stig_new_passwords(cols)
+        self.assertIn("collective 2 (b.example)", err.getvalue())
+        self.assertNotIn("weakpass", err.getvalue())
+        with mock.patch.object(config, "LAB_MODE", True):
+            cz._require_stig_new_passwords(cols)
+        with mock.patch.object(config, "LAB_MODE", False):
+            cz._require_stig_new_passwords([{"index": "1", "fqdn": "a", "ssh_password_new": "Strong-Pass-12345!"}])
+
+    def test_no_scope_question_when_all_present(self) -> None:
+        """Every field in every row: no "Credential entry" question even though a value fails a check."""
+        from core import prompts as P
+
+        cols = [{"index": str(i), "fqdn": f"c{i}", "ssh_username": "cz", "ssh_password": "weakpass",
+                 "ssh_password_new": "weakpass"} for i in (1, 2)]
+        with mock.patch.object(P, "LAB_MODE", False), mock.patch.object(P, "_prompt_cred_scope",
+                                                                        side_effect=AssertionError("asked")):
+            P._prepare_collectives({}, cols, need_ssh=True, need_snmp=False, need_new_password=True)
+
+    def test_skipped_listed_before_exclude_prompt(self) -> None:
+        """The S1 list prints under the table, before the exclude question."""
+        from core import run
+
+        ok_box = Target(appliance_id="g1", hostname="gw", ssh_fqdn="gw.example", collective=1)
+        warn_box = Target(appliance_id="c1", hostname="ctrl", ssh_fqdn="ctrl.example", collective=1,
+                          health="warning", skip_reason="not healthy (warning)")
+
+        class _Client:
+            """One selectable, one skipped."""
+            fallback_ip = ""
+            fqdn = "ctrl.example"
+
+            def list_targets(self, collective, fallback_ip, collective_fqdn, skipped_out=None):
+                skipped_out.append(warn_box)
+                return [ok_box]
+
+        out = io.StringIO()
+        prompts = []
+
+        def _input(prompt=""):
+            prompts.append((prompt, out.getvalue()))
+            return ""
+
+        with mock.patch("builtins.input", _input), mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            run.select_appliances({1: _Client()}, step="[2/3]")
+        exclude_prompt, before = prompts[0]
+        self.assertIn("Exclude", exclude_prompt)
+        self.assertIn("Skipped for health", before)
+
+    def test_save_from_subpage(self) -> None:
+        """S on the Global page saves (after the confirm) and ends menu C."""
+        ed = ce.CredentialsEditor.__new__(ce.CredentialsEditor)
+        ed.doc = {"ssh_username": "admin", "collectives": []}
+        ed.original = {"ssh_username": "cz", "collectives": []}
+        ed._origin = {}
+        ed.renamed = []
+        with mock.patch.object(ed, "save", lambda: True),                 mock.patch("builtins.input", side_effect=["1", "s"]), mock.patch("sys.stdout", io.StringIO()):
+            self.assertTrue(ed.run())
+
+
+class RemainingFixesTests(unittest.TestCase):
+    """NTP by name, quiet lab host keys, one cancel prompt, and the extra-rights warning."""
+
+    NAMED = "\n".join([
+        "MS Name/IP address         Stratum Poll Reach LastRx Last sample",
+        "=" * 79,
+        "^* time.example.com              1   6   377    35   +1us[ +2us] +/-  10ms",
+        "^- 192.0.2.10                    2   6   377    35   +1us[ +2us] +/-  10ms",
+        "^? a-very-long-server-name-th>   2   6   377    35   +1us[ +2us] +/-  10ms",
+    ])
+    NUMERIC = "\n".join([
+        "MS Name/IP address         Stratum Poll Reach LastRx Last sample",
+        "=" * 79,
+        "^* 192.0.2.4                     1   6   377    35   +1us[ +2us] +/-  10ms",
+        "^- 192.0.2.10                    2   6   377    35   +1us[ +2us] +/-  10ms",
+        "^? 2001:db8::5                   2   6   377    35   +1us[ +2us] +/-  10ms",
+    ])
+
+    def test_source_addresses(self) -> None:
+        """A name maps to the address chrony resolved; a cut name by prefix; a changed table gives nothing."""
+        from ssh.ntp import source_addresses
+
+        self.assertEqual(source_addresses(self.NAMED, self.NUMERIC, "TIME.example.com"), ["192.0.2.4"])
+        self.assertEqual(source_addresses(self.NAMED, self.NUMERIC, "a-very-long-server-name-that-is-cut.example"),
+                         ["2001:db8::5"])
+        self.assertEqual(source_addresses(self.NAMED, self.NUMERIC, "other.example"), [])
+        short = self.NUMERIC.rsplit("\n", 1)[0]
+        self.assertEqual(source_addresses(self.NAMED, short, "time.example.com"), [])
+
+    def test_ntpdata_queries_resolved_address(self) -> None:
+        """ntpdata asks chronyc about the resolved address, never the name, and the name stays in the output."""
+        from ssh.ntp import NtpSsh
+
+        cmds = []
+
+        def fake_run(client, cmd, **kw):
+            cmds.append(cmd)
+            if "-N sources" in cmd:
+                return self.NAMED
+            if "-n sources" in cmd:
+                return self.NUMERIC
+            return "Leap status     : Normal"
+
+        session = NtpSsh("cz", "pw")
+        with mock.patch.object(session, "_run", fake_run), \
+                mock.patch.object(session, "_with_ssh_endpoints", lambda host, fn, error="": fn(None)):
+            out = session.ntpdata("box", [{"hostname": "time.example.com"}])
+        self.assertIn("sudo -S chronyc ntpdata 192.0.2.4", cmds)
+        self.assertFalse(any(c.endswith("ntpdata time.example.com") for c in cmds))
+        self.assertIn("time.example.com", out)
+
+    def test_lab_policy_no_python_warning(self) -> None:
+        """LAB_MODE accepts a new key without warnings.warn (no library path in the console)."""
+        import warnings
+
+        import paramiko
+        from ssh import client as sc
+
+        key = paramiko.RSAKey.generate(2048)
+        with warnings.catch_warnings(record=True) as seen, mock.patch("sys.stderr", io.StringIO()):
+            warnings.simplefilter("always")
+            sc._LabHostKeyPolicy().missing_host_key(None, "box.example", key)
+        self.assertEqual(seen, [])
+
+    def test_confirmed_stop_prints_counts_and_does_not_ask_again(self) -> None:
+        """A confirmed stop: closing counts printed, report written, and the menu returns 130 without a prompt."""
+        import main
+        from core import run
+        from core.utils import OperatorStop
+
+        box = _box(1, "a", "preview")
+        reports = []
+
+        def apply(confirmed):
+            confirmed[0].status = STATUS_OK
+            raise OperatorStop
+
+        err = io.StringIO()
+        with mock.patch("builtins.input", lambda *_: "y"), mock.patch("sys.stderr", err), \
+                mock.patch("sys.stdout", err):
+            with self.assertRaises(OperatorStop):
+                run.preview_then_apply([box], preview=lambda: None, apply=apply,
+                                       report=lambda dry, at: reports.append(dry), prompt="Apply to {boxes}?")
+        self.assertEqual(reports, [True, False])
+        self.assertIn("1 OK", err.getvalue())
+
+        def boom(choice):
+            raise OperatorStop
+
+        asked = []
+        with mock.patch.object(main, "_dispatch_tool", boom), \
+                mock.patch.object(main, "_ask_cancel_job", lambda: asked.append(1) or True), \
+                mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(main._run_selected_tool("3", []), 130)
+        self.assertEqual(asked, [])
+
+    def test_any_address_prefix_zero(self) -> None:
+        """0.0.0.0/0 and ::/0 are accepted, kept by the merge and sent; /0 on any other address is still refused."""
+        from api.allow_sources import AllowSourcesMixin
+        from core.utils import normalize_allow_source
+
+        self.assertEqual(normalize_allow_source({"address": "0.0.0.0", "netmask": "0"}), {"address": "0.0.0.0", "netmask": 0})
+        self.assertEqual(normalize_allow_source({"address": "::", "netmask": 0}), {"address": "::", "netmask": 0})
+        for bad in ({"address": "10.1.2.3", "netmask": 0}, {"address": "2001:db8::", "netmask": "0"},
+                    {"address": "0.0.0.0", "netmask": "-1"}, {"address": "0.0.0.0", "netmask": 33}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                normalize_allow_source(bad)
+        self.assertEqual(AllowSourcesMixin._allow_source_body({"address": "0.0.0.0", "netmask": 0}),
+                         {"address": "0.0.0.0", "netmask": 0})
+        import api.appgate as appgate
+
+        client = appgate.AppGateClient("ctrl.example.com", api_version="24")
+        client._get_appliance = lambda _id: {"sshServer": {"allowSources": [{"address": "::", "netmask": 0}]}}
+        slots = client.peek_allow_slots("a1")
+        self.assertEqual(slots["sshServer"]["keys"], {("::", 0, "")})
+        self.assertFalse(slots["sshServer"]["empty"])
+
+    def test_extra_privileges(self) -> None:
+        """Change rights beyond Edit (and Check Status on 7.0) on Appliance are listed; View is not."""
+        import api.appgate as appgate
+
+        client = appgate.AppGateClient("ctrl.example.com", api_version="25")
+        client.login_privileges = [
+            {"type": "View", "target": "Policy"},
+            {"type": "Edit", "target": "Appliance"},
+            {"type": "Check Status", "target": "Appliance"},
+            {"type": "Delete", "target": "Policy"},
+            {"type": "All", "target": "All"},
+        ]
+        self.assertEqual(client.extra_privileges(), ["Delete on Policy", "All on All"])
+        client.login_privileges = None
+        self.assertEqual(client.extra_privileges(), [])
+
+
+class AllowNarrowingTests(unittest.TestCase):
+    """Menu 6 Add onto a slot that is open to any address (empty) is treated like a Replace."""
+
+    ROW = {"address": "192.0.2.10", "netmask": 32}
+
+    def _appliance(self, ssh_rows, admin_rows=None):
+        """An appliance GET with an SSH slot and, optionally, an Admin slot."""
+        doc = {"id": "a1", "name": "box", "sshServer": {"allowSources": list(ssh_rows)}}
+        if admin_rows is not None:
+            doc["adminInterface"] = {"allowSources": list(admin_rows)}
+        return doc
+
+    def _client(self, doc):
+        """A client whose GET returns doc and whose PUT is recorded, not sent."""
+        import api.appgate as appgate
+
+        client = appgate.AppGateClient("ctrl.example.com", api_version="24")
+        sent = []
+        client._get_appliance = lambda _id: json.loads(json.dumps(doc))
+        client.note_rollback = lambda *a, **k: None
+        client._sanitize_appliance_for_put = lambda body: body
+        client._assert_put_safe = lambda *a, **k: None
+        client._put_appliance_body = lambda body, what="": sent.append(body)
+        return client, sent
+
+    def _preview(self, client, desired):
+        """Run the menu 6 preview for one box with a fixed plan; returns (box, narrowing, stdout)."""
+        from tools import allowed_sources as al
+
+        box = _box(1, "a1", "pending")
+        out = io.StringIO()
+        narrowing = {}
+        with mock.patch.object(al, "_plan_all", lambda sel, cols: {al._plan_key(box): desired}), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+            al._preview([box], {1: client}, [], {}, overwrite=False, narrowing=narrowing)
+        return box, narrowing, out.getvalue()
+
+    def test_empty_slot_is_narrowing(self) -> None:
+        """An empty SSH slot is recorded and the preview says it is open to any address now."""
+        client, _ = self._client(self._appliance([]))
+        box, narrowing, text = self._preview(client, {"sshServer": [self.ROW]})
+        self.assertEqual(narrowing, {"1:a1": ["sshServer"]})
+        self.assertIn("open to ANY address now", text)
+        self.assertEqual(box.status, "preview")
+
+    def test_slot_with_rows_is_not_narrowing(self) -> None:
+        """Add onto a slot that already has rows only gains rows: no narrowing."""
+        client, _ = self._client(self._appliance([{"address": "192.0.2.20", "netmask": 32}]))
+        _box_, narrowing, text = self._preview(client, {"sshServer": [self.ROW]})
+        self.assertEqual(narrowing, {})
+        self.assertNotIn("open to ANY", text)
+
+    def test_unreadable_slots_fail_closed(self) -> None:
+        """When the slots cannot be read, every planned slot counts as narrowing."""
+        client, _ = self._client(self._appliance([]))
+
+        def boom(_id):
+            raise RuntimeError("GET failed")
+
+        client._get_appliance = boom
+        _box_, narrowing, _text = self._preview(client, {"sshServer": [self.ROW], "adminInterface": [self.ROW]})
+        self.assertEqual(sorted(narrowing["1:a1"]), ["adminInterface", "sshServer"])
+
+    def test_already_set_is_per_slot(self) -> None:
+        """A row present in SSH does not make the Admin slot already set; present in both is."""
+        client, _ = self._client(self._appliance([self.ROW], admin_rows=[{"address": "192.0.2.99", "netmask": 32}]))
+        box, _n, _t = self._preview(client, {"sshServer": [self.ROW], "adminInterface": [self.ROW]})
+        self.assertEqual(box.status, "preview")
+        client, _ = self._client(self._appliance([self.ROW], admin_rows=[self.ROW]))
+        box, _n, _t = self._preview(client, {"sshServer": [self.ROW], "adminInterface": [self.ROW]})
+        self.assertEqual(box.status, "unchanged")
+
+    def test_lockout_check_and_yes_for_narrowing(self) -> None:
+        """Narrowing halts E20 when this computer is not listed; otherwise it needs y then YES."""
+        from core.utils import HaltError
+        from tools import allowed_sources as al
+
+        box = _box(1, "a1", "preview")
+        narrow = {al._plan_key(box): {"sshServer": [self.ROW]}}
+        with mock.patch.object(al, "_outbound_ip", lambda peer: "192.0.2.50"), \
+                mock.patch.object(al, "_lockout_peers", lambda t: ["box.example"]), \
+                mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(HaltError):
+                al._check_lockout([box], narrow, mode="add")
+        with mock.patch.object(al, "_outbound_ip", lambda peer: "192.0.2.10"), \
+                mock.patch.object(al, "_lockout_peers", lambda t: ["box.example"]), \
+                mock.patch("sys.stderr", io.StringIO()):
+            al._check_lockout([box], narrow, mode="add")
+        for answers, expected in ((["y", "YES"], True), (["y", "yes"], False), (["n"], False)):
+            feed = iter(answers)
+            with mock.patch("builtins.input", lambda *_: next(feed)), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(al._confirm_narrowing([box], narrow), expected, answers)
+
+    def test_put_refuses_unconfirmed_empty_slot(self) -> None:
+        """At PUT time an empty slot the preview did not flag is refused; a confirmed one is written."""
+        from api.errors import AppliancePutError
+
+        client, sent = self._client(self._appliance([]))
+        with self.assertRaises(AppliancePutError):
+            client.update_allow_sources("a1", {"sshServer": [self.ROW]}, overwrite=False)
+        self.assertEqual(sent, [])
+        client.update_allow_sources("a1", {"sshServer": [self.ROW]}, overwrite=False, narrowing_ok=["sshServer"])
+        self.assertEqual(sent[0]["sshServer"]["allowSources"], [self.ROW])
+
+    def test_source_key_keeps_prefix_zero(self) -> None:
+        """0.0.0.0/0 keys as prefix 0, the same as the API mixin's key."""
+        from api.allow_sources import AllowSourcesMixin
+        from tools import allowed_sources as al
+
+        row = {"address": "0.0.0.0", "netmask": 0}
+        self.assertEqual(al._source_key(row), ("0.0.0.0", 0, ""))
+        self.assertEqual(al._source_key(row), AllowSourcesMixin._allow_source_key(row))
+
+
+class EasyBatchSevenTests(unittest.TestCase):
+    """Lockout skip, extra-rights text, one peer-version rule, form cancel, lab host keys, menu 6 deltas."""
+
+    def test_lockout_skips_boxes_with_nothing_to_judge(self) -> None:
+        """A plan with only Ping never resolves this computer's address."""
+        from tools import allowed_sources as al
+
+        box = _box(1, "a1", "preview")
+        calls = []
+        with mock.patch.object(al, "_outbound_ip", lambda peer: calls.append(peer) or "192.0.2.50"), \
+                mock.patch.object(al, "_lockout_peers", lambda t: ["box.example"]):
+            al._check_lockout([box], {al._plan_key(box): {"ping": [{"address": "192.0.2.10", "netmask": 32}]}})
+        self.assertEqual(calls, [])
+
+    def test_extra_rights_cleaned_and_quiet(self) -> None:
+        """Escape text is cleaned, empty entries skipped, Check Status never listed (6.7 too)."""
+        import api.appgate as appgate
+
+        client = appgate.AppGateClient("ctrl.example.com", api_version="24")
+        client.login_privileges = [
+            {}, {"type": "", "target": "Policy"},
+            {"type": "Check Status", "target": "Appliance"},
+            {"type": "Delete\x1b[31m", "target": "Policy"},
+        ]
+        self.assertEqual(client.extra_privileges(), ["Delete on Policy"])
+
+    def test_peer_major_one_rule(self) -> None:
+        """Plain, dotted and unknown versions; the client and menu 5 use the same helper."""
+        import api.appgate as appgate
+        from core.utils import peer_major
+
+        self.assertEqual([peer_major(v) for v in ("25", "25.1", " 24 ", "", None, "abc")], [25, 25, 24, 24, 24, 24])
+        self.assertEqual(appgate.AppGateClient("ctrl.example.com", api_version="25.1")._peer_major(), 25)
+
+    def test_form_cancel(self) -> None:
+        """Ctrl+C in a form cancels only the form; a confirmed stop still unwinds; empty netmask cancels."""
+        from core.utils import OperatorStop
+
+        def interrupted(_start):
+            raise KeyboardInterrupt
+
+        def stopped(_start):
+            raise OperatorStop
+
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertIsNone(ce._cancellable(interrupted, {}))
+            self.assertIsNone(ce._cancellable(interrupted, {"address": "192.0.2.1"}))
+        self.assertIn("Not added.", out.getvalue())
+        self.assertIn("Not changed.", out.getvalue())
+        with self.assertRaises(OperatorStop):
+            ce._cancellable(stopped, {})
+        feed = iter(["192.0.2.7", ""])
+        with mock.patch("builtins.input", lambda *_: next(feed)), mock.patch("sys.stdout", io.StringIO()):
+            self.assertIsNone(ce.CredentialsEditor._allow_form({}))
+
+    def test_lab_policy_accepts_changed_key(self) -> None:
+        """Lab mode never loads the store into the client and never refuses a changed key."""
+        import paramiko
+        from ssh import client as sc
+
+        client = paramiko.SSHClient()
+        session = sc.SSHSession("cz", "pw")
+        with mock.patch.object(sc, "SSH_STRICT_HOST_KEY", False), \
+                mock.patch.object(client, "load_host_keys", side_effect=AssertionError("loaded")):
+            session._apply_host_key_policy(client)
+        key = paramiko.RSAKey.generate(2048)
+        other = paramiko.RSAKey.generate(2048)
+        err = io.StringIO()
+        with mock.patch.object(sc, "DEBUG", True), mock.patch.object(sc, "_stored_host_key", lambda h, k: other), \
+                mock.patch.object(sc, "_any_stored_key", lambda h: other), mock.patch("sys.stderr", err):
+            sc._LabHostKeyPolicy().missing_host_key(None, "box.example", key)
+        self.assertIn("a changed host key", err.getvalue())
+        err = io.StringIO()
+        with mock.patch.object(sc, "DEBUG", True), mock.patch.object(sc, "_stored_host_key", lambda h, k: key), \
+                mock.patch.object(sc, "_any_stored_key", lambda h: key), mock.patch("sys.stderr", err):
+            sc._LabHostKeyPolicy().missing_host_key(None, "box.example", key)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_menu6_shows_real_change(self) -> None:
+        """Preview lists only new rows per slot; OK line shows added and total; Replace says replaced."""
+        from tools import allowed_sources as al
+
+        any4 = {"address": "0.0.0.0", "netmask": 0}
+        host = {"address": "192.0.2.10", "netmask": 32}
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            al._print_plan("1.box", "add", {"sshServer": [any4, host], "ping": [any4]},
+                           {"sshServer": [host], "ping": []})
+        text = out.getvalue()
+        self.assertIn("+ 192.0.2.10/32  (already there: 1)", text)
+        self.assertIn("already set", text)
+        self.assertEqual(al._counts_line({"sshServer": 4}, {"sshServer": [host, any4]}), "SSH +2 (4 total)")
+        self.assertEqual(al._counts_line({"sshServer": 3}, None, overwrite=True), "SSH 3 (replaced)")
+        self.assertEqual(al._counts_line({"sshServer": 3}), "SSH (3 total)")
+
+
+class StayOpenTests(unittest.TestCase):
+    """Menu C returns to the menu after a save; menu S restarts through the launcher."""
+
+    def test_settings_save_restarts_only_through_launcher(self) -> None:
+        """Launcher set: exit 75. No launcher, or a menu argument: exit 0 with a relaunch line."""
+        import main
+
+        with mock.patch.dict(os.environ, {"AGTK_LAUNCHER": "1"}), mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                main._after_settings_save(False)
+        self.assertEqual(ctx.exception.code, main.RESTART_EXIT_CODE)
+        for env, noninteractive in (({}, False), ({"AGTK_LAUNCHER": "1"}, True)):
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    main._after_settings_save(noninteractive)
+            self.assertEqual(ctx.exception.code, 0)
+
+    def test_credentials_save_forgets_session_state(self) -> None:
+        """Peer versions, providers, SSH addresses and the CA name guard are cleared."""
+        import api.appgate as appgate
+        import main
+        from core import ca_pin
+        from core import inventory
+
+        appgate._PEER_VERSION_SEEN["ctrl"] = "25"
+        appgate._PROVIDERS_SEEN["ctrl"] = ["local"]
+        appgate._STATUS_RETRY_USELESS.add("ctrl")
+        inventory._SESSION_SSH_HOST["box"] = "192.0.2.5"
+        ca_pin._seen_safe["ctrl"] = "ctrl"
+        main._forget_session_state()
+        self.assertFalse(appgate._PEER_VERSION_SEEN or appgate._PROVIDERS_SEEN or appgate._STATUS_RETRY_USELESS)
+        self.assertFalse(inventory._SESSION_SSH_HOST or ca_pin._seen_safe)
+
+    def test_menu_c_save_returns_to_menu(self) -> None:
+        """After a menu C save the loop shows the menu again (Q then ends it) instead of exiting."""
+        import main
+
+        choices = iter(["c", "q"])
+        forgot = []
+        with mock.patch.object(main, "_prompt_menu_choice", lambda: next(choices)), \
+                mock.patch.object(main, "_run_selected_tool", lambda c, r: 0), \
+                mock.patch.object(main, "_forget_session_state", lambda: forgot.append(1)), \
+                mock.patch.dict(os.environ, {"AGTK_RESTARTED": "1"}), mock.patch("sys.stdout", io.StringIO()):
+            main._cli([])
+        self.assertEqual(forgot, [1])
+
+
+class LateFixesTests(unittest.TestCase):
+    """E20 detail lines, the quieter menu 6 OK line, and menu 5's kept-server warning."""
+
+    def test_e20_lists_boxes_as_details_by_label(self) -> None:
+        """Blocked boxes are '- ...' lines named by label; only the fix line is 'Next:'."""
+        from core.utils import HaltError
+        from tools import allowed_sources as al
+
+        box = Target(appliance_id="a1", hostname="hit-agr-001_hit_local", collective=1)
+        box.status = "preview"
+        err = io.StringIO()
+        with mock.patch.object(al, "_outbound_ip", lambda peer: "192.0.2.50"), \
+                mock.patch.object(al, "_lockout_peers", lambda t: ["box.example"]), mock.patch("sys.stderr", err):
+            with self.assertRaises(HaltError):
+                al._check_lockout([box], {al._plan_key(box): {"sshServer": [{"address": "192.0.2.10", "netmask": 32}]}})
+        text = err.getvalue()
+        self.assertIn(f"- This computer (192.0.2.50) would no longer be allowed to SSH to {box.label()}.", text)
+        self.assertEqual(text.count("Next:"), 1)
+
+    def test_ok_line_skips_unchanged_slots(self) -> None:
+        """Only slots that gained rows are listed, then a count of the rest."""
+        from tools import allowed_sources as al
+
+        host = {"address": "192.0.2.10", "netmask": 32}
+        line = al._counts_line({"sshServer": 2, "ping": 3, "snmpServer": 3},
+                               {"sshServer": [host, host], "ping": [], "snmpServer": []})
+        self.assertEqual(line, "SSH +2 (2 total), 2 slot(s) already set")
+
+    def test_kept_servers_and_warning(self) -> None:
+        """Kept rows are those not in credentials.json; a silent kept server is named, a healthy one is not."""
+        from tools import ntp as nt
+
+        merged = [{"hostname": "192.0.2.99", "keyType": "SHA256", "keyNo": 99},
+                  {"hostname": "time.example.com"}, {"hostname": "ntp2.example.com"}]
+        kept = nt._kept_servers(merged, [{"hostname": "TIME.example.com"}])
+        self.assertEqual([k["hostname"] for k in kept], ["192.0.2.99", "ntp2.example.com"])
+        good = "Leap status     : Normal\nStratum         : 2\nAuthenticated   : Yes\n"
+
+        class Session:
+            """192.0.2.99 answers and is authenticated; ntp2 never answers."""
+
+            def ntpdata(self, target, rows):
+                host = rows[0]["hostname"]
+                return f"{host}\n{good}" if host == "192.0.2.99" else f"{host}\nStratum         : 0\n"
+
+        box = _box(1, "a1", "ok")
+        with mock.patch.object(nt.time, "sleep", lambda s: None):
+            silent = nt._kept_not_answering(Session(), box, kept, deadline=0, interval=1)
+        self.assertEqual(silent, ["ntp2.example.com"])
+
+
+class FormAndCancelTests(unittest.TestCase):
+    """Allowed-sources fields are checked as typed; Q cancels both exclude prompts."""
+
+    def _form(self, answers):
+        """Run the allowed-sources add form with scripted answers; returns (row, stderr text)."""
+        feed = iter(answers)
+        err = io.StringIO()
+        with mock.patch("builtins.input", lambda *_: next(feed)), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stderr", err):
+            row = ce.CredentialsEditor._allow_form({})
+        return row, err.getvalue()
+
+    def test_bad_address_refused_at_address(self) -> None:
+        """A control character or a name is refused at Address, before Netmask is asked."""
+        row, err = self._form(["\x06", "not-an-ip", "192.0.2.0", "24", ""])
+        self.assertEqual(row, {"address": "192.0.2.0", "netmask": 24})
+        self.assertEqual(err.count("Not an IP address"), 2)
+        self.assertNotIn("netmask", err.lower())
+
+    def test_bad_netmask_refused_at_netmask(self) -> None:
+        """A bad netmask is asked again on its own; /0 only on the any-address rows."""
+        row, err = self._form(["192.0.2.0", "\x06", "0", "33", "24", ""])
+        self.assertEqual(row, {"address": "192.0.2.0", "netmask": 24})
+        self.assertEqual(err.count("Try again (Enter on an empty netmask cancels)"), 3)
+        row, _err = self._form(["::", "0", ""])
+        self.assertEqual(row, {"address": "::", "netmask": 0})
+
+    def test_q_cancels_exclude_prompts(self) -> None:
+        """Q at the collective and appliance exclude prompts cancels with nothing done."""
+        from core import inventory
+        from core import prompts
+
+        cols = [{"index": 1, "fqdn": "ctrl.example.com", "agip": "192.0.2.1"},
+                {"index": 2, "fqdn": "ctrl2.example.com", "agip": "192.0.2.2"}]
+        with mock.patch("builtins.input", lambda *_: "q"), mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                prompts._exclude_collectives(cols)
+            with self.assertRaises(SystemExit):
+                inventory.prompt_exclusions([_box(1, "a1", "pending"), _box(1, "a2", "pending")])
+
+
 if __name__ == "__main__":
     unittest.main()

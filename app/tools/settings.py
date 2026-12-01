@@ -210,7 +210,7 @@ def main() -> bool:
                 raise
             # print(f"DEBUG settings: wrote {CONFIG_PATH}")
             print(f"      Saved {CONFIG_PATH}")
-            print("      Relaunch the launcher so the new values take effect.")
+            # main.py restarts the toolkit (through the launcher) so every module reads the new values.
             return True
         try:
             idx = int(raw, 10)

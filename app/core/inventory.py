@@ -21,7 +21,7 @@ import ipaddress
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.utils import clean_for_terminal, format_scoped_ip, is_ip
 from config import (
@@ -493,7 +493,7 @@ def _display(text: str) -> str:
     return clean_for_terminal(text)
 
 
-def prompt_exclusions(targets: List[Target]) -> List[Target]:
+def prompt_exclusions(targets: List[Target], after_table: Optional[Callable[[], None]] = None) -> List[Target]:
     """Step 2: print the table; Enter keeps all.
 
     Tokens: row number, ranges (1-10,12-20), 1.hostname, unique hostname,
@@ -535,6 +535,10 @@ def prompt_exclusions(targets: List[Target]) -> List[Target]:
     for row in rows:
         # Health is the last cell, so its color cannot shift the columns.
         print(_line(row[:5] + (color_health(row[5], stream=sys.stdout),)))
+    if after_table is not None:
+        # The caller's extra rows (boxes skipped for health) belong under the
+        # table, before the exclude prompt, so the operator sees them first.
+        after_table()
     host_counts = Counter(t.hostname.lower() for t in targets)
 
     def _row_keys(i: int, t: Target) -> set:
@@ -559,11 +563,16 @@ def prompt_exclusions(targets: List[Target]) -> List[Target]:
     all_keys = set().union(*(k for _t, k in row_keys)) if row_keys else set()
     while True:
         raw = input(
-            "\n      Exclude (e.g. 1,3 or 1-10,12-20 or 1.hostname; Enter for all): "
+            "\n      Exclude (e.g. 1,3 or 1-10,12-20 or 1.hostname; Enter for all; Q cancels): "
         ).strip()
         # print(f"DEBUG exclude: raw={raw!r}")
         if not raw:
             return list(targets)
+        if raw.lower() in ("q", "quit"):
+            # Same cancel as the other prompts; nothing has been changed yet. A box
+            # really named "q" is still excluded as "1.q".
+            print("      Cancelled.")
+            raise SystemExit(0)
         try:
             tokens = expand_exclude_tokens(raw)
         except ValueError as exc:

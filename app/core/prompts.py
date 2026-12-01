@@ -467,10 +467,14 @@ def _exclude_collectives(cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     all_keys = set().union(*(_keys(c) for c in cols))
     while True:
         raw = input(
-            "      Exclude collectives (e.g. 1,3 or 1-3 or FQDN; Enter for all): "
+            "      Exclude collectives (e.g. 1,3 or 1-3 or FQDN; Enter for all; Q cancels): "
         ).strip()
         if not raw:
             return cols
+        if raw.lower() in ("q", "quit"):
+            # Ctrl+C was the only way out; Q now cancels like the other prompts (nothing done yet).
+            print("      Cancelled.")
+            raise SystemExit(0)
         # print(f"DEBUG collectives: exclude raw={raw!r}")
         try:
             tokens = expand_exclude_tokens(raw)
@@ -829,6 +833,14 @@ def _prepare_collectives(
         _fill_secret_fields(
             collectives[0], f"Collective {collectives[0].get('index', '1')}", **flags
         )
+        return collectives
+
+    # Every needed field is already in every row: a row is "not ready" only
+    # because a value fails a check (for example a new password below the STIG
+    # rules). The scope question would then ask nothing; the tool checks the
+    # value itself (menu 4 refuses a non-STIG new password before login).
+    if set(_secret_keys(**flags)) <= _global_skip_keys(collectives, **flags):
+        # print("DEBUG prepare: every field present; no scope question")
         return collectives
 
     scope = _prompt_cred_scope(len(collectives))

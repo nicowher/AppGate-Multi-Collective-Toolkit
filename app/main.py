@@ -22,7 +22,18 @@ if os.path.isdir(_VENDOR_SITE):
 IS_RELEASE = os.path.isfile(os.path.join(_APP_DIR, "vendor", "RELEASE"))
 
 from config import ACAS_MODES, DEBUG, MENU_CHOICE_ALIASES, NO_ANSWERS, YES_ANSWERS
-from core.utils import HaltError
+from core.utils import HaltError, OperatorStop
+
+# Exit code that asks the launcher to start the toolkit again (after menu S
+# saves config.py). The launchers check for this exact number, and only when
+# they were started without arguments.
+RESTART_EXIT_CODE = 75
+# Set by the launchers: they restart on RESTART_EXIT_CODE. Run without a
+# launcher (python app/main.py), the toolkit exits and asks for a relaunch.
+_LAUNCHER_ENV = "AGTK_LAUNCHER"
+# Set by a launcher on the restart it does after a settings save, so the
+# first-run welcome is not shown again.
+_RESTARTED_ENV = "AGTK_RESTARTED"
 
 _sigint_asking = False
 
@@ -81,7 +92,8 @@ def _sigint_confirm_cancel(signum, frame) -> None:
     try:
         try:
             if _ask_cancel_job():
-                raise KeyboardInterrupt
+                # Confirmed: the menu must not ask again once the job unwinds.
+                raise OperatorStop
         except RuntimeError:
             raise KeyboardInterrupt
         print("      Continuing job...", file=sys.stderr)
@@ -156,8 +168,8 @@ def _dispatch_tool(choice: str) -> int:
         allow_main()
         return 0
     if choice == "c":
-        # Credentials, like settings: 0 after a save (the toolkit exits so the next
-        # launch reads the new file), -1 when nothing was saved (back to the menu).
+        # Credentials: 0 after a save, -1 when nothing was saved. Either way the
+        # menu comes back; every tool reads credentials.json when it starts.
         from tools.credentials_editor import main as editor_main
         return 0 if editor_main() else -1
     if choice == "s":
@@ -176,6 +188,51 @@ def _dispatch_tool(choice: str) -> int:
         upgrade_main()
         return 0
     return 1
+
+
+def _forget_session_state() -> None:
+    """After a credentials save: forget what this session learned about Controllers and boxes.
+
+    Every tool re-reads credentials.json when it starts, but a few answers are
+    kept per process: each Controller's API version and provider names, the
+    status-retry skip list, each box's working SSH address, the CA file-name
+    guard and the parsed known_hosts. A changed FQDN, address or CA must not be
+    answered from that memory, so all of it is dropped (the next run asks
+    again: one extra version GET per Controller and one SSH address check per
+    box). Only modules already loaded are touched, so nothing new is imported.
+    """
+    mods = sys.modules
+    api = mods.get("api.appgate")
+    if api is not None:
+        api._PEER_VERSION_SEEN.clear()
+        api._STATUS_RETRY_USELESS.clear()
+        api._PROVIDERS_SEEN.clear()
+    inv = mods.get("core.inventory")
+    if inv is not None:
+        inv._SESSION_SSH_HOST.clear()
+    pin = mods.get("core.ca_pin")
+    if pin is not None:
+        pin._seen_safe.clear()
+    ssh = mods.get("ssh.client")
+    if ssh is not None:
+        ssh._drop_known_cache()
+    # print("DEBUG cli: session state forgotten after a credentials save")
+
+
+def _after_settings_save(noninteractive: bool) -> None:
+    """Menu S saved config.py: restart so every module reads the new values.
+
+    Settings are copied into each module when it loads, so changing them in a
+    running process would leave old values in some places (LAB_MODE,
+    CNSA_STRICT and INSECURE_API must never be half-applied). Through a
+    launcher the toolkit exits with RESTART_EXIT_CODE and the launcher starts
+    it again in the same window; without one it exits and asks for a relaunch.
+    """
+    if noninteractive or not os.environ.get(_LAUNCHER_ENV):
+        print("      Relaunch the toolkit so the new settings take effect.")
+        sys.exit(0)
+    print("      Settings saved. Restarting the toolkit so they take effect...")
+    sys.exit(RESTART_EXIT_CODE)
 
 
 def _debug_run_header() -> None:
@@ -235,6 +292,12 @@ def _run_selected_tool(choice: str, rest: List[str]) -> int:
             with ssh_session_pool():
                 return _dispatch_tool(choice)
         return _dispatch_tool(choice)
+    except OperatorStop:
+        # The cancel was already confirmed inside the job, and the boxes that
+        # had started finished (their counts printed). Asking again was noise.
+        # print("DEBUG cli: operator stop confirmed in the job, no second prompt")
+        print("      Stopped by the operator.", file=sys.stderr)
+        return 130
     except KeyboardInterrupt:
         if _ask_cancel_job():
             print("\nOperation cancelled by user", file=sys.stderr)
@@ -312,7 +375,7 @@ def _offer_setup(choice: str) -> str:
 def _startup_setup() -> bool:
     """No credentials.json at launch: welcome, then set it up now (menu C) or skip to the main menu.
 
-    True when menu C saved (the toolkit then exits for a relaunch). Skipping,
+    True when menu C saved (the main menu follows either way). Skipping,
     or Q in the editor, shows the main menu; the tools still ask as they run.
     """
     from config import CREDENTIALS_FILENAME
@@ -342,6 +405,7 @@ def _startup_setup() -> bool:
             break
         if answer in ("2", "q", "s", "skip"):
             # print("DEBUG cli: first run skipped to the main menu")
+            print()  # the main menu must not run into the welcome screen
             return False
         print("      Choose 1 or 2.")
     # print("DEBUG cli: startup opens menu C")
@@ -358,8 +422,9 @@ def _cli(argv: Optional[List[str]] = None) -> None:
         print(f"Invalid choice. Use {_menu_select_hint()}.", file=sys.stderr)
         sys.exit(2)
     noninteractive = bool(args) and bool(_normalize_menu_choice(args[0]))
-    if not noninteractive and _startup_setup():
-        return
+    if not noninteractive and not os.environ.get(_RESTARTED_ENV):
+        # A save here just carries on into the menu, like a save from menu C.
+        _startup_setup()
     while True:
         try:
             if noninteractive:
@@ -399,11 +464,14 @@ def _cli(argv: Optional[List[str]] = None) -> None:
             code = -2
             while code == -2:
                 code = _run_selected_tool(choice, rest)
+        if choice == "s" and code == 0:
+            _after_settings_save(noninteractive)
+        if choice == "c" and code == 0:
+            _forget_session_state()
         if choice in ("c", "s"):
             if noninteractive:
                 sys.exit(0 if code < 0 else code)
-            if code == 0:
-                return
+            print()
             continue
         if noninteractive:
             sys.exit(code if code >= 0 else 1)

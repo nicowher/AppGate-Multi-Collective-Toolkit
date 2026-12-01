@@ -15,7 +15,7 @@ the global value, the same rule the tools apply.
 Saving: the file on disk must be unchanged since it was opened; the old file is
 copied to "Old credentials/" (owner-only, newest CREDENTIALS_BACKUP_KEEP kept);
 the new file is written to a temporary file, made owner-only, checked, then
-swapped in. The toolkit then exits so the next launch reads the new file.
+swapped in. The main menu comes back; every tool reads the file when it starts.
 
 Secrets are never printed, logged, or shown in DEBUG: only "set" / "empty" /
 "changed".
@@ -50,6 +50,7 @@ from core.color import bad, caution, dim, good  # noqa: E402
 from core.fileperm import FilePermError, require_private_file, restrict_to_owner  # noqa: E402
 from core.utils import (  # noqa: E402
     HaltError,
+    OperatorStop,
     REPO_ROOT,
     canonical_ntp_key_type,
     clean_for_terminal,
@@ -110,6 +111,10 @@ _BACKUP_RE = re.compile(r"^credentials-(\d{4}-\d{2}-\d{2}_\d{4})(?:_(\d+))?\.jso
 
 class _QuitEditor(Exception):
     """Q on any page: unwind to the top loop, which asks before discarding."""
+
+
+class _SavedEditor(Exception):
+    """S on any page saved the file: unwind to the top loop, which ends menu C (back to the main menu)."""
 
 
 class EditorError(RuntimeError):
@@ -597,6 +602,24 @@ def _ask(prompt: str) -> str:
     return input(prompt).strip()
 
 
+def _cancellable(form: Any, start: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Run one add/edit form; Ctrl+C inside it cancels only that form ("Not added" / "Not changed").
+
+    Before, Ctrl+C in a form unwound every page to the top menu and its
+    "Discard your unsaved changes?" question, so the operator lost their place
+    in the tree for a mistyped address. A confirmed stop (OperatorStop) still
+    unwinds.
+    """
+    try:
+        return form(start)
+    except OperatorStop:
+        raise
+    except KeyboardInterrupt:
+        print()
+        print("      Not changed." if start else "      Not added.")
+        return None
+
+
 def ask_secret(label: str) -> Optional[str]:
     """Hidden entry, twice. "" keeps the current value, None means clear. Asks again on a mismatch."""
     while True:
@@ -673,12 +696,22 @@ class CredentialsEditor:
 
     # ----- shared helpers
 
-    NAV_LINE = "   V) Review changes   Q) Quit menu C"
+    NAV_LINE = "   V) Review changes   S) Save   Q) Quit menu C"
 
     def nav(self, choice: str) -> bool:
-        """V and Q on every page. True when the choice was one of them (V prints the review; Q unwinds to the top)."""
+        """V, S and Q on every page. True when handled here (V prints the review; S saves; Q unwinds to the top).
+
+        S runs the same save as the top menu (every change shown, confirm,
+        on-disk check, backup, owner-only write); after a save it unwinds to
+        the top loop, which ends menu C. A declined or failed save stays on
+        the page.
+        """
         if choice == "v":
             self.review()
+            return True
+        if choice == "s":
+            if self.save():
+                raise _SavedEditor()
             return True
         if choice == "q":
             raise _QuitEditor()
@@ -787,7 +820,7 @@ class CredentialsEditor:
             print(f"  {len(FIELDS) + 2:>2}) {'Allowed sources >':<30} {allow_note}")
             print("   B) Back")
             print(self.NAV_LINE)
-            choice = _ask("Select a number, B, V or Q: ").lower()
+            choice = _ask("Select a number, B, V, S or Q: ").lower()
             if choice == "b":
                 return
             if self.nav(choice):
@@ -839,13 +872,13 @@ class CredentialsEditor:
                 print(f"  {n:>2}) {self._ntp_line(row)}")
             print("   A) Add   E) Edit   D) Delete   B) Back")
             print(self.NAV_LINE)
-            choice = _pick("Select A, E, D, B, V or Q: ", ["a", "e", "d", "b", "v", "q"])
+            choice = _pick("Select A, E, D, B, V, S or Q: ", ["a", "e", "d", "b", "v", "s", "q"])
             if choice == "b":
                 return
             if self.nav(choice):
                 continue
             if choice == "a":
-                row = self._ntp_form({})
+                row = _cancellable(self._ntp_form, {})
                 if row:
                     rows.append(row)
                 continue
@@ -861,7 +894,7 @@ class CredentialsEditor:
                 continue
             old = rows[n - 1]
             start = old if isinstance(old, dict) else {"hostname": old} if isinstance(old, str) else {}
-            row = self._ntp_form(start)
+            row = _cancellable(self._ntp_form, start)
             if row:
                 rows[n - 1] = row
 
@@ -889,8 +922,8 @@ class CredentialsEditor:
         while True:
             host = _ask(f"      Hostname or IP [{cur_host or 'Enter cancels'}]: ") or cur_host
             if not host:
-                # Enter on an empty required field cancels the form; Ctrl+C would
-                # offer to discard every unsaved change instead.
+                # Enter on an empty required field cancels the form (Ctrl+C does
+                # too, through _cancellable, and stays on this page).
                 print("      Not added.")
                 return None
             if not _has_control(host) and is_valid_host(host):
@@ -978,7 +1011,7 @@ class CredentialsEditor:
                 print(f"  {n:>2}) {kind:<20} {count} row(s)")
             print("   B) Back")
             print(self.NAV_LINE)
-            choice = _ask("Select a number, B, V or Q: ").lower()
+            choice = _ask("Select a number, B, V, S or Q: ").lower()
             if choice == "b":
                 return
             if self.nav(choice):
@@ -1011,7 +1044,7 @@ class CredentialsEditor:
                 print(f"  {n:>2}) {clean_for_terminal(str(slot)):<8} {len(rows) if isinstance(rows, list) else 0} row(s){note}")
             print("   B) Back")
             print(self.NAV_LINE)
-            choice = _ask("Select a number, B, V or Q: ").lower()
+            choice = _ask("Select a number, B, V, S or Q: ").lower()
             if choice == "b":
                 return
             if self.nav(choice):
@@ -1035,13 +1068,13 @@ class CredentialsEditor:
                 print(f"  {n:>2}) {self._allow_line(row)}")
             print("   A) Add   E) Edit   D) Delete   B) Back")
             print(self.NAV_LINE)
-            choice = _pick("Select A, E, D, B, V or Q: ", ["a", "e", "d", "b", "v", "q"])
+            choice = _pick("Select A, E, D, B, V, S or Q: ", ["a", "e", "d", "b", "v", "s", "q"])
             if choice == "b":
                 return
             if self.nav(choice):
                 continue
             if choice == "a":
-                row = self._allow_form({})
+                row = _cancellable(self._allow_form, {})
                 if row:
                     # Type and slot are created only when the first row is added.
                     if not isinstance(src.get(key), dict):
@@ -1060,7 +1093,7 @@ class CredentialsEditor:
                 if prompt_yes(f"      Delete {self._allow_line(rows[n - 1])}? [y/N]: "):
                     rows.pop(n - 1)
                 continue
-            row = self._allow_form(rows[n - 1] if isinstance(rows[n - 1], dict) else {})
+            row = _cancellable(self._allow_form, rows[n - 1] if isinstance(rows[n - 1], dict) else {})
             if row:
                 rows[n - 1] = row
 
@@ -1075,9 +1108,17 @@ class CredentialsEditor:
 
     @staticmethod
     def _allow_form(start: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Ask address, netmask and NIC (Enter = Any). The row is normalized exactly as menu 6 will send it."""
+        """Ask address, netmask and NIC (Enter = Any). The row is normalized exactly as menu 6 will send it.
+
+        Each field is checked as it is typed, so a bad entry is refused at the
+        prompt that took it, with its own message. Before, a control character
+        was taken as an address and the operator went through all three fields
+        to be told only that the netmask was wrong.
+        """
+        import ipaddress
+
         cur_addr = str(start.get("address") or "")
-        cur_mask = str(start.get("netmask") or "")
+        cur_mask = str(start.get("netmask") if start.get("netmask") is not None else "")
         cur_nic = str(start.get("nic") or "")
         print("      Address: IPv4 or IPv6 network (example 192.0.2.0). Netmask: prefix length (example 24).")
         while True:
@@ -1085,14 +1126,35 @@ class CredentialsEditor:
             if not addr:
                 print("      Not added.")
                 return None
-            mask = _ask(f"      Netmask [{cur_mask or 'required'}]: ") or cur_mask
+            try:
+                if _has_control(addr):
+                    raise ValueError
+                ipaddress.ip_address(addr.split("%", 1)[0])
+                break
+            except ValueError:
+                # print("DEBUG editor: allow address refused")
+                print(bad("      Not an IP address (for example 192.0.2.0 or 2001:db8::). Try again "
+                          "(Enter on an empty address cancels).", stream=sys.stderr), file=sys.stderr)
+        while True:
+            mask = _ask(f"      Netmask [{cur_mask or 'Enter cancels'}]: ") or cur_mask
+            if not mask:
+                print("      Not added.")
+                return None
+            try:
+                # The shared rule menu 6 uses: whole number, in range for the
+                # address family, 0 only on 0.0.0.0 or ::.
+                normalize_allow_source({"address": addr, "netmask": mask})
+                break
+            except ValueError as exc:
+                print(bad(f"      {exc}. Try again (Enter on an empty netmask cancels).", stream=sys.stderr), file=sys.stderr)
+        while True:
             nic = _ask(f"      NIC (Enter = {cur_nic or 'Any'}, '-' = Any): ") or cur_nic
             if nic == "-":
                 nic = ""
             try:
                 return normalize_allow_source({"address": addr, "netmask": mask, "nic": nic})
             except ValueError as exc:
-                print(bad(f"      {exc}. Try again (Enter on an empty address cancels).", stream=sys.stderr), file=sys.stderr)
+                print(bad(f"      {exc}. Try again ('-' = Any).", stream=sys.stderr), file=sys.stderr)
 
     # ----- collectives
 
@@ -1105,7 +1167,7 @@ class CredentialsEditor:
             print("   2) Add")
             print("   B) Back")
             print(self.NAV_LINE)
-            choice = _pick("Select 1, 2, B, V or Q: ", ["1", "2", "b", "v", "q"])
+            choice = _pick("Select 1, 2, B, V, S or Q: ", ["1", "2", "b", "v", "s", "q"])
             if choice == "b":
                 return
             if self.nav(choice):
@@ -1143,7 +1205,7 @@ class CredentialsEditor:
                 print(f"   {i:>2}  {fqdn:<32} {agip:<18} {self._overrides(col)}")
             print("   T) Test login on all   B) Back")
             print(self.NAV_LINE)
-            choice = _ask("Select a number, T, B, V or Q: ").lower()
+            choice = _ask("Select a number, T, B, V, S or Q: ").lower()
             if choice == "b":
                 return
             if self.nav(choice):
@@ -1220,7 +1282,7 @@ class CredentialsEditor:
             print(f"   4) Controller CA file   {self._ca_status(col)}")
             print("   T) Test login   D) Delete this collective   B) Back")
             print(self.NAV_LINE)
-            choice = _pick("Select 1-4, T, D, B, V or Q: ", ["1", "2", "3", "4", "t", "d", "b", "v", "q"])
+            choice = _pick("Select 1-4, T, D, B, V, S or Q: ", ["1", "2", "3", "4", "t", "d", "b", "v", "s", "q"])
             if choice == "b":
                 return
             if self.nav(choice):
@@ -1374,6 +1436,16 @@ class CredentialsEditor:
             print(f"        {mark} {item['right']}{note}")
             if item["ok"] is False:
                 all_ok = False
+        try:
+            extra = client.extra_privileges()
+        except Exception:  # noqa: BLE001 - advisory only; the rights above are the test
+            extra = []
+        if extra:
+            # Advisory, not a failure: the tools still work, but a leaked API
+            # password would carry these rights too (least privilege).
+            shown = ", ".join(extra[:8]) + (f", +{len(extra) - 8} more" if len(extra) > 8 else "")
+            print(f"        {caution('EXTRA  ')} Rights the tools do not use: {shown}")
+            print("                Remove them from this user's Admin Role (see the README's API Admin Role table).")
         if not all_ok:
             print_error(
                 "E02",
@@ -1459,7 +1531,7 @@ class CredentialsEditor:
         return True
 
     def run(self) -> bool:
-        """Top menu loop. True when a save happened (the toolkit then exits so the next launch reads the file).
+        """Top menu loop. True when a save happened (main.py then returns to the main menu).
 
         Ctrl+C anywhere returns here and asks before discarding, so a stray
         Ctrl+C in a sub-page never loses the edits.
@@ -1486,6 +1558,9 @@ class CredentialsEditor:
                 elif choice == "q":
                     if not self.changes() or prompt_yes("      Discard your unsaved changes? [y/N]: "):
                         return False
+            except _SavedEditor:
+                # S on a sub-page saved the file: menu C is done.
+                return True
             except _QuitEditor:
                 # Q on a sub-page: the same question as Q here; No returns to this menu.
                 if not self.changes() or prompt_yes("      Discard your unsaved changes and leave menu C? [y/N]: "):
@@ -1502,7 +1577,7 @@ class CredentialsEditor:
 
 
 def main() -> bool:
-    """Menu C entry. True after a save (main.py then exits: relaunch to use the new file)."""
+    """Menu C entry. True after a save (main.py forgets cached Controller and box answers, then shows the menu)."""
     if DEBUG:
         # Paths and counts only: never a value from the file.
         print(f"      DEBUG creds editor: file={CREDENTIALS_PATH} exists={os.path.isfile(CREDENTIALS_PATH)}", file=sys.stderr)
@@ -1524,7 +1599,8 @@ def main() -> bool:
     except EditorError:
         return False
     if saved:
-        print("      Relaunch the launcher so the tools read the new file.")
+        # Every tool reads credentials.json when it starts, so the next run uses it.
+        print("      Back to the main menu; the next tool run uses the saved file.")
     return saved
 
 

@@ -445,6 +445,10 @@ NTP_VERIFY_INTERVAL = 3
 NTP_CHRONY_CONF = "/etc/chrony/chrony.conf"
 NTP_KEY_LINE_VERSION = "4"
 NTP_KEY_LINE_ATTEMPTS = 3
+# Seconds to wait after cz-config pull-configuration before restarting
+# cz-customization on 6.7, so the pulled key is on the box when the
+# customization runs (the first restart was usually too early without it).
+NTP_PULL_WAIT = 3
 # 6.7 ntp.servers[].key: SHA256 values without this prefix get it prepended.
 NTP_KEY_HEX_PREFIX = "HEX:"
 # DISA: reject these NTP MAC algorithms when LAB_MODE=False. SHA256 and stronger are allowed.

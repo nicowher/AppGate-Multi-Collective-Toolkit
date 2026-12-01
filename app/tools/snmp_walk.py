@@ -129,6 +129,8 @@ def _walk_single(creds: dict, user: str, auth: str, priv: str) -> int:
 
 def _walk_inventory(creds: dict) -> int:
     """Walk every selected appliance from the Controller inventory, in parallel, on the address SSH found this session if there is one."""
+    # Recorded before login, like the other menus' reports, so the walk report shows how long the run took.
+    started_at = datetime.now(timezone.utc).isoformat()
     collectives = _parse_collectives(creds)
     require_collectives(collectives)
     prepare_collectives(creds, collectives, need_ssh=False, need_snmp=True)
@@ -186,6 +188,7 @@ def _walk_inventory(creds: dict) -> int:
     if WRITE_RUN_REPORT or DEBUG:
         report = {
             "script": "snmp_walk",
+            "started_at": started_at,
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "auth_protocol": SNMP_AUTH_PROTOCOL,
             "priv_protocol": SNMP_PRIV_PROTOCOL,

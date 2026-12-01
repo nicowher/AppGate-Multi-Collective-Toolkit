@@ -72,13 +72,22 @@ from core.inventory import (
     is_selectable,
     status_self_ips,
 )
-from core.utils import clean_for_terminal, is_ip, print_error, redact_preview
+from core.utils import clean_for_terminal, is_ip, peer_major, print_error, redact_preview
 
 
 from .allow_sources import AllowSourcesMixin
 from .errors import AppliancePutError
 from .ntp import NtpMixin
 from .snmp import SnmpMixin
+
+def _privilege_name(value: Any) -> str:
+    """A privilege type or target name for comparing: no spaces, underscores or case.
+
+    One rule for the rights check and the extra-rights list, so "Check
+    Status", "CheckStatus" and "check_status" are the same right in both.
+    """
+    return str(value or "").replace(" ", "").replace("_", "").lower()
+
 
 def _strip_controls(text: str) -> str:
     """A Controller error must not rewrite the operator terminal. Multi-line text keeps its line breaks."""
@@ -597,12 +606,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         print(f"      API version probe failed ({last}); login stays on v{self.api_version}", file=sys.stderr)
 
     def _peer_major(self) -> int:
-        """peerVersion is '24' or '25'. A non-numeric value stays on the v24 login body."""
-        raw = str(self.api_version).split(".", 1)[0]
-        try:
-            return int(raw)
-        except ValueError:
-            return 24
+        """This Controller's peer version (core.utils.peer_major). A non-numeric value stays on the v24 login body."""
+        return peer_major(self.api_version)
 
     def _identity_provider_names(self) -> list:
         """Provider display names are public. A mismatch is a 403, not a bad password.
@@ -929,20 +934,32 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             print(f"      DEBUG tls {host}: probe failed ({type(exc).__name__})", file=sys.stderr)
 
     def logout(self) -> None:
-        """Drop the bearer token on the Controller. A logout failure must not turn a finished job into a failure."""
+        """Revoke the bearer token on the Controller. A logout failure must not turn a finished job into a failure.
+
+        AppGate's API 24 and 25 specs document logout as POST
+        /admin/authentication/logout (204: "The tokens are revoked
+        immediately"). The old DELETE /admin/login is not in either spec and
+        both Controllers answered 405, so tokens were never revoked.
+        """
         token = self.headers.pop("Authorization", "")
         if not token:
             return
         try:
-            _http().delete(
-                f"{self.base_url}/login",
+            response = _http().post(
+                f"{self.base_url}/authentication/logout",
                 headers={**self.headers, "Authorization": token},
                 verify=self._verify(),
                 timeout=API_TIMEOUT,
                 allow_redirects=False,
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - logout is best effort
+            if DEBUG:
+                print(f"      DEBUG logout: {self.fqdn or self.agip} failed ({type(exc).__name__})", file=sys.stderr)
             return
+        if DEBUG and response.status_code != 204:
+            # Status only: the token is gone from this process either way.
+            print(f"      DEBUG logout: {self.fqdn or self.agip} answered HTTP {response.status_code}, not 204",
+                  file=sys.stderr)
 
     def _handle_login_error(self, response: requests.Response, _username: str, provider: str) -> None:
         """Provide actionable guidance for common 401/403 responses."""
@@ -1058,6 +1075,37 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                         "note": f"not needed on this v{self.api_version} Controller"})
         return out
 
+    def extra_privileges(self) -> List[str]:
+        """Change rights in the login reply that the tools never use, as "Type on Target" lines.
+
+        Least privilege: a leaked API password should not open policy,
+        entitlement or full-admin rights the toolkit does not need. View rights
+        are read-only and not listed. Edit (and Check Status on 7.0) on
+        Appliance are what the tools need; type All, target All, or any other
+        change right is listed. Empty when the Controller did not list
+        privileges at login (nothing to judge). Advisory only: nothing fails on it.
+        """
+        privs = getattr(self, "login_privileges", None)
+        if not isinstance(privs, list):
+            return []
+        # Check Status on Appliance is a read of the box status; it is needed on
+        # 7.0 and harmless on 6.7, so it is never listed as extra.
+        needed = {("edit", "appliance"), ("checkstatus", "appliance")}
+        out: List[str] = []
+        for p in privs:
+            if not isinstance(p, dict) or not str(p.get("type") or "").strip():
+                # An entry with no type grants nothing nameable; "? on ?" was noise.
+                continue
+            kind, target = _privilege_name(p.get("type")), _privilege_name(p.get("target"))
+            if kind == "view" or (kind, target) in needed:
+                continue
+            # Controller text goes to the console: cleaned like names and health elsewhere.
+            line = f"{_strip_display(str(p.get('type')))} on {_strip_display(str(p.get('target') or '?'))}"
+            if line not in out:
+                out.append(line)
+        # print(f"DEBUG rights: extra change rights n={len(out)}")
+        return out
+
     @staticmethod
     def _privilege_entry(privs: List[Any], label: str, types: Tuple[str, ...]) -> Dict[str, Any]:
         """One rights-check line from the login privileges: `types` (or All) on target Appliance (or All).
@@ -1065,14 +1113,11 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         Type names are compared without spaces, underscores or case, so
         "Check Status", "CheckStatus" and "check_status" all match.
         """
-        def norm(value: Any) -> str:
-            return str(value or "").replace(" ", "").replace("_", "").lower()
-
         found = [
             p for p in privs
             if isinstance(p, dict)
-            and norm(p.get("type")) in (*types, "all")
-            and norm(p.get("target")) in ("appliance", "all")
+            and _privilege_name(p.get("type")) in (*types, "all")
+            and _privilege_name(p.get("target")) in ("appliance", "all")
         ]
         if not found:
             return {"right": label, "ok": False, "note": "missing from the Admin Role"}

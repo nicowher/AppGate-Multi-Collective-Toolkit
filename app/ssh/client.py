@@ -140,6 +140,36 @@ from config import (
 )
 
 
+class _LabHostKeyPolicy(paramiko.MissingHostKeyPolicy):
+    """LAB_MODE only: accept any host key, never raise, and never print a Python warning.
+
+    The stored keys are not loaded into the login client in lab: paramiko
+    refuses a key that differs from a loaded one (BadHostKeyException) before
+    any policy runs, so a lab box rebuilt during a session failed its login.
+    This policy looks the key up itself instead: quiet when it matches the
+    stored key, one DEBUG line (host, key type, SHA-256 fingerprint, all
+    public) when it is new or changed. paramiko's WarningPolicy printed the
+    library's file path and line number. The key is never saved: lab runs
+    must not grow the production pin store.
+    """
+
+    def missing_host_key(self, client, hostname, key) -> None:
+        """Accept the key; under DEBUG say when it is not the stored one."""
+        if not DEBUG:
+            return
+        try:
+            stored = _stored_host_key(hostname, key)
+            known = _any_stored_key(hostname) is not None
+        except Exception:  # noqa: BLE001 - a lookup problem must not stop a lab login
+            stored, known = None, False
+        if stored is not None and stored == key:
+            return
+        digest = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+        what = "a changed" if known else "a new"
+        print(f"      DEBUG ssh: LAB_MODE accepted {what} host key for {hostname} "
+              f"({key.get_name()} SHA256:{digest})", file=sys.stderr)
+
+
 def _addr_is_ip(value: str) -> bool:
     """Prompts name a box by hostname when one exists, not by the last IPv6 tried. Same test as core.utils.is_ip."""
     return is_ip(value)
@@ -420,9 +450,15 @@ class SSHSession:
         print(f"      {painted}", file=sys.stderr)
 
     def _apply_host_key_policy(self, client: paramiko.SSHClient) -> None:
-        """SSH_STRICT_HOST_KEY follows LAB_MODE. Strict rejects unknown keys. Lab accepts any."""
+        """SSH_STRICT_HOST_KEY follows LAB_MODE. Strict rejects unknown keys. Lab accepts any.
+
+        Lab does not load the stored keys into the client (a changed key would
+        then be refused before any policy runs); _LabHostKeyPolicy compares
+        with the store itself, stays quiet on a match and prints one DEBUG
+        line for a new or changed key, without paramiko's Python warning.
+        """
         if not SSH_STRICT_HOST_KEY:
-            client.set_missing_host_key_policy(paramiko.WarningPolicy())
+            client.set_missing_host_key_policy(_LabHostKeyPolicy())
             return
         if not host_key_store_provisioned():
             raise paramiko.SSHException(
