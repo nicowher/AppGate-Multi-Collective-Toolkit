@@ -417,8 +417,8 @@ def appliance_hosts(appliance: Dict[str, Any]) -> Tuple[str, List[str]]:
     is last. A link-local zone is kept.
 
     Expects the 6.x GET shape: ``networking`` a dict and hostnames strings. A
-    null or list ``networking`` raises here, and list_targets then drops every
-    appliance of that Controller, not just this one.
+    null or list ``networking``, or a hostname that is not a string, raises
+    here; list_targets catches that per appliance and skips only this box.
     """
     # print(f"DEBUG appliance_hosts: networking={type(appliance.get('networking')).__name__} hostname={type(appliance.get('hostname')).__name__}")
     names: List[str] = []

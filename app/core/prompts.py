@@ -22,7 +22,7 @@ from config import (
     LAB_MODE,
     STIG_PASSWORD_MIN_LEN,
 )
-from getpass import getpass
+from core.typeahead import getpass  # clears typed-ahead keys before the hidden prompt
 
 from core.overrides import split_global
 from core.ntp_model import NTP_KEY_NO_MAX, ntp_key_error, ntp_key_no_ok, parse_ntp_servers, resolve_ntp_servers

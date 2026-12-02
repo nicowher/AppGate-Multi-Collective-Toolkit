@@ -19,7 +19,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from datetime import datetime, timezone
-from typing import Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import (
     DEBUG,
@@ -199,22 +199,18 @@ def _kept_not_answering(session, target: Target, kept: List[dict], deadline: flo
     still passed. Each kept server is checked on its own (its counters must
     not be summed with the others) and re-checked until the same deadline as
     the main verify: right after the restart a healthy server can still show
-    Reach 0 for a few seconds. A server whose check errors counts as not
-    answering. The result is a warning, never a failure.
+    Reach 0 for a few seconds. Same rule as the main verify (_check_servers);
+    a failed check counts every pending kept server as not answering that
+    try. The result is a warning, never a failure.
     """
     pending = list(kept)
     while True:
-        still = []
-        for row in pending:
-            try:
-                out = session.ntpdata(target, [row])
-            except Exception:  # noqa: BLE001 - one kept server's check must not fail the box
-                still.append(row)
-                continue
-            counters = _ntp_counters(out)
-            keyed = bool(row.get("keyType") and row.get("keyNo"))
-            if not (_ntpdata_ok(out, [row]) and (not keyed or counters["authenticated"] == "yes")):
-                still.append(row)
+        try:
+            # Kept rows come from the Controller's GET, which never returns a key,
+            # so keyType and keyNo alone mark a keyed server here.
+            still, _outputs = _check_servers(session, target, pending, keyed=_kept_keyed)
+        except Exception:  # noqa: BLE001 - a kept server's check must not fail the box
+            still = list(pending)
         pending = still
         # print(f"DEBUG ntp kept {target.label()}: not answering={[r.get('hostname') for r in pending]}")
         if not pending or time.monotonic() + interval > deadline:
@@ -302,19 +298,46 @@ def _ntpdata_ok(output: str, servers: list) -> bool:
     return True
 
 
-def _server_verified(output: str, server: dict) -> bool:
+def _server_verified(output: str, server: dict, keyed: Optional[bool] = None) -> bool:
     """One server's own chronyc output: in sync (see _ntpdata_ok), and with a key, authenticated with valid replies.
 
     With a key, in sync is not enough: a box without the keyed line still
-    synced unauthenticated and passed.
+    synced unauthenticated and passed. keyed: None reads it from the row
+    (key, keyType and keyNo set); the kept-server check passes its own rule.
     """
     if not _ntpdata_ok(output, [server]):
         return False
-    if not _keyed_servers([server]):
+    if keyed is None:
+        keyed = bool(_keyed_servers([server]))
+    if not keyed:
         return True
     counters = _ntp_counters(output)
     # print(f"DEBUG ntp verify: {server.get('hostname')} auth={counters['authenticated']} valid_rx={counters['valid_rx']}")
     return counters["authenticated"] == "yes" and counters["valid_rx"] > 0
+
+
+def _kept_keyed(server: dict) -> bool:
+    """A kept server counts as keyed when it has keyType and keyNo (the GET never returns the key itself)."""
+    return bool(server.get("keyType") and server.get("keyNo"))
+
+
+def _server_name(server: Any) -> str:
+    """The hostname a server row is reported and looked up by (the same text ntpdata_each uses)."""
+    return str((server or {}).get("hostname") or "").strip() if isinstance(server, dict) else str(server or "").strip()
+
+
+def _check_servers(session, target: Target, servers: List[dict], keyed: Optional[Callable[[dict], bool]] = None):
+    """One verify try for several servers: (servers not verified yet, {hostname: chronyc text}).
+
+    Shared by the main verify and the kept-server check, so both apply the
+    same rule. One SSH call reads the sources lists once and asks ntpdata
+    about each server; each server is judged on its own text.
+    """
+    outputs = session.ntpdata_each(target, servers)
+    still = [s for s in servers
+             if not _server_verified(outputs.get(_server_name(s), ""), s, keyed(s) if keyed else None)]
+    # print(f"DEBUG ntp check: {len(servers)} server(s), not verified={[_server_name(x) for x in still]}")
+    return still, outputs
 
 
 def _already_set(client, target: Target, servers: list, overwrite: bool) -> bool:
@@ -559,24 +582,20 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         # appeared, so a second server that never answered still passed (and in
         # the other order a good box failed). Servers already verified are not
         # asked again; all re-checks reuse this box's pooled session.
-        pending = [s for s in servers if str((s or {}).get("hostname") or "").strip()]
+        pending = [s for s in servers if _server_name(s)]
         outputs: Dict[str, str] = {}
         while True:
             tries += 1
-            still = []
-            for server in pending:
-                try:
-                    out = session.ntpdata(target, [server])
-                except Exception as exc:
-                    raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
-                outputs[str(server.get("hostname"))] = out
-                if not _server_verified(out, server):
-                    still.append(server)
+            try:
+                still, now = _check_servers(session, target, pending)
+            except Exception as exc:
+                raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
+            outputs.update(now)
             pending = still
             last = not pending or time.monotonic() + interval > deadline
             if DEBUG:
                 for server in (servers if (tries == 1 or last) else []):
-                    out = outputs.get(str((server or {}).get("hostname")), "")
+                    out = outputs.get(_server_name(server), "")
                     print(f"      DEBUG ntpdata {target.label()} try {tries}: {out[:SSH_LOG_PREVIEW]!r}", file=sys.stderr)
                     _ntpdata_debug(target.label(), out, [server])
                 if not (tries == 1 or last):
@@ -591,8 +610,8 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         if pending:
             # The first server that did not verify decides the reason; all of them are named.
             server = pending[0]
-            name = str(server.get("hostname"))
-            others = [str(s.get("hostname")) for s in pending[1:]]
+            name = _server_name(server)
+            others = [_server_name(s) for s in pending[1:]]
             also = f" (also not verified: {', '.join(others)})" if others else ""
             out = outputs.get(name, "")
             preview = " | ".join(ln.strip() for ln in (out or "").splitlines() if ln.strip())[:SSH_LOG_PREVIEW]

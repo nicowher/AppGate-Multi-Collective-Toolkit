@@ -11,6 +11,7 @@ from typing import Iterable
 
 from config import SUMMARY_WIDTH
 from core.color import dim, fail, heading
+from core.typeahead import flush_typeahead
 from core.inventory import STATUS_FAILED, STATUS_OK, STATUS_PREVIEW, STATUS_UNCHANGED
 
 
@@ -22,13 +23,16 @@ _builtin_input = builtins.input
 
 
 def input(prompt: object = "") -> str:  # noqa: A001 - named input so main's Ctrl+C check sees a prompt frame
-    """input() that counts how long it waited, so DEBUG step times show the toolkit's own work.
+    """input() that drops typed-ahead keys first and counts how long it waited.
 
-    Installed as builtins.input when this module loads. The name stays "input"
-    because main._in_stdin_wait looks for that frame name to tell a Ctrl+C at a
-    prompt from one during work.
+    Keys pressed while a step ran would otherwise answer this prompt before the
+    operator sees it (see core.typeahead). The wait is counted so DEBUG step
+    times show the toolkit's own work. Installed as builtins.input when this
+    module loads. The name stays "input" because main._in_stdin_wait looks for
+    that frame name to tell a Ctrl+C at a prompt from one during work.
     """
     global _prompt_wait
+    flush_typeahead()
     started = time.monotonic()
     try:
         return _builtin_input(prompt)

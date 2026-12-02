@@ -25,7 +25,7 @@ import re
 import socket
 import sys
 import threading
-from getpass import getpass
+from core.typeahead import getpass  # clears typed-ahead keys before the hidden prompt
 from typing import Any, Callable, Dict, Optional, Sequence
 
 # Imported first for its side effect: vendor/site goes on sys.path (core/vendor.py).

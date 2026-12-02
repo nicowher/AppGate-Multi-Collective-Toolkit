@@ -1,4 +1,4 @@
-"""Third batch: menu 4 save, SSH drop mid-step, per-server NTP verify, walk at the user's level.
+"""Third batch: menu 4 save, SSH drop mid-step, per-server NTP verify, walk at the user's level, typed-ahead keys.
 
 Local only; nothing is contacted.
 """
@@ -138,6 +138,105 @@ class WalkLevelTests(unittest.TestCase):
         with mock.patch.object(v, "_validate_snmp_walk_one", lambda *a, **k: True):
             v.validate_snmp_walk("192.0.2.1", "SW", "a", "p", level="bogus")
         self.assertEqual(v._level, "priv")
+
+
+class PoolProbeTests(unittest.TestCase):
+    """A pooled session that cannot open a channel is replaced by a new login; the work runs once."""
+
+    def test_dead_pool_session_relogs(self) -> None:
+        import ssh.client as sc
+
+        dead = mock.MagicMock()
+        dead.get_transport.return_value.is_active.return_value = True
+        dead.get_transport.return_value.open_session.side_effect = EOFError()
+        fresh = mock.MagicMock()
+        calls = []
+        session = sc.SSHSession("cz", "pw")
+        with mock.patch.object(sc, "_pool_take", lambda key: dead), \
+                mock.patch.object(sc, "_POOL", {}), \
+                mock.patch.object(sc, "_pool_put", lambda key, c: False), \
+                mock.patch.object(sc.paramiko, "SSHClient", lambda: fresh), \
+                mock.patch.object(sc, "_negotiated_ssh", lambda t: ""), \
+                mock.patch.object(session, "_apply_host_key_policy", lambda c: None), \
+                mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+            result = session._with_ssh("192.0.2.1", lambda c: calls.append(c) or "ok")
+        self.assertEqual(result, "ok")
+        self.assertEqual(calls, [fresh])
+        fresh.connect.assert_called_once()
+        dead.close.assert_called()
+
+
+class NtpSharedCheckTests(unittest.TestCase):
+    """One sources read per try; every server judged on its own text."""
+
+    def test_sources_read_once(self) -> None:
+        from ssh import ntp as sntp
+
+        cmds = []
+        numeric = "^* 192.0.2.4   2 6 377 1 +1us[+1us] +/- 1ms\n^* 192.0.2.5   2 6 377 1 +1us[+1us] +/- 1ms\n"
+        named = "^* a.example   2 6 377 1 +1us[+1us] +/- 1ms\n^* b.example   2 6 377 1 +1us[+1us] +/- 1ms\n"
+
+        def _run(client, cmd, **kw):
+            cmds.append(cmd)
+            if cmd.endswith("-n sources"):
+                return numeric
+            if cmd.endswith("-N sources"):
+                return named
+            return "ntpdata " + cmd.split()[-1]
+
+        s = sntp.NtpSsh("cz", "pw")
+        with mock.patch.object(s, "_run", _run), \
+                mock.patch.object(s, "_with_ssh_endpoints", lambda host, fn, error="": fn(object())):
+            out = s.ntpdata_each("box", [{"hostname": "a.example"}, {"hostname": "b.example"}])
+        self.assertEqual(sum(c.endswith("sources") for c in cmds), 2)
+        self.assertIn("ntpdata 192.0.2.4", out["a.example"])
+        self.assertNotIn("ntpdata 192.0.2.5", out["a.example"])
+        self.assertIn("ntpdata 192.0.2.5", out["b.example"])
+
+
+class TypeAheadTests(unittest.TestCase):
+    """Keys typed during a step are dropped before a prompt on a console; piped input is kept."""
+
+    def test_piped_input_untouched(self) -> None:
+        from core import typeahead
+
+        piped = io.StringIO("y\n")
+        with mock.patch.object(typeahead.sys, "stdin", piped):
+            typeahead.flush_typeahead()
+        self.assertEqual(piped.read(), "y\n")
+
+    def test_console_keys_drained(self) -> None:
+        from core import typeahead
+
+        tty = mock.MagicMock()
+        tty.isatty.return_value = True
+        waiting = ["\r", "\r", "y"]
+        fake = mock.MagicMock()
+        fake.kbhit.side_effect = lambda: bool(waiting)
+        fake.getwch.side_effect = lambda: waiting.pop(0)
+        with mock.patch.object(typeahead.sys, "stdin", tty), \
+                mock.patch.object(typeahead.sys, "platform", "win32"), \
+                mock.patch.dict(sys.modules, {"msvcrt": fake}):
+            typeahead.flush_typeahead()
+        self.assertEqual(waiting, [])
+
+    def test_prompt_flushes_first(self) -> None:
+        from core import ui
+
+        order = []
+        with mock.patch.object(ui, "flush_typeahead", lambda: order.append("flush")), \
+                mock.patch.object(ui, "_builtin_input", lambda p="": order.append("ask") or "x"):
+            self.assertEqual(ui.input("? "), "x")
+        self.assertEqual(order, ["flush", "ask"])
+
+    def test_getpass_flushes_first(self) -> None:
+        from core import typeahead
+
+        order = []
+        with mock.patch.object(typeahead, "flush_typeahead", lambda: order.append("flush")), \
+                mock.patch.object(typeahead._getpass_mod, "getpass", lambda p="": order.append("ask") or "pw"):
+            self.assertEqual(typeahead.getpass("pw: "), "pw")
+        self.assertEqual(order, ["flush", "ask"])
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ import shlex
 from contextlib import contextmanager
 import socket
 import sys
-from getpass import getpass
+from core.typeahead import getpass  # clears typed-ahead keys before the hidden prompt
 
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
@@ -303,6 +303,9 @@ _ssh_progress_active = False
 _POOL: Optional[dict] = None
 _POOL_LOCK = threading.Lock()
 _POOL_KEEPALIVE_SEC = 15
+# Seconds to wait for a pooled session to open a test channel before it is
+# treated as dead and replaced by a new login.
+_POOL_PROBE_SEC = 5
 
 
 @contextmanager
@@ -344,7 +347,12 @@ def _pool_key(user: str, password: str, addr: str):
 
 
 def _pool_take(key):
-    """Check a live session out of the pool, or None. A dead one is closed and dropped."""
+    """Check a live session out of the pool, or None. A dead one is closed and dropped.
+
+    is_active() is paramiko's local view: a session the box or a firewall
+    dropped without a FIN still reads as active until a keepalive fails, so
+    the first channel open on a returned session can still fail.
+    """
     if key is None:
         return None
     with _POOL_LOCK:
@@ -361,6 +369,28 @@ def _pool_take(key):
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+def _channel_opens(client) -> bool:
+    """True when a pooled session can still open a channel. Nothing is run on the box.
+
+    _pool_take only sees paramiko's local state, so a session the box or a
+    firewall dropped silently passed and the step's first command failed.
+    That counted as a drop mid-step and failed the box, although nothing had
+    run. Opening and closing one channel first proves the session works.
+    """
+    transport = client.get_transport()
+    if transport is None or not transport.is_active():
+        return False
+    try:
+        channel = transport.open_session(timeout=_POOL_PROBE_SEC)
+    except (paramiko.SSHException, OSError, EOFError, TimeoutError):
+        return False
+    try:
+        channel.close()
+    except (paramiko.SSHException, OSError, EOFError):
+        pass
+    return True
 
 
 def _pool_put(key, client) -> bool:
@@ -498,6 +528,15 @@ class SSHSession:
         """
         key = None if (fresh or _POOL is None) else _pool_key(self.ssh_user, self.ssh_password, ip)
         client = _pool_take(key)
+        if client is not None and not _channel_opens(client):
+            # Dead before any command: a new login on this address is safe.
+            self._log(f"{self._tag(ip)} pooled session no longer answers; new login", noise=True)
+            # print(f"DEBUG ssh pool: probe failed for {ip}")
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 - the session is already gone
+                pass
+            client = None
         reused = client is not None
         keep = False
         # Set once fn runs: a connection error after that is a failed step on this

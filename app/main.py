@@ -23,6 +23,9 @@ IS_RELEASE = os.path.isfile(os.path.join(_APP_DIR, "vendor", "RELEASE"))
 
 from config import ACAS_MODES, DEBUG, MENU_CHOICE_ALIASES, NO_ANSWERS, YES_ANSWERS
 from core.utils import HaltError, OperatorStop
+# Loaded here so its input() (which drops typed-ahead keys) covers the main menu
+# and the Ctrl+C question too, not only prompts after a tool has been opened.
+import core.ui  # noqa: F401,E402
 
 # Exit code that asks the launcher to start the toolkit again (after menu S
 # saves config.py). The launchers check for this exact number, and only when

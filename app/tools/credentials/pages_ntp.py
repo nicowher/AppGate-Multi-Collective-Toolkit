@@ -1,6 +1,6 @@
 """Menu C's NTP servers level: list, add, edit and delete, each row checked with the tools' rules."""
 import sys
-from getpass import getpass
+from core.typeahead import getpass  # clears typed-ahead keys before the hidden prompt
 from typing import Any, Dict, Optional
 
 from config import NTP_SHA384_MIN_PEER

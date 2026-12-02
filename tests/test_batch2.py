@@ -102,7 +102,8 @@ class BackupLinesTests(unittest.TestCase):
                 "createUser SW SHA-512 -l 0xdeadbeef AES -l 0xfeed\nrocommunity s3cret 192.0.2.0/24\nsysLocation lab\n"}}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(reports, "_replaced_run_dir", tmp):
             reports.write_replaced_snapshot("snmp", "box", body, only=("snmpServer.snmpd.conf", "snmpServer.enabled"))
-            text = open(os.path.join(tmp, "snmp-box.json"), encoding="utf-8").read()
+            with open(os.path.join(tmp, "snmp-box.json"), encoding="utf-8") as fh:
+                text = fh.read()
         data = json.loads(text)
         lines = data["snmpServer"]["snmpd_conf_lines (keys and communities hidden)"]
         self.assertEqual(lines, ["createUser SW (keys hidden)", "rocommunity (community hidden)", "sysLocation lab"])
@@ -119,7 +120,8 @@ class MenuDPinTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wheels = os.path.join(tmp, "wheels")
             os.makedirs(wheels)
-            open(os.path.join(wheels, "evil-1.0-py3-none-any.whl"), "wb").write(b"x")
+            with open(os.path.join(wheels, "evil-1.0-py3-none-any.whl"), "wb") as fh:
+                fh.write(b"x")
             extracted = []
             with mock.patch.object(vendor, "VENDOR_WHEELS", wheels), \
                     mock.patch.object(vendor, "VENDOR_SITE", os.path.join(tmp, "site")), \

@@ -66,8 +66,8 @@ class NtpKeyLineTests(unittest.TestCase):
             def burst(self, t):
                 return "200 OK"
 
-            def ntpdata(self, t, servers):
-                return self.SYNCED
+            def ntpdata_each(self, t, servers):
+                return {s["hostname"]: self.SYNCED for s in servers}
 
         _FakeNtp.SYNCED = self.SYNCED.format(auth=auth)
         server = {"hostname": "192.0.2.99", "keyType": "SHA512", "keyNo": "99", "key": "k"} if keyed             else {"hostname": "192.0.2.99"}
@@ -164,8 +164,8 @@ class NtpVersionTests(unittest.TestCase):
             def burst(self, t):
                 return "200 OK"
 
-            def ntpdata(self, t, servers):
-                return NtpKeyLineTests.SYNCED.format(auth="Yes")
+            def ntpdata_each(self, t, servers):
+                return {s["hostname"]: NtpKeyLineTests.SYNCED.format(auth="Yes") for s in servers}
 
         cols = [{"index": "1", "ssh_username": "cz", "ssh_password": "x",
                  "ntp_servers": [{"hostname": "192.0.2.99", "keyType": "SHA512", "keyNo": "99", "key": "k"}]}]
@@ -236,14 +236,14 @@ class NtpNameAndKeptTests(unittest.TestCase):
                   {"hostname": "time.example.com"}, {"hostname": "ntp2.example.com"}]
         kept = nt._kept_servers(merged, [{"hostname": "TIME.example.com"}])
         self.assertEqual([k["hostname"] for k in kept], ["192.0.2.99", "ntp2.example.com"])
-        good = "Leap status     : Normal\nStratum         : 2\nAuthenticated   : Yes\n"
+        good = "Leap status     : Normal\nStratum         : 2\nAuthenticated   : Yes\nTotal valid RX  : 3\n"
 
         class Session:
             """192.0.2.99 answers and is authenticated; ntp2 never answers."""
 
-            def ntpdata(self, target, rows):
-                host = rows[0]["hostname"]
-                return f"{host}\n{good}" if host == "192.0.2.99" else f"{host}\nStratum         : 0\n"
+            def ntpdata_each(self, target, rows):
+                return {r["hostname"]: (f"{r['hostname']}\n{good}" if r["hostname"] == "192.0.2.99"
+                                        else f"{r['hostname']}\nStratum         : 0\n") for r in rows}
 
         box = _box(1, "a1", "ok")
         with mock.patch.object(nt.time, "sleep", lambda s: None):

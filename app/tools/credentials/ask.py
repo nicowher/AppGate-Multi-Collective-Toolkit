@@ -1,6 +1,6 @@
 """Menu C's prompts: one answer, hidden secrets typed twice, a pick from fixed choices, and Ctrl+C that cancels only a form."""
 import sys
-from getpass import getpass
+from core.typeahead import getpass  # clears typed-ahead keys before the hidden prompt
 from typing import Any, Dict, List, Optional
 
 from core.color import bad
