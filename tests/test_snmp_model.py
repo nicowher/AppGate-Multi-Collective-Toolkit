@@ -253,6 +253,15 @@ class EditorSnmpTests(unittest.TestCase):
         for secret in (GOOD_A, GOOD_P, "AnotherAuthPass-01"):
             self.assertNotIn(secret, text)
 
+    def test_review_added_user_without_view(self) -> None:
+        """No OIDs reads every MIB, and the review says so (not "0 OID(s)")."""
+        from tools import credentials_editor as ce
+
+        text = "\n".join(ce.describe_changes({}, {"snmp_users": [_user(), _user(name="Viewed", oids=["1.3.6.1.2.1.1"])]}))
+        self.assertIn("AGAdmin: added (ro priv, no view (reads every MIB)", text)
+        self.assertIn("Viewed: added (ro priv, 1 OID(s)", text)
+        self.assertNotIn("0 OID(s)", text)
+
     def test_user_form_checks_each_field(self) -> None:
         """Bad name, short passphrase and bad OID are asked again; outside the lab only ro/priv is offered."""
         import io

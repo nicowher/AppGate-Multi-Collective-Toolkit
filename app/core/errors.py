@@ -14,7 +14,7 @@ CODES: Dict[str, Tuple[str, str]] = {
     "E01": ("No collectives", "Add collectives[].fqdn (and agip) to credentials.json, or enter them when prompted."),
     "E02": ("Controller login failed", "Check API user/password, admin role, MFA exemption, and port 8443 /admin."),
     "E03": ("No appliances with SSH", "Activated boxes need a hostname or SSH IP; the API user needs Appliance View."),
-    "E04": ("Nothing left after appliance exclude", "Press Enter to keep all, or exclude fewer."),
+    "E04": ("Nothing left after appliance exclude", "Press Enter to keep all, or skip fewer."),
     "E05": ("No Controller left, or a duplicate FQDN", "Press Enter to keep all, or use a different FQDN."),
     "E06": ("Controller CA file missing, not a CA, or ACL too open", "Place the Controller CA in certs/ and restrict the file and folder."),
     "E07": ("No SSH address answered, or host key not accepted", "Check port 22 from this computer, SSHBRUTE on the box, and accept the key in a terminal."),

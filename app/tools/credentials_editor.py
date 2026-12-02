@@ -37,7 +37,7 @@ if _APP_DIR not in sys.path:
 from config import CREDENTIALS_BACKUP_KEEP, CREDENTIALS_FILENAME, DEBUG
 from core.color import bad, caution, dim, good  # noqa: E402
 from core.fileperm import FilePermError, require_private_file
-from core.overrides import has_global_slot, join_global, merge_by_key, split_global
+from core.overrides import ROW_KEYS, has_global_slot, join_global, merge_by_key, split_global, top_level_markers
 from core.utils import REPO_ROOT, clean_for_terminal, display_path, print_error, prompt_yes
 from tools.credentials.ask import _ask, _pick, ask_secret, ask_value
 from tools.credentials.document import (
@@ -280,15 +280,23 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
     GLOBAL_KEYS = ("g", "global")
 
     @staticmethod
-    def _own_rows(holder: Dict[str, Any], key: str) -> Tuple[List[Any], int]:
+    def _own_rows(holder: Dict[str, Any], key: str, collective: bool = True) -> Tuple[List[Any], int]:
         """The stored list with any "global" entry moved to the front (once), and the index of the first own row.
 
         Pages number, edit and delete only rows from that index on, so the
         "global" entry is never shown as a row or removed by a row number; G is
         the one way to add or remove it. The list is rewritten only when the
         entry was elsewhere or repeated, so opening a page is not a change.
+
+        On a Global page (collective False) "global" is invalid, so the list is
+        returned as it is: the entry shows as a numbered row that D deletes.
         """
         rows = holder.get(key)
+        if not collective:
+            if not isinstance(rows, list):
+                rows = []
+                holder[key] = rows
+            return rows, 0
         include, own = split_global(rows)
         want = join_global(include, own)
         if not isinstance(rows, list) or rows != want:
@@ -298,8 +306,17 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
 
     @staticmethod
     def _toggle_global(holder: Dict[str, Any], key: str) -> None:
-        """G on a collective's list page: add or remove the "global" entry, keeping the own rows."""
-        include, own = split_global(holder.get(key))
+        """G on a collective's list page: add or remove the "global" entry, keeping the own rows.
+
+        A stored value that is not a list (hand-edited) is refused, not
+        replaced: split_global reads it as empty, so G would drop it unseen.
+        """
+        current = holder.get(key)
+        if current is not None and not isinstance(current, list):
+            print(f"      This value is not a list ({type(current).__name__}); delete it first, then use G.",
+                  file=sys.stderr)
+            return
+        include, own = split_global(current)
         holder[key] = join_global(not include, own)
         print("      Global entries: " + ("included." if not include else "not included."))
 
@@ -311,13 +328,6 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
         if own_count:
             return "      Global entries: not included (G toggles). The rows below replace the global list."
         return "      Global entries: not included (G toggles). No rows here, so the global list is used."
-
-    # Match keys per list, the same ones the tools merge on (core.overrides.merge_by_key).
-    LIST_KEYS = {
-        "ntp_servers": lambda r: str(r.get("hostname") or "").lower() if isinstance(r, dict) else str(r).strip().lower(),
-        "snmp_users": lambda r: str(r.get("name") or "").lower() if isinstance(r, dict) else repr(r),
-        "snmp_extra_lines": lambda r: str(r).strip(),
-    }
 
     def _merged_list(self, col: Dict[str, Any], key: str) -> Tuple[List[Tuple[Any, str]], str]:
         """The list a tool would use for this collective, each row tagged "own" or "global", and the overall source.
@@ -332,7 +342,8 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
             return [(r, "own") for r in own], "own"
         if not include:
             return [(r, "global") for r in glob], "global"
-        merged = merge_by_key(glob, own, self.LIST_KEYS[key])
+        # The tools' own key per list (core.overrides.ROW_KEYS), so this view cannot drift from a run.
+        merged = merge_by_key(glob, own, ROW_KEYS[key])
         tagged = [(r, "own" if any(r is o for o in own) else "global") for r in merged]
         return tagged, "global + own" if own else "global"
 
@@ -364,6 +375,9 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
         for line in lines:
             # Indented tree: the line's own leading spaces show its level.
             print(f"    {_color_change(line)}")
+        for place in top_level_markers(self.doc):
+            # The tools refuse the file until this is gone (E21).
+            print(f"    {caution('WARNING')}: \"global\" in Global {place} makes the file invalid for the tools; delete it there.")
         for warning in self.snmp_warnings():
             print(caution(f"    WARNING {warning}: sysName and sysUpTime will not be readable as that user."))
 

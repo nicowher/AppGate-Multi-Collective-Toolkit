@@ -181,8 +181,11 @@ def _snmp_user_changes(before: Any, after: Any) -> List[str]:
         if a is None:
             row = b if isinstance(b, dict) else {}
             oids = row.get("oids") if isinstance(row.get("oids"), list) else []
+            # No OIDs means no view, so the user reads every MIB; "0 OID(s)"
+            # read as "reads nothing", the opposite. Same words as the users page.
+            view = f"{len(oids)} OID(s)" if oids else "no view (reads every MIB)"
             lines.append(f"{name}: added ({row.get('access') or 'ro'} {row.get('level') or 'priv'}, "
-                         f"{len(oids)} OID(s), passphrases {'set' if row.get('auth') and row.get('priv') else 'missing'})")
+                         f"{view}, passphrases {'set' if row.get('auth') and row.get('priv') else 'missing'})")
         elif b is None:
             lines.append(f"{name}: removed")
         elif a != b:

@@ -6,7 +6,7 @@ from config import ALLOW_SOURCES_SLOT_PARENT
 from core.color import bad
 from core.utils import clean_for_terminal, prompt_yes
 from core.checks import normalize_allow_source
-from core.overrides import has_global_slot, split_global
+from core.overrides import GLOBAL_ROW_TEXT, has_global_slot, is_marker, split_global
 from tools.credentials.ask import _ask, _cancellable, _pick
 from tools.credentials.rules import ALLOW_TYPES, _has_control, allow_slots
 
@@ -87,8 +87,12 @@ class AllowPages:
                     note = ("  (not a standard slot for this type)" if slot in ALLOW_SOURCES_SLOT_PARENT
                             else "  (unknown slot; menu 6 ignores it)")
                 include, own = split_global(rows)
-                plus = "global + " if include else ""
-                print(f"  {n:>2}) {clean_for_terminal(str(slot)):<8} {plus}{len(own)} row(s){note}")
+                if collective:
+                    plus, count = ("global + " if include else ""), len(own)
+                else:
+                    # Global: "global" is an (invalid) row here, counted like one.
+                    plus, count = "", len(rows) if isinstance(rows, list) else 0
+                print(f"  {n:>2}) {clean_for_terminal(str(slot)):<8} {plus}{count} row(s){note}")
             print("   B) Back")
             print(self.NAV_LINE)
             choice = _ask("Select a number, B, V, S or Q: ").lower()
@@ -111,7 +115,7 @@ class AllowPages:
             block = src.get(key)
             if isinstance(block, dict) and isinstance(block.get(slot), list):
                 # off: index of the first own row (the "global" entry, if any, is first).
-                rows, off = self._own_rows(block, slot)
+                rows, off = self._own_rows(block, slot, collective)
             else:
                 rows, off = [], 0
             own = rows[off:]
@@ -163,6 +167,9 @@ class AllowPages:
     @staticmethod
     def _allow_line(row: Any) -> str:
         """address/netmask on NIC (or Any); a row the tools would refuse says so."""
+        if is_marker(row):
+            # Only on a Global page: the tools refuse the file while it is there.
+            return GLOBAL_ROW_TEXT
         try:
             good = normalize_allow_source(row)
         except ValueError as exc:

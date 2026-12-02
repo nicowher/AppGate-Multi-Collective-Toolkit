@@ -8,7 +8,7 @@ from core.color import bad
 from core.utils import clean_for_terminal, cnsa_strict, prompt_yes
 from core.checks import is_valid_host
 from core.ntp_model import canonical_ntp_key_type, ntp_key_error
-from core.overrides import is_marker
+from core.overrides import GLOBAL_ROW_TEXT, is_marker
 from tools.credentials.ask import _ask, _cancellable, _pick
 from tools.credentials.rules import NTP_KEY_CHOICES, _has_control, _lab, field_hint
 
@@ -19,6 +19,9 @@ class NtpPages:
     @staticmethod
     def _ntp_line(row: Any) -> str:
         """One server for the list: hostname, key type and number; the key only as set/none."""
+        if is_marker(row):
+            # Only on a Global page: the tools refuse the file while it is there.
+            return GLOBAL_ROW_TEXT
         if isinstance(row, str):
             return clean_for_terminal(row)
         if not isinstance(row, dict):
@@ -33,7 +36,7 @@ class NtpPages:
         """List, add, edit and delete NTP servers for one bucket; on a collective, G adds or removes the global list."""
         while True:
             # off: index of the first own row (the "global" entry, if any, is first).
-            rows, off = self._own_rows(bucket, "ntp_servers")
+            rows, off = self._own_rows(bucket, "ntp_servers", collective)
             own = rows[off:]
             print(f"\n  {title} > NTP servers")
             if collective:

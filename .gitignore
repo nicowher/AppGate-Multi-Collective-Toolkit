@@ -16,3 +16,6 @@ AGENTS.md
 # Local editor and Kilo app settings, not part of the toolkit.
 .vscode/
 kilo.json
+
+# Hand-written user guide draft (kept local until it is finished)
+AppGate Multi-Collective Toolkit User Guide.docx

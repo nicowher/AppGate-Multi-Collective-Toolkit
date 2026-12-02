@@ -246,7 +246,7 @@ class RunFlowTests(unittest.TestCase):
         with mock.patch("builtins.input", _input), mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
             run.select_appliances({1: _Client()}, step="[2/3]")
         exclude_prompt, before = prompts[0]
-        self.assertIn("Exclude", exclude_prompt)
+        self.assertIn("Appliances", exclude_prompt)
         self.assertIn("Skipped for health", before)
 
     def test_q_cancels_exclude_prompts(self) -> None:
@@ -261,6 +261,57 @@ class RunFlowTests(unittest.TestCase):
                 prompts._exclude_collectives(cols)
             with self.assertRaises(SystemExit):
                 inventory.prompt_exclusions([_box(1, "a1", "pending"), _box(1, "a2", "pending")])
+
+
+class SelectionTests(unittest.TestCase):
+    """Enter = all, -N skips, +N runs only those; a sign carries until the next one."""
+
+    KEYS = [{"1", "a.example.com"}, {"2"}, {"3"}, {"4"}, {"5"}, {"6"}, {"7"}, {"8"}]
+
+    def _kept(self, raw):
+        from core.checks import select_rows
+
+        kept, unmatched, _only = select_rows(raw, self.KEYS)
+        self.assertEqual(unmatched, [])
+        return [i + 1 for i in kept]
+
+    def test_signs_carry_forward(self) -> None:
+        self.assertEqual(self._kept("+1-5,7,8,-2"), [1, 3, 4, 5, 7, 8])
+        self.assertEqual(self._kept("-1,3"), [2, 4, 5, 6, 7, 8])
+        self.assertEqual(self._kept("-1-3,+5"), [5])
+        self.assertEqual(self._kept("-a.example.com"), [2, 3, 4, 5, 6, 7, 8])
+
+    def test_bare_or_lone_sign_refused(self) -> None:
+        from core.checks import select_rows
+
+        for raw in ("1,3", "1-3", "+", "-, 2", ", ,", "-1-", "-" + "9" * 5000, "+1-9999999999"):
+            with self.assertRaises(ValueError):
+                select_rows(raw, self.KEYS)
+
+    def test_unmatched_part_reported(self) -> None:
+        from core.checks import select_rows
+
+        _kept, unmatched, _only = select_rows("+2,9", self.KEYS)
+        self.assertEqual(unmatched, ["+9"])
+
+    def test_prompts_ask_again_then_select(self) -> None:
+        """A bare list and an answer that keeps nothing are asked again; + then keeps only those."""
+        from core import inventory
+        from core import prompts
+
+        cols = [{"index": 1, "fqdn": "ctrl.example.com"}, {"index": 2, "fqdn": "ctrl2.example.com"}]
+        answers = iter(["1", "-1,2", "+2"])
+        out = io.StringIO()
+        with mock.patch("builtins.input", lambda *_: next(answers)), mock.patch("sys.stdout", out), \
+                mock.patch("sys.stderr", io.StringIO()):
+            kept = prompts._exclude_collectives(cols)
+        self.assertEqual([c["index"] for c in kept], [2])
+        self.assertIn("Running collective 2", out.getvalue())
+        boxes = [_box(1, "a1", "pending"), _box(1, "a2", "pending"), _box(2, "b1", "pending")]
+        answers = iter(["-2"])
+        with mock.patch("builtins.input", lambda *_: next(answers)), mock.patch("sys.stdout", io.StringIO()):
+            kept = inventory.prompt_exclusions(boxes)
+        self.assertEqual([t.appliance_id for t in kept], ["a1", "b1"])
 
 
 class MainMenuTests(unittest.TestCase):

@@ -32,7 +32,7 @@ from core.utils import (
     prompt_until_valid,
     prompt_yes,
 )
-from core.checks import expand_exclude_tokens, is_valid_host, normalize_allow_source
+from core.checks import SELECT_HELP, is_valid_host, select_rows
 
 CREDENTIALS_PATH = os.path.join(REPO_ROOT, CREDENTIALS_FILENAME)
 
@@ -129,25 +129,16 @@ def resolve_allowed_sources(col: dict, creds: dict) -> Dict[str, list]:
     listed twice), and a slot without it replaces only that slot. Without
     "global" anywhere the collective map replaces the global one, as before.
     """
-    from core.overrides import has_global_slot, overlay_allowed
+    from core.overrides import allow_row_key, has_global_slot, overlay_allowed
 
     local = col.get("allowed_sources")
     top = creds.get("allowed_sources")
     top = top if isinstance(top, dict) else {}
     if isinstance(local, dict) and local:
         if has_global_slot(local):
-            return overlay_allowed(top, local, _allow_row_key)
+            return overlay_allowed(top, local, allow_row_key)
         return local
     return top
-
-
-def _allow_row_key(row: Any) -> Any:
-    """Match key for an allowed-sources row (address, prefix, NIC as menu 6 compares them); a bad row keys on its text."""
-    try:
-        norm = normalize_allow_source(row)
-    except ValueError:
-        return repr(row)
-    return (norm["address"], norm["netmask"], norm.get("nic") or "")
 
 
 def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
@@ -336,10 +327,11 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
                 print(f"        {col['index']}) {col['fqdn']}{extra}")
             out = _exclude_collectives(out)
             if not out:
+                # Guard only: the prompt already refuses an answer that keeps nothing.
                 halt(
                     "E05",
                     "Nothing left after excluding collectives",
-                    "Press Enter to keep all Controllers, or exclude fewer numbers/FQDNs.",
+                    "Press Enter to keep all Controllers, or skip fewer numbers/FQDNs.",
                 )
             more_yes = prompt_yes(
                 "      Add another Controller besides those in the file? [y/N]: "
@@ -363,10 +355,12 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
 
 
 def _exclude_collectives(cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Same idea as appliance exclude: Enter keeps all. Tokens: index, range, FQDN/IP.
+    """Which collectives run: Enter keeps all, -1,3 skips, +2 runs only those (core.checks.select_rows).
 
-    A comma part that matches no collective is listed and the question is asked
-    again, so a typo cannot leave a Controller in the run unnoticed.
+    The same rules as the appliance prompt. A comma part that matches no
+    collective is listed and the question is asked again, so a typo cannot
+    leave a Controller in the run unnoticed; an answer that keeps none is
+    asked again too.
     """
     if len(cols) < 2:
         return cols
@@ -381,39 +375,35 @@ def _exclude_collectives(cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         keys.discard("")
         return keys
 
-    all_keys = set().union(*(_keys(c) for c in cols))
+    keys = [_keys(c) for c in cols]
+    print(f"      {SELECT_HELP} Numbers, ranges, FQDN or IP.")
     while True:
-        raw = input(
-            "      Exclude collectives (e.g. 1,3 or 1-3 or FQDN; Enter for all; Q cancels): "
-        ).strip()
+        raw = input("      Collectives (Enter for all; Q cancels): ").strip()
         if not raw:
             return cols
         if raw.lower() in ("q", "quit"):
             # Ctrl+C was the only way out; Q now cancels like the other prompts (nothing done yet).
             print("      Cancelled.")
             raise SystemExit(0)
-        # print(f"DEBUG collectives: exclude raw={raw!r}")
+        # print(f"DEBUG collectives: select raw={raw!r}")
         try:
-            tokens = expand_exclude_tokens(raw)
+            kept_idx, unmatched, only = select_rows(raw, keys)
         except ValueError as exc:
             print(f"      {exc}", file=sys.stderr)
             continue
-        if not tokens:
-            print("      Nothing to exclude was entered. Press Enter to keep all, or list collectives.", file=sys.stderr)
+        if unmatched:
+            print(f"      No collective matches: {', '.join(unmatched)}. Enter the list again.", file=sys.stderr)
             continue
-        unmatched = [
-            part.strip() for part in raw.split(",")
-            if part.strip() and not (expand_exclude_tokens(part) & all_keys)
-        ]
-        if not unmatched:
-            break
-        print(f"      No collective matches: {', '.join(unmatched)}. Enter the list again.", file=sys.stderr)
-    kept: List[Dict[str, Any]] = []
-    for col in cols:
-        if tokens & _keys(col):
+        if not kept_idx:
+            print("      That leaves no collective to run. Enter the list again.", file=sys.stderr)
+            continue
+        break
+    kept = [cols[i] for i in kept_idx]
+    for i, col in enumerate(cols):
+        if only and i in kept_idx:
+            print(f"      Running collective {col.get('index')} {col.get('fqdn')}", flush=True)
+        elif not only and i not in kept_idx:
             print(f"      Excluding collective {col.get('index')} {col.get('fqdn')}", flush=True)
-            continue
-        kept.append(col)
     return kept
 
 

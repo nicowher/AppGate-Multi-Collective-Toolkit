@@ -406,6 +406,19 @@ def load_credentials(path: str) -> Dict[str, Any]:
             f"credentials.json has values that are not text: {', '.join(wrong_type)}",
             'Write each one as a quoted string, for example "ssh_password": "...".',
         )
+    from core.overrides import top_level_markers  # lazy: keeps core.utils free of import cycles
+
+    misplaced = top_level_markers(out)
+    # print(f"DEBUG creds: top-level global entries={misplaced!r}")
+    if misplaced:
+        # "global" adds the global list to a collective's list; in the global
+        # list itself it means nothing, so the file is invalid, not guessed at.
+        halt(
+            "E21",
+            'credentials.json is invalid: "global" is in the top-level ' + ", ".join(misplaced),
+            '"global" is only allowed in a collective\'s list (collectives[]). Remove it from the top level, '
+            "by hand or in menu C (Global defaults, where it is listed as a row to delete).",
+        )
     return out
 
 

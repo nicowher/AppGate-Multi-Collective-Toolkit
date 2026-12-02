@@ -1,4 +1,4 @@
-"""Input rules shared by the tools: IP and host names, allowed-source rows, exclude tokens.
+"""Input rules shared by the tools: IP and host names, allowed-source rows, exclude tokens, +/- row selection.
 
 Split out of core/utils.py so the checks the load, the prompts and the PUTs
 share are in one small module.
@@ -6,7 +6,7 @@ share are in one small module.
 import ipaddress
 import re
 import unicodedata
-from typing import Any, Dict
+from typing import Any, Dict, List, Tuple
 
 from config import APPLIANCE_LIST_MAX
 
@@ -31,6 +31,14 @@ def expand_exclude_tokens(raw: str) -> set:
             continue
         if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cf" for ch in part):
             raise ValueError("Exclude token contains a control or format character.")
+        # A number past 9 digits is no row or collective number; refuse it here
+        # with a plain message (int() on thousands of digits raises Python's own).
+        # print(f"DEBUG exclude: long number in part of {len(part)} chars")
+        # Only a number or a number range; a name with digits (host12345678901) is a name.
+        sides = [side.strip() for side in part.split("-", 1)]
+        if all(side.isascii() and side.isdigit() for side in sides) and any(len(side.lstrip("0")) > 9 for side in sides):
+            shown = part if len(part) <= 20 else part[:20] + "..."
+            raise ValueError(f"{shown} is not a row number (too many digits).")
         if part.isascii() and part.isdigit():
             # Row and collective numbers compare as numbers, so 01 is row 1.
             tokens.add(str(int(part)))
@@ -57,6 +65,53 @@ def expand_exclude_tokens(raw: str) -> set:
         tokens.add(part)
     # print(f"DEBUG exclude: raw={raw!r} tokens={sorted(tokens)[:20]!r} n={len(tokens)}")
     return tokens
+
+
+SELECT_HELP = ("Enter runs all. -1,3 skips 1 and 3. +2,4 runs only 2 and 4. "
+               "A sign applies until the next one: +1-5,7,-3 runs 1, 2, 4, 5 and 7.")
+
+
+def select_rows(raw: str, row_keys: List[set]) -> Tuple[List[int], List[str], bool]:
+    """The rows an answer at a collective or appliance prompt keeps: (kept indexes, unmatched parts, only-mode).
+
+    Every comma part carries a sign: "-" skips, "+" runs only the rows it
+    names. A sign applies to the parts after it until the next sign, so
+    +1-5,7,-3 is 1-5 and 7, minus 3. The first part must have a sign: a bare
+    1,3 used to mean exclude, and guessing either way could run the wrong
+    boxes, so it is refused (ValueError) and asked again. With any "+" part
+    only those rows start in the set; otherwise every row does. "-" parts are
+    then removed. A part that matches no row is returned in unmatched so the
+    caller asks again instead of ignoring a typo.
+    """
+    sign = ""
+    include: set = set()
+    exclude: set = set()
+    unmatched: List[str] = []
+    only = False
+    all_keys = set().union(*row_keys) if row_keys else set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part[0] in "+-":
+            sign, part = part[0], part[1:].strip()
+            if not part:
+                raise ValueError(f"'{sign}' needs a number, range or name after it (for example {sign}2 or {sign}1-3).")
+        if not sign:
+            raise ValueError("Start with - to skip or + to run only those (for example -1,3 or +2).")
+        # print(f"DEBUG select: sign={sign!r} part={part!r}")
+        tokens = expand_exclude_tokens(part)
+        if sign == "+":
+            only = True
+        if not tokens & all_keys:
+            unmatched.append(sign + part)
+            continue
+        (include if sign == "+" else exclude).update(tokens)
+    if not sign:
+        # Only commas or spaces: not the same as Enter, so ask rather than run on every box.
+        raise ValueError("Nothing was entered. Press Enter for all, or list rows with - or +.")
+    kept =[i for i, keys in enumerate(row_keys) if (not only or keys & include) and not keys & exclude]
+    return kept, unmatched, only
 
 
 def normalize_allow_source(entry: Any) -> Dict[str, Any]:

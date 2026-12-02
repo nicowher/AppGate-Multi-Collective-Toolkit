@@ -8,7 +8,7 @@ from typing import Any, Dict, List
 
 from core.utils import halt
 from core.checks import is_valid_host
-from core.overrides import GLOBAL_MARKER, is_marker, merge_by_key, split_global
+from core.overrides import GLOBAL_MARKER, is_marker, merge_by_key, ntp_key, split_global
 
 
 def canonical_ntp_key_type(raw: Any) -> str:
@@ -157,6 +157,6 @@ def resolve_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
     if isinstance(local, list) and local:
         include, own = split_global(parse_ntp_servers(local))
         if include:
-            return merge_by_key(global_rows, own, lambda r: str(r.get("hostname") or "").lower())
+            return merge_by_key(global_rows, own, ntp_key)
         return own
     return global_rows

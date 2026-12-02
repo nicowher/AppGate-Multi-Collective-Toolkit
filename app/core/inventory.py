@@ -32,7 +32,7 @@ from config import (
     INVENTORY_ADDR_WIDTH,
     INVENTORY_NAME_WIDTH,
 )
-from core.checks import expand_exclude_tokens
+from core.checks import SELECT_HELP, select_rows
 
 # Working SSH address per appliance for this process only. Never written to disk:
 # a NIC that answered yesterday may be gone, and the next launch should search again.
@@ -564,54 +564,48 @@ def prompt_exclusions(targets: List[Target], after_table: Optional[Callable[[], 
         keys.discard("")
         return keys
 
-    row_keys = [(t, _row_keys(i, t)) for i, t in enumerate(targets, 1)]
-    all_keys = set().union(*(k for _t, k in row_keys)) if row_keys else set()
+    row_keys = [_row_keys(i, t) for i, t in enumerate(targets, 1)]
+    print(f"\n      {SELECT_HELP} Rows, ranges, or N.hostname.")
     while True:
-        raw = input(
-            "\n      Exclude (e.g. 1,3 or 1-10,12-20 or 1.hostname; Enter for all; Q cancels): "
-        ).strip()
-        # print(f"DEBUG exclude: raw={raw!r}")
+        raw = input("      Appliances (Enter for all; Q cancels): ").strip()
+        # print(f"DEBUG select: raw={raw!r}")
         if not raw:
             return list(targets)
         if raw.lower() in ("q", "quit"):
             # Same cancel as the other prompts; nothing has been changed yet. A box
-            # really named "q" is still excluded as "1.q".
+            # really named "q" is still chosen as "-1.q" or "+1.q".
             print("      Cancelled.")
             raise SystemExit(0)
         try:
-            tokens = expand_exclude_tokens(raw)
+            kept_idx, unmatched, only = select_rows(raw, row_keys)
         except ValueError as exc:
-            # print("DEBUG exclude: incomplete range")
+            # A part with no sign, a lone sign or a bad range: say why and ask again.
             print(f"      {exc}", file=sys.stderr)
-            continue
-        if not tokens:
-            # Only commas or spaces: not the same as Enter, so ask rather than run on every box.
-            print("      Nothing to exclude was entered. Press Enter to keep all, or list rows.", file=sys.stderr)
             continue
         # Each comma part must hit at least one row. A range counts if any number in
         # it does (1-100 on 4 rows still means rows 1-4). Otherwise a typo, a number
         # past the last row, or a shared hostname was silently ignored and the box
         # the operator meant to skip was changed.
-        unmatched = [
-            part.strip() for part in raw.split(",")
-            if part.strip() and not (expand_exclude_tokens(part) & all_keys)
-        ]
-        # print(f"DEBUG exclude: tokens={sorted(tokens)[:20]!r} unmatched={unmatched!r}")
-        if not unmatched:
-            break
-        shared = [u for u in unmatched if host_counts.get(u.lower(), 0) > 1]
-        print(f"      No appliance matches: {', '.join(_display(u) for u in unmatched)}", file=sys.stderr)
-        if shared:
-            print(
-                f"      {', '.join(_display(u) for u in shared)} is in more than one collective; "
-                "use N.hostname (for example 1.hostname).",
-                file=sys.stderr,
-            )
-        print("      Nothing was excluded. Enter the list again.", file=sys.stderr)
-    kept = []
-    for t, keys in row_keys:
-        if tokens & keys:
-            print(f"      Excluding {t.label()}", flush=True)
+        if unmatched:
+            names = [u[1:] for u in unmatched]
+            shared = [u for u in names if host_counts.get(u.lower(), 0) > 1]
+            print(f"      No appliance matches: {', '.join(_display(u) for u in unmatched)}", file=sys.stderr)
+            if shared:
+                print(
+                    f"      {', '.join(_display(u) for u in shared)} is in more than one collective; "
+                    "use N.hostname (for example -1.hostname).",
+                    file=sys.stderr,
+                )
+            print("      Nothing was selected. Enter the list again.", file=sys.stderr)
             continue
-        kept.append(t)
-    return kept
+        if not kept_idx:
+            print("      That leaves no appliance to run. Enter the list again.", file=sys.stderr)
+            continue
+        break
+    # print(f"DEBUG select: kept={len(kept_idx)} of {len(targets)} only={only}")
+    for i, t in enumerate(targets):
+        if only and i in kept_idx:
+            print(f"      Running {t.label()}", flush=True)
+        elif not only and i not in kept_idx:
+            print(f"      Excluding {t.label()}", flush=True)
+    return [targets[i] for i in kept_idx]

@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import config  # read at call time so LAB_MODE / CNSA_STRICT are current
 from core.color import bad, caution, dim
-from core.overrides import is_marker, split_global
+from core.overrides import GLOBAL_ROW_TEXT, is_marker, split_global
 from core.utils import clean_for_terminal, prompt_yes
 from tools.credentials.ask import _ask, _cancellable, _pick, ask_secret, ask_value
 from tools.credentials.rules import _lab, field_error, field_hint
@@ -27,6 +27,9 @@ class SnmpPages:
         """One user for the list: name, access, level, algorithms, OID count; passphrases only set/missing; a view without the system group flagged."""
         from core.snmp_model import SYSTEM_OID, canonical_auth, canonical_priv, oid_covers
 
+        if is_marker(row):
+            # Only on a Global page: the tools refuse the file while it is there.
+            return GLOBAL_ROW_TEXT
         if not isinstance(row, dict):
             return "(not a user row; delete it)"
         name = clean_for_terminal(str(row.get("name") or "(no name)"))
@@ -48,7 +51,7 @@ class SnmpPages:
         """
         while True:
             # off: index of the first own row (the "global" entry, if any, is first).
-            rows, off = self._own_rows(bucket, "snmp_users")
+            rows, off = self._own_rows(bucket, "snmp_users", collective)
             own = rows[off:]
             print(f"\n  {title} > SNMP users")
             if collective:
@@ -258,7 +261,7 @@ class SnmpPages:
 
         while True:
             # off: index of the first own row (the "global" entry, if any, is first).
-            rows, off = self._own_rows(bucket, "snmp_extra_lines")
+            rows, off = self._own_rows(bucket, "snmp_extra_lines", collective)
             own = rows[off:]
             print(f"\n  {title} > SNMP extra lines")
             if collective:
@@ -266,7 +269,7 @@ class SnmpPages:
             if not own:
                 print("      (none)")
             for n, line in enumerate(own, 1):
-                print(f"  {n:>2}) {clean_for_terminal(str(line))[:90]}")
+                print(f"  {n:>2}) {GLOBAL_ROW_TEXT if is_marker(line) else clean_for_terminal(str(line))[:90]}")
             print("   A) Add   E) Edit   D) Delete   " + ("G) Global on/off   " if collective else "") + "B) Back")
             print(self.NAV_LINE)
             keys = ["a", "e", "d", "b", "v", "s", "q"] + (list(self.GLOBAL_KEYS) if collective else [])

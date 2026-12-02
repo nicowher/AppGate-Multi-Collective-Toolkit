@@ -48,6 +48,11 @@ class MarkerTests(unittest.TestCase):
         out = ov.merge_by_key(["a", "b"], ["B", "c"], str.lower)
         self.assertEqual(out, ["a", "B", "c"])
 
+    def test_merge_keeps_every_own_row_for_a_key(self) -> None:
+        """Two own rows for one global key both stay, as without "global"."""
+        out = ov.merge_by_key(["a", "b"], ["A1", "A2", "c"], lambda r: r[0].lower())
+        self.assertEqual(out, ["A1", "A2", "b", "c"])
+
 
 class ResolverTests(unittest.TestCase):
     """What menus 1, 2, 5 and 6 get for a collective."""
@@ -70,6 +75,22 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual([u.name for u in cfg.users], ["A"])
         self.assertEqual(cfg.extra, ["sysServices 72"])
 
+    def test_broken_global_snmp_list_still_stops(self) -> None:
+        """A global value that is not a list is an error even when the collective uses "global"."""
+        with self.assertRaises(ValueError):
+            sm.resolve_snmp({"snmp_users": ["global", _user("C2only")]}, {"snmp_users": "bad"}, lab=False)
+
+    def test_resolver_and_menu_c_use_one_key(self) -> None:
+        """An extra line that differs only by spaces replaces the global one, in the run and in menu C's view."""
+        creds = {"snmp_extra_lines": ["sysServices 72"], "snmp_users": [_user("A")]}
+        col = {"fqdn": "ctrl.example.com", "snmp_extra_lines": ["global", "  sysServices 72  "]}
+        self.assertEqual(sm.resolve_snmp(col, creds, lab=False).extra, ["sysServices 72"])
+        with mock.patch.object(ce, "load_document", lambda path: (dict(creds, collectives=[col]), None)):
+            ed = ce.CredentialsEditor("unused.json")
+        rows, where = ed._merged_list(col, "snmp_extra_lines")
+        self.assertEqual([(r.strip(), tag) for r, tag in rows], [("sysServices 72", "own")])
+        self.assertIs(ov.ROW_KEYS["ntp_servers"], ov.ntp_key)
+
     def test_ntp_global_plus_own(self) -> None:
         creds = {"ntp_servers": ["ntp1.example.com", "ntp2.example.com"]}
         col = {"ntp_servers": ["global", "NTP2.example.com", "ntp3.example.com"]}
@@ -89,6 +110,34 @@ class ResolverTests(unittest.TestCase):
         creds = {"allowed_sources": {"all": {"ssh": [_row("192.0.2.0")]}}}
         col = {"allowed_sources": {"all": {"spa": [_row("198.51.100.0")]}}}
         self.assertEqual(resolve_allowed_sources(col, creds), col["allowed_sources"])
+
+
+class TopLevelMarkerTests(unittest.TestCase):
+    """"global" in a top-level list makes the file invalid for every tool (E21)."""
+
+    def test_places_found(self) -> None:
+        doc = {"snmp_users": ["global"], "ntp_servers": ["ntp1.example.com"],
+               "allowed_sources": {"all": {"ssh": ["global"], "spa": []}},
+               "collectives": [{"snmp_users": ["global"]}]}
+        self.assertEqual(ov.top_level_markers(doc), ["snmp_users", "allowed_sources all > ssh"])
+
+    def test_loader_stops_with_e21(self) -> None:
+        import json
+        import tempfile
+
+        from core import utils
+        from core.utils import HaltError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "credentials.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"ntp_servers": ["global", "ntp1.example.com"]}, fh)
+            err = io.StringIO()
+            with mock.patch.object(utils, "_require_private_credentials", lambda _p: None), \
+                    mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(HaltError):
+                    utils.load_credentials(path)
+            self.assertIn('"global" is in the top-level ntp_servers', err.getvalue())
 
 
 class EditorTests(unittest.TestCase):
@@ -116,6 +165,22 @@ class EditorTests(unittest.TestCase):
         self._run(lambda: ed.snmp_users_page(col, "Collective 1", collective=True), ["d", "1", "y", "b"])
         self.assertEqual(col["snmp_users"], ["global"])
         self.assertEqual(ed._snmp_count(col["snmp_users"]), 0)
+
+    def test_g_refuses_non_list_value(self) -> None:
+        col = {"fqdn": "ctrl.example.com", "snmp_users": "hand-edited"}
+        ed = self._editor({"collectives": [col]})
+        err = io.StringIO()
+        with mock.patch.object(ed, "_own_rows", lambda holder, key: ([], 0)), mock.patch("sys.stderr", err),                 mock.patch("sys.stdout", io.StringIO()):
+            ed._toggle_global(col, "snmp_users")
+        self.assertEqual(col["snmp_users"], "hand-edited")
+        self.assertIn("not a list", err.getvalue())
+
+    def test_global_page_lists_marker_as_row_to_delete(self) -> None:
+        doc = {"snmp_users": ["global", _user("A")]}
+        ed = self._editor(doc)
+        text = self._run(lambda: ed.snmp_users_page(doc, "Global"), ["d", "1", "y", "b"])
+        self.assertIn("only for a collective's list; delete it", text)
+        self.assertEqual([u["name"] for u in doc["snmp_users"]], ["A"])
 
     def test_global_page_has_no_toggle(self) -> None:
         doc = {"ntp_servers": []}

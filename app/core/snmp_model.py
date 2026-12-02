@@ -441,7 +441,7 @@ def resolve_snmp(col: dict, creds: dict, *, lab: Optional[bool] = None) -> SnmpC
     name replaces it), global extra lines plus its own. Without it, a
     collective list replaces the global one.
     """
-    from core.overrides import merge_by_key, split_global
+    from core.overrides import ROW_KEYS, merge_by_key, split_global
 
     errors = []
     cfg = SnmpConfig()
@@ -449,8 +449,7 @@ def resolve_snmp(col: dict, creds: dict, *, lab: Optional[bool] = None) -> SnmpC
         cfg.system = parse_system(_pick(col, creds, "snmp_system", {}))
     except ValueError as exc:
         errors.append(f"snmp_system: {exc}")
-    for attr, key, parser, row_key in (("users", "snmp_users", parse_users, lambda u: u.name.lower()),
-                                       ("extra", "snmp_extra_lines", parse_extra_lines, lambda line: line)):
+    for attr, key, parser in (("users", "snmp_users", parse_users), ("extra", "snmp_extra_lines", parse_extra_lines)):
         own_raw = (col or {}).get(key)
         include, own = split_global(own_raw)
         _g, global_rows = split_global((creds or {}).get(key))
@@ -458,7 +457,16 @@ def resolve_snmp(col: dict, creds: dict, *, lab: Optional[bool] = None) -> SnmpC
             if own_raw not in (None, "", [], {}) and not include:
                 value = parser(own_raw, lab=lab)
             elif include:
-                value = merge_by_key(parser(global_rows, lab=lab), parser(own, lab=lab), row_key)
+                # Each side is checked on its own first, so a bad global list (not a
+                # list at all, a duplicate name) stops with E21 here too; split_global
+                # would read a non-list as empty and the collective would silently run
+                # without the global entries. Then the raw rows are merged on the
+                # shared key (core.overrides.ROW_KEYS, the one menu C shows) and the
+                # merged list is checked once more.
+                global_raw = (creds or {}).get(key)
+                parser(global_rows if isinstance(global_raw, list) or global_raw is None else global_raw, lab=lab)
+                parser(own, lab=lab)
+                value = parser(merge_by_key(global_rows, own, ROW_KEYS[key]), lab=lab)
             else:
                 value = parser(global_rows if isinstance((creds or {}).get(key), list) else (creds or {}).get(key), lab=lab)
             setattr(cfg, attr, value)
