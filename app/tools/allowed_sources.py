@@ -110,6 +110,10 @@ def _normalize_source(entry: Any) -> Dict[str, Any]:
 def _source_key(entry: Dict[str, Any]) -> Tuple[str, int, str]:
     """Dedupe key: address, prefix length, nic (empty = Any). The same shape as the API mixin's key.
 
+    Why this is easy to misuse: it does not run the shared normalizer. A zone,
+    letter case, or unparsed address compares here and not on the PUT, so a
+    preview can call a row new that the PUT treats as already present, or the
+    reverse. Callers that need the PUT's key should use that normalizer.
     Prefix 0 stays 0 (0.0.0.0/0 and ::/0 are valid rows); "netmask or -1"
     used to turn it into -1, which only matched because both sides did it.
     """
@@ -701,8 +705,14 @@ def _preview(
     overwrite: bool,
     narrowing: Optional[Dict[str, List[str]]] = None,
     adds: Optional[Dict[str, Dict[str, List[Dict[str, Any]]]]] = None,
+    fresh: Optional[Dict[str, Dict[str, List[Dict[str, Any]]]]] = None,
 ) -> None:
     """Step 4 preview: build each box's plan once (into plans), then show it or "already set"; nothing sent.
+
+    fresh (both modes, when the slots were read): the planned rows each box
+    does not have yet, so the Replace confirm asks about a wide row only when
+    it is new. A box whose slots could not be read gets no entry, and the
+    confirm then asks about every wide row (fail closed).
 
     The plans are built after the banner, so their "excluded self" and bad-row
     lines print under step 4; the confirm and the live run reuse them.
@@ -720,6 +730,8 @@ def _preview(
         narrowing = {}
     if adds is None:
         adds = {}
+    if fresh is None:
+        fresh = {}
     mode = "replace" if overwrite else "add"
     for target in selected:
         key = _plan_key(target)
@@ -741,6 +753,11 @@ def _preview(
             open_now = [p for p in desired if p in slots and slots[p]["empty"]]
         if open_now:
             narrowing[key] = open_now
+        if slots is not None:
+            fresh[key] = {
+                p: [e for e in desired[p] if p not in slots or _source_key(e) not in slots[p]["keys"]]
+                for p in desired
+            }
         box_adds = None
         if slots is not None and not overwrite:
             # The rows each existing slot really gains (a slot the box lacks is not written).
@@ -880,6 +897,8 @@ def main() -> None:
     narrowing: Dict[str, List[str]] = {}
     # Add mode: the rows each box's slots really gain (filled by the preview).
     adds: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+    # Both modes: the planned rows not on each box yet (filled by the preview).
+    fresh: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 
     def _confirm(waiting) -> bool:
         """Menu 6's own confirm, then the wide-prefix question.
@@ -908,8 +927,15 @@ def main() -> None:
             if answer not in YES_ANSWERS:
                 return False
         # Ask about wide rows only where they are really being added: a /0
-        # already in a slot was listed again on every Add.
-        wide_from = mine if overwrite else {k: adds.get(k, v) for k, v in mine.items()}
+        # already in a slot was listed again on every Add, and on every Replace
+        # (a third question about rows already there teaches a reflex y).
+        if overwrite:
+            wide_from = {k: fresh.get(k, v) for k, v in mine.items()}
+            kept = [w for w in _wide_rows(mine) if w not in _wide_rows(wide_from)]
+            if kept:
+                print("\n      Wide rows already on the box (kept, not asked about): " + ", ".join(kept), file=sys.stderr)
+        else:
+            wide_from = {k: adds.get(k, v) for k, v in mine.items()}
         if not _confirm_wide_prefixes(wide_from):
             print("      Cancelled. Nothing was changed.")
             return False
@@ -918,7 +944,7 @@ def main() -> None:
     preview_then_apply(
         selected,
         preview=lambda: _preview(selected, clients, collectives, plans, overwrite=overwrite, narrowing=narrowing,
-                                 adds=adds),
+                                 adds=adds, fresh=fresh),
         apply=lambda go: _apply_live(go, clients, plans, overwrite=overwrite, narrowing=narrowing, adds=adds),
         report=lambda dry, at: _emit_report(collectives, selected, overwrite=overwrite, dry_run=dry, started_at=at),
         prompt="",

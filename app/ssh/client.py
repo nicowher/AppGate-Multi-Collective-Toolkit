@@ -284,15 +284,37 @@ def _host_resolves(host: str) -> bool:
     the admin IP) is tried, instead of stalling the address search on the main
     thread. An IP address resolves at once.
     """
+    return _resolved_addrs(host) is not None
+
+
+def _resolved_addrs(host: str) -> Optional[List[str]]:
+    """The IP addresses host stands for: [host] for an IP, the DNS answer for a name, None when it does not resolve.
+
+    The address walk uses it to skip an entry that reaches an IP already tried
+    in the same pass (an admin name and the admin IP are usually the same
+    box address), so one dead address is not timed out twice and SSHBRUTE
+    does not count a second connection. Same time limit as _host_resolves.
+    """
     # print(f"DEBUG dns: resolve {host!r}")
     name = (host or "").strip()
     if name.startswith("[") and name.endswith("]"):
         name = name[1:-1]
     if not name:
-        return False
+        return None
     if _addr_is_ip(name):
-        return True
-    return resolve_with_timeout(name, SSH_PORT, SSH_PRIME_TIMEOUT, socktype=socket.SOCK_STREAM) is not None
+        return [name.split("%", 1)[0].lower()]
+    answer = resolve_with_timeout(name, SSH_PORT, SSH_PRIME_TIMEOUT, socktype=socket.SOCK_STREAM)
+    if answer is None:
+        return None
+    out: List[str] = []
+    for info in answer:
+        try:
+            ip = str(info[4][0]).split("%", 1)[0].lower()
+        except (IndexError, TypeError):
+            continue
+        if ip not in out:
+            out.append(ip)
+    return out
 
 
 _ssh_progress_active = False
@@ -635,12 +657,17 @@ class SSHSession:
         return False
 
     def _verify_transport_host_key(self, client, ip: str, remote_key) -> None:
-        """Transport.connect skips SSHClient host-key checks — apply the same policy."""
+        """Transport.connect skips SSHClient host-key checks — apply the same policy.
+
+        Why a stored match returns here: this path does not repeat the CNSA size
+        check. That check runs when the address is first found. A later login
+        that skips that search must not treat a stored match as a new approval.
+        """
         known = client.get_host_keys()
         name = remote_key.get_name()
         entry = known.lookup(ip)
         stored = entry.get(name) if entry is not None else None
-        # print(f"DEBUG ssh: kbd-int hostkey ip={ip!r} name={name!r} known={stored is not None}")
+        # print(f"DEBUG ssh: kbd-int hostkey name={name!r} known={stored is not None} bits={getattr(remote_key, 'get_bits', lambda: 0)()}")
         if stored is not None:
             if stored != remote_key:
                 self._ssh_fail_kind = "hostkey"
@@ -746,9 +773,15 @@ class SSHSession:
             label = target.label() or label
         last = addrs[-1]
         auth_hit = ""
+        tried_ips: set = set()  # IPs already tried in this pass
         for i, addr in enumerate(addrs):
-            if not _host_resolves(addr):
+            ips = _resolved_addrs(addr)
+            if ips is None:
                 self._log(f"{self._tag(addr)} skip (no DNS)", noise=True)
+                continue
+            if ips and set(ips) <= tried_ips:
+                # print(f"DEBUG ssh_endpoints: {addr} -> {ips} already tried")
+                self._log(f"{self._tag(addr)} skip (same address as one already tried)", noise=True)
                 continue
 
             if i > 0 and not _login_allowed(addr, addrs[:i]):
@@ -756,6 +789,7 @@ class SSHSession:
                 continue
 
             last = addr
+            tried_ips.update(ips)
             # print(f"DEBUG ssh_endpoints: {self._tag(addr)} try {i + 1}/{len(addrs)}")
             result = self._with_ssh(addr, fn, fresh=fresh)
             if result is False:

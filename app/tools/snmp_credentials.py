@@ -119,6 +119,23 @@ def _fail(target: Target, message: str, code: str = "E09") -> None:
     fail_box(target, human, message, ssh_failure_code(message) or code)
 
 
+# Kept free of "walk", which _fail would swap for the generic walk-failure text.
+UNVERIFIED_TEXT = "not verified: the run was stopped before each user was tested; run menu 2 on this box"
+
+
+def _fail_unverified(targets: List[Target]) -> None:
+    """After a stop: fail each pushed box (OK) whose users were never tested (walk_ok None).
+
+    Without this the table, the counts and the report showed such a box as OK
+    although nothing proved its new SNMP users work. A box the walk already
+    judged keeps its result; a box never pushed stays "not reached".
+    """
+    for target in targets:
+        if target.status == STATUS_OK and target.walk_ok is None:
+            # print(f"DEBUG snmp: {target.label()} stopped before its users were tested")
+            _fail(target, UNVERIFIED_TEXT, code="E26")
+
+
 def _snmp(col: dict) -> SnmpConfig:
     """The collective's SNMP configuration, loaded and checked by prepare_collectives (need_snmp=True)."""
     return snmp_config(col)
@@ -259,11 +276,16 @@ def main() -> None:
 
             A confirmed Ctrl+C (OperatorStop) still prints the table: the boxes
             already started finished, and this table is menu 1's only closing
-            summary (it runs preview_then_apply with summary=False).
+            summary (it runs preview_then_apply with summary=False). On a live
+            run, a box the push left OK but whose users were never tested is
+            failed first, so a stop before step 8 cannot read as a working box.
             """
+            run_set = targets if targets is not None else selected
             try:
-                _run_phases_3_to_8(dry_run=dry, **dict(phase_args, selected=targets if targets is not None else selected))
+                _run_phases_3_to_8(dry_run=dry, **dict(phase_args, selected=run_set))
             except OperatorStop:
+                if not dry and not SKIP_CREDENTIAL_WALK:
+                    _fail_unverified(run_set)
                 # print("DEBUG snmp: operator stop, printing the table for what finished")
                 _print_summary(selected, collectives, dry_run=dry)
                 raise

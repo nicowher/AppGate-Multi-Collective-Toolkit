@@ -110,7 +110,10 @@ def run_target_batch(
     including at a later box's host-key prompt, or an error while settling a
     box), queued boxes are cancelled, the boxes already being worked on are
     named and finish before this returns, and their failures still go to
-    on_fail, so the report shows what was really changed.
+    on_fail, so the report shows what was really changed. If a second Ctrl+C
+    ends that wait, a box still running is failed as "state unknown" (E26) and
+    left for the menu to wait on (take_background); a queued box that an
+    earlier step already changed is failed as not reached by this step.
 
     Each worker's console output is held per box and printed as one block when
     that box finishes (main thread), so parallel boxes do not interleave; the
@@ -194,6 +197,7 @@ def run_target_batch(
                 for fut, target in futures.items():
                     if fut in handled or fut.cancelled() or not fut.done():
                         continue
+                    handled.add(fut)
                     exc = fut.exception()
                     if exc is not None:
                         on_fail(target, exc)
@@ -209,3 +213,61 @@ def run_target_batch(
                 _flush_box(list(buf), out_w, err_w)
             if install:
                 sys.stdout, sys.stderr = real_out, real_err
+            if not finished:
+                _mark_unfinished(futures, handled, on_fail)
+
+
+# Reasons for boxes a stopped batch did not finish. Kept free of the words the
+# tools' failure wording looks for ("walk", "auth", "chronyc"), so they print as written.
+STILL_RUNNING_TEXT = (
+    "stopped while this box was still being changed; its state is unknown. Check it before the next run"
+)
+NOT_REACHED_TEXT = "stopped before this step reached this box; earlier steps already changed it"
+# Error code for a box the operator's stop left unfinished (README error table).
+STOPPED_CODE = "E26"
+
+# Boxes whose worker was still running when a stopped batch returned (a second
+# Ctrl+C ended the wait). The menu waits for them before it is shown again.
+_BACKGROUND: list = []
+_BACKGROUND_LOCK = threading.Lock()
+
+
+def _mark_unfinished(futures: Dict[Any, Any], handled: set, on_fail: Callable) -> None:
+    """After a batch ended early: no box may keep a status its unfinished work does not support.
+
+    Before, a box still running when a second Ctrl+C ended the wait kept the
+    OK of its last finished step, so the table, the counts and the report said
+    OK while the box was mid-change. A box still running is failed as
+    "state unknown" and remembered so the menu can wait for it. A box this step
+    never started is failed only if an earlier step already changed it (status
+    OK); a box nothing changed stays "not reached". A box that finished with an
+    error the wait did not record gets on_fail like any other failure.
+    """
+    from core.inventory import STATUS_OK
+    from core.run import fail_box
+
+    for fut, target in futures.items():
+        if fut in handled:
+            continue
+        has_status = hasattr(target, "status")
+        if not fut.done():
+            with _BACKGROUND_LOCK:
+                _BACKGROUND.append((target, fut))
+            if has_status:
+                fail_box(target, STILL_RUNNING_TEXT, STILL_RUNNING_TEXT, STOPPED_CODE)
+            # print(f"DEBUG batch: {getattr(target, 'label', lambda: target)()} still running after the stop")
+        elif fut.cancelled():
+            if has_status and target.status == STATUS_OK:
+                fail_box(target, NOT_REACHED_TEXT, NOT_REACHED_TEXT, STOPPED_CODE)
+        else:
+            exc = fut.exception()
+            if exc is not None:
+                on_fail(target, exc)
+
+
+def take_background() -> list:
+    """The (box, future) pairs a stopped batch left running, and forget them. The menu waits on these."""
+    with _BACKGROUND_LOCK:
+        items = [(t, f) for t, f in _BACKGROUND if not f.done()]
+        _BACKGROUND.clear()
+    return items

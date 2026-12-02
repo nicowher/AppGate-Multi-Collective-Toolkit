@@ -94,12 +94,31 @@ def _parse_bool(raw: str, current: bool) -> bool:
     raise ValueError("Enter y/n, true/false, or 1/0")
 
 
+def _int_range_hint(name: str) -> str:
+    """The allowed range for a number setting, as _parse_int checks it, for the "Enter a whole number" message."""
+    if "CONCURRENCY" in name:
+        return " (1-8)"
+    if name == "SSH_PORT":
+        return " (1-65535)"
+    if "TIMEOUT" in name or name.endswith("_WAIT"):
+        return " (1-600)"
+    if "ATTEMPTS" in name or "RETRIES" in name:
+        return " (1-10)"
+    if "DELAY" in name:
+        return " (0-300)"
+    return " (0 or more)"
+
+
 def _parse_int(raw: str, current: int, name: str = "") -> int:
     """Enter keeps the current value. Ranges stop a value that would hang or break a run, such as a 0 timeout or a huge concurrency."""
     s = raw.strip()
     if not s:
         return current
-    n = int(s, 10)
+    try:
+        n = int(s, 10)
+    except ValueError:
+        # Python's own text ("invalid literal for int()...") meant nothing to an operator.
+        raise ValueError("Enter a whole number" + _int_range_hint(name)) from None
     if n < 0:
         raise ValueError("Must be >= 0")
     if "CONCURRENCY" in name:

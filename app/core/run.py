@@ -110,7 +110,8 @@ def fail_box(target: Target, human: str, message: str, code: str = "") -> None:
 
     record_failure(target, human, message, code)
     print_result(target, human, ok=False)
-    if getattr(_config, "DEBUG", False):
+    # Skipped when the detail is the Failed line's own text: it only repeated it.
+    if getattr(_config, "DEBUG", False) and (message or "").strip() != (human or "").strip():
         print(f"      Details: {target.code} {message}".rstrip(), file=sys.stderr)
 
 

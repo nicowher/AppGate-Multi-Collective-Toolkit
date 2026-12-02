@@ -31,9 +31,11 @@ from config import (
     NTP_VERSION_MIN_PEER,
     NTP_KEY_LINE_VERSION,
     NTP_VERIFY_DELAY,
+    NTP_NO_SOURCE_TRIES,
     NTP_VERIFY_INTERVAL,
     NTP_VERIFY_TIMEOUT,
     WRITE_RUN_REPORT,
+    YES_ANSWERS,
     warn_insecure_transport,
 )
 from core.color import caution
@@ -49,6 +51,7 @@ from core.prompts import (
 )
 from core.utils import (
     cnsa_strict,
+    confirm_typed_yes,
     run_tool,
     halt,
     load_credentials,
@@ -90,7 +93,7 @@ def _fail(target: Target, message: str, code: str = "E11") -> None:
         # chrony lists the server but it never answered: point at the network path, not the setting.
         human = "NTP is set and chrony has the server, but it got no reply. Check UDP 123 from this box to the NTP server."
     elif "chronyc" in low:
-        human = "NTP is set, but this box is not using the new server yet. Wait and retry, or check chrony on the appliance."
+        human = "NTP is set, but this box is not in sync with the server yet. Wait and retry, or check chrony on the appliance."
     else:
         human = message
     fail_box(target, human, message, ssh_failure_code(message) or code)
@@ -100,15 +103,18 @@ def _prompt_merge_mode(clients: ClientMap, selected: List[Target]) -> bool:
     """True = replace entire ntp list. False = add/update by hostname."""
     sample = selected[0]
     client = clients.get(int(sample.collective))
-    current: List[str] = []
+    current: List[dict] = []
     if client is not None:
         try:
-            current = client.peek_ntp(sample.appliance_id)
+            current = client.peek_ntp_state(sample.appliance_id)
         except Exception as exc:
             print(f"      Could not read current NTP: {exc}", file=sys.stderr)
+    # Key type and number shown per server (never the key, which the GET does
+    # not return), so the operator sees what is keyed before choosing a mode.
+    shown = [r["hostname"] + (f" ({_key_label(r['keyType'], r['keyNo'])})" if _row_keyed(r) else "") for r in current]
     return prompt_add_or_replace(
         f"Current NTP on {sample.label()}: "
-        + (", ".join(current) if current else "(none / not in GET)"),
+        + (", ".join(shown) if shown else "(none / not in GET)"),
         add_line="Add (update key if hostname matches, else append)",
         replace_line="Overwrite (replace the whole NTP list with credentials.json)",
     )
@@ -177,6 +183,17 @@ def _has_key_line(conf_lines: str, host: str, key_no: str) -> bool:
 # credentials.json), keyed by collective and appliance id. Filled by step 3,
 # read by step 4. Cleared at the start of each live step 3.
 _KEPT_SERVERS: Dict[Tuple[int, str], List[dict]] = {}
+
+# Boxes whose step 4 check passed in this live run, keyed like _KEPT_SERVERS.
+# A stop uses it to tell a verified box from one the push left OK but never
+# checked. Cleared at the start of each live run (_apply).
+_VERIFIED: set = set()
+# Preview result: hostnames that would lose their NTP key, per box (keyed like
+# _KEPT_SERVERS). The confirm asks for a typed YES when any box is listed.
+# Cleared at the start of each preview.
+_KEY_DROPS: Dict[Tuple[int, str], List[str]] = {}
+# Kept free of the words _fail maps to chrony or HTTP wording, so it prints as written.
+UNVERIFIED_TEXT = "not verified: the run was stopped before the NTP check on this box; run menu 5 again"
 
 
 def _kept_servers(merged: list, servers: list) -> List[dict]:
@@ -326,6 +343,15 @@ def _server_name(server: Any) -> str:
     return str((server or {}).get("hostname") or "").strip() if isinstance(server, dict) else str(server or "").strip()
 
 
+def _no_such_source(output: str) -> bool:
+    """True when chronyc answered "503 No such source" for this server: chrony has no source for it at all.
+
+    Different from "not in sync yet" (a source with Reach 0): no wait fixes a
+    missing source, so the verify stops asking about it.
+    """
+    return "no such source" in (output or "").lower()
+
+
 def _check_servers(session, target: Target, servers: List[dict], keyed: Optional[Callable[[dict], bool]] = None):
     """One verify try for several servers: (servers not verified yet, {hostname: chronyc text}).
 
@@ -340,30 +366,15 @@ def _check_servers(session, target: Target, servers: List[dict], keyed: Optional
     return still, outputs
 
 
-def _already_set(client, target: Target, servers: list, overwrite: bool) -> bool:
-    """True when Add would change nothing on this box (same hostnames, key type, key number, key present).
-
-    Overwrite always counts as a change: the peek shows hostnames and key
-    metadata only, so a new key value with the same metadata would be missed.
-    A failed peek counts as a change, so the box is previewed rather than skipped.
-    keyType is compared in its canonical spelling (SHA512, as the Controller
-    stores it), so "sha-512" or "SHA2" in credentials.json still matches.
-    """
-    # print(f"DEBUG ntp: already-set compare for {target.label()} overwrite={overwrite}")
-    if overwrite or client is None:
-        return False
-    try:
-        current_rows = client.peek_ntp_state(target.appliance_id)
-    except Exception:
-        return False
-    by_host = {r["hostname"]: r for r in current_rows}
-    desired_rows = []
+def _desired_rows(servers: list) -> List[dict]:
+    """credentials.json servers in the peek_ntp_state shape (hostname lowercased, canonical keyType, keyNo as text)."""
+    rows = []
     for s in servers:
         host = str(s.get("hostname") or "").strip().lower()
         if not host:
             continue
         key_no = s.get("keyNo")
-        desired_rows.append(
+        rows.append(
             {
                 "hostname": host,
                 "keyType": canonical_ntp_key_type(s.get("keyType")),
@@ -371,6 +382,74 @@ def _already_set(client, target: Target, servers: list, overwrite: bool) -> bool
                 "has_key": bool(s.get("key")),
             }
         )
+    return rows
+
+
+def _row_keyed(row: dict) -> bool:
+    """A server uses a key. The Controller's GET leaves the key out, so the key type or number is the sign."""
+    return bool(row.get("keyType") or row.get("keyNo") or row.get("has_key"))
+
+
+def _key_label(key_type: str, key_no: str) -> str:
+    """Key slot for messages, for example "SHA256 #99". The key itself is never shown."""
+    kt = canonical_ntp_key_type(key_type) or "key"
+    return f"{kt} #{key_no}" if key_no else kt
+
+
+def _ntp_changes(current: List[dict], servers: list, overwrite: bool) -> Tuple[List[str], List[str]]:
+    """What the PUT does to one box's servers: (lines for the preview, hostnames that lose their key).
+
+    Before, the preview said only "overwrite a, b": a server Overwrite drops,
+    and a keyed server turned into one with no key, were not shown, and the old
+    key cannot be read back to restore it. Add drops a key too when
+    credentials.json lists a keyed host by name only (the API merge removes
+    the old key fields). Mirrors update_ntp_servers: Overwrite keeps only the
+    listed servers in their order; Add updates matching hosts and appends the rest.
+    """
+    desired = _desired_rows(servers)
+    by_host = {r["hostname"]: r for r in current}
+    wanted = {r["hostname"] for r in desired}
+    lines: List[str] = []
+    drops: List[str] = []
+    if overwrite:
+        for row in current:
+            if row["hostname"] not in wanted:
+                had = f" (had key {_key_label(row['keyType'], row['keyNo'])})" if _row_keyed(row) else ""
+                lines.append(f"remove {row['hostname']}{had}")
+    for row in desired:
+        old = by_host.get(row["hostname"])
+        new_label = _key_label(row["keyType"], row["keyNo"]) if _row_keyed(row) else "none"
+        if old is None:
+            lines.append(f"add {row['hostname']}" + (f" (key {new_label})" if new_label != "none" else ""))
+            continue
+        old_label = _key_label(old["keyType"], old["keyNo"]) if _row_keyed(old) else "none"
+        if old_label != new_label:
+            lines.append(f"{row['hostname']}: key {old_label} -> {new_label}")
+            if new_label == "none":
+                drops.append(row["hostname"])
+    if overwrite:
+        order = [r["hostname"] for r in desired]
+        if [r["hostname"] for r in current if r["hostname"] in wanted] != [h for h in order if h in by_host] or lines:
+            lines.append("order after: " + (", ".join(order) or "(none)"))
+        if not lines:
+            lines.append("same servers and key slots; the key values are sent again")
+    # print(f"DEBUG ntp: changes={lines} key_drops={drops}")
+    return lines, drops
+
+
+def _already_set(current_rows: Optional[List[dict]], servers: list, overwrite: bool) -> bool:
+    """True when Add would change nothing on this box (same hostnames, key type, key number, key present).
+
+    Overwrite always counts as a change: the peek shows hostnames and key
+    metadata only, so a new key value with the same metadata would be missed.
+    A failed peek (None) counts as a change, so the box is previewed rather
+    than skipped. keyType is compared in its canonical spelling (SHA512, as the
+    Controller stores it), so "sha-512" or "SHA2" in credentials.json still matches.
+    """
+    if overwrite or current_rows is None:
+        return False
+    by_host = {r["hostname"]: r for r in current_rows}
+    desired_rows = _desired_rows(servers)
     return bool(desired_rows) and all(by_host.get(r["hostname"]) == r for r in desired_rows)
 
 
@@ -413,15 +492,32 @@ def _preview(selected: List[Target], clients: ClientMap, collectives: list, *, o
     mode = "overwrite" if overwrite else "add/update"
     step_banner("[3/4]", f"Set NTP servers via the Controller API ({mode})", boxes(len(selected)))
     changing = []
+    _KEY_DROPS.clear()
     for target in selected:
         servers = collective_for_target(target, collectives).get("ntp_servers") or []
-        if _already_set(clients.get(int(target.collective)), target, servers, overwrite):
+        client = clients.get(int(target.collective))
+        current: Optional[List[dict]] = None
+        if client is not None:
+            try:
+                current = client.peek_ntp_state(target.appliance_id)
+            except Exception as exc:
+                # print(f"DEBUG ntp: preview peek failed for {target.label()}: {type(exc).__name__}")
+                current = None
+        if _already_set(current, servers, overwrite):
             target.status = STATUS_UNCHANGED
             print_result(target, "already set")
             continue
         target.status = STATUS_PREVIEW
         changing.append(target)
         print_result(target, f"{mode} {_host_list(servers)}", word="Plan")
+        if current is None:
+            print("              could not read this box's current NTP list; removals and key changes are not shown")
+            continue
+        lines, drops = _ntp_changes(current, servers, overwrite)
+        for line in lines:
+            print(f"              {line}")
+        if drops:
+            _KEY_DROPS[(int(target.collective), target.appliance_id)] = drops
     _warn_below_cnsa(collectives)
     if not changing:
         print("\n      No NTP changes to apply.")
@@ -584,6 +680,8 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         # asked again; all re-checks reuse this box's pooled session.
         pending = [s for s in servers if _server_name(s)]
         outputs: Dict[str, str] = {}
+        # Tries in a row on which chrony said it has no such source, per server.
+        no_source: Dict[str, int] = {}
         while True:
             tries += 1
             try:
@@ -592,7 +690,15 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
                 raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
             outputs.update(now)
             pending = still
-            last = not pending or time.monotonic() + interval > deadline
+            for server in pending:
+                name = _server_name(server)
+                no_source[name] = no_source.get(name, 0) + 1 if _no_such_source(outputs.get(name, "")) else 0
+            # Waiting cannot help a server chrony does not have at all. Two tries
+            # in a row, not one: right after the restart chrony may still be
+            # resolving a name. Before, this retried until NTP_VERIFY_TIMEOUT
+            # and then said "not using the new server yet. Wait and retry".
+            gone = [s for s in pending if no_source.get(_server_name(s), 0) >= NTP_NO_SOURCE_TRIES]
+            last = not pending or bool(gone) or time.monotonic() + interval > deadline
             if DEBUG:
                 for server in (servers if (tries == 1 or last) else []):
                     out = outputs.get(_server_name(server), "")
@@ -607,6 +713,16 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
                 break
             time.sleep(interval)
         waited = int(round(time.monotonic() - started))
+        absent = [s for s in pending if _no_such_source(outputs.get(_server_name(s), ""))]
+        if absent:
+            names = ", ".join(_server_name(s) for s in absent)
+            others = [_server_name(s) for s in pending if s not in absent]
+            also = f" (also not verified: {', '.join(others)})" if others else ""
+            # print(f"DEBUG ntp {target.label()}: no chrony source for {names} after {tries} tries")
+            _fail(target, f"chrony on the box has no source for {names} after the pull and restart ({waited} s): "
+                          "the pulled configuration did not add it. Check the appliance's NTP settings and the "
+                          f"NTP customization; waiting will not help{also}", code="E17")
+            return
         if pending:
             # The first server that did not verify decides the reason; all of them are named.
             server = pending[0]
@@ -650,6 +766,7 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         # the Controller's GET does not return the key, so usually nothing is removed.
         what = "authenticated with the key" if keyed else "in sync"
         print_result(target, f"NTP applied and verified ({what})" + ("; key removed from the appliance document" if removed else ""))
+        _VERIFIED.add((int(target.collective), target.appliance_id))
         kept = _KEPT_SERVERS.get((int(target.collective), target.appliance_id)) or []
         if kept:
             silent = _kept_not_answering(session, target, kept, deadline, interval)
@@ -673,12 +790,31 @@ def _apply(
     overwrite: bool,
     dry_run: bool,
 ) -> None:
-    """Steps 3 and 4: the preview, or the live push then restart and verify."""
+    """Steps 3 and 4: the preview, or the live push then restart and verify.
+
+    A stop (Ctrl+C) during the live run fails every pushed box that was not
+    verified yet, then lets the stop reach preview_then_apply's summary.
+    """
     if dry_run:
         _preview(selected, clients, collectives, overwrite=overwrite)
         return
-    live = _push_live(selected, clients, collectives, overwrite=overwrite)
-    _restart_and_verify(live, clients, collectives)
+    _VERIFIED.clear()
+    try:
+        live = _push_live(selected, clients, collectives, overwrite=overwrite)
+        _restart_and_verify(live, clients, collectives)
+    except KeyboardInterrupt:
+        # A stop between the push and the check left boxes OK that nothing
+        # verified; fail them so the table and the report do not say OK.
+        _fail_unverified(selected)
+        raise
+
+
+def _fail_unverified(selected: List[Target]) -> None:
+    """After a stop: fail each pushed box (OK) whose step 4 check never passed in this run."""
+    for target in selected:
+        if target.status == STATUS_OK and (int(target.collective), target.appliance_id) not in _VERIFIED:
+            # print(f"DEBUG ntp: {target.label()} stopped before its NTP check")
+            _fail(target, UNVERIFIED_TEXT, code="E26")
 
 
 def _emit_report(
@@ -719,6 +855,29 @@ def _emit_report(
     write_json_report("ntp", report)
 
 
+def _confirm(waiting: List[Target]) -> bool:
+    """The apply question: y/N, then a typed YES when the change removes NTP authentication from a server.
+
+    The old key cannot be read back from the Controller, so a key dropped by
+    mistake cannot be restored from the toolkit. That is why one y is not
+    enough there, with or without CNSA_STRICT. N, Q or Enter cancels.
+    """
+    answer = input(f"\n      Apply NTP to {boxes(len(waiting))} now? [y/N]: ").strip().lower()
+    if answer not in YES_ANSWERS:
+        return False
+    losing = [t for t in waiting if (int(t.collective), t.appliance_id) in _KEY_DROPS]
+    if not losing:
+        return True
+    print("      These servers would lose their NTP key (no authentication afterwards):", file=sys.stderr)
+    for t in losing:
+        print(f"        {t.label()}: {', '.join(_KEY_DROPS[(int(t.collective), t.appliance_id)])}", file=sys.stderr)
+    # print(f"DEBUG ntp: key drops on {len(losing)} box(es), asking for YES")
+    if not confirm_typed_yes(f"      Type YES to remove NTP authentication from {boxes(len(losing))} (N cancels): "):
+        print("      Cancelled. Nothing was changed.")
+        return False
+    return True
+
+
 def main() -> None:
     """Menu 5: login, inventory, add or overwrite, preview, confirm, apply, verify and report."""
     warn_insecure_transport()
@@ -748,6 +907,7 @@ def main() -> None:
         apply=lambda go: _apply(go, clients, collectives, overwrite=overwrite, dry_run=False),
         report=lambda dry, at: _emit_report(collectives, selected, overwrite=overwrite, dry_run=dry, started_at=at),
         prompt="Apply NTP to {boxes} now?",
+        confirm=_confirm,
     )
 
     if any(t.status == STATUS_FAILED for t in selected):

@@ -439,7 +439,9 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                 print("   1) Global defaults")
                 print("   2) Collectives")
                 print("   V) Review changes   S) Save   Q) Quit")
-                choice = _pick("Select 1, 2, V, S or Q: ", ["1", "2", "v", "s", "q"])
+                # B is accepted as Q: every sub-page offers B) Back, so an operator
+                # backing out reaches this menu with B and expects it to leave too.
+                choice = _pick("Select 1, 2, V, S or Q: ", ["1", "2", "v", "s", "q", "b"])
                 if choice == "1":
                     self.fields_page(self.doc, "Global defaults", collective=False)
                 elif choice == "2":
@@ -449,7 +451,7 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                 elif choice == "s":
                     if self.save():
                         return True
-                elif choice == "q":
+                elif choice in ("q", "b"):
                     if not self.changes() or prompt_yes("      Discard your unsaved changes? [y/N]: "):
                         return False
             except _SavedEditor:

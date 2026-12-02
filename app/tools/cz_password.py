@@ -165,7 +165,8 @@ def _emit_report(
                 **report_target_fields(t, hide_addresses=False),
                 "ssh_fqdn": t.ssh_fqdn,
                 "ssh_ip": t.ssh_ip,
-                "login_ok": t.status == STATUS_OK,
+                # The preview logs in to nothing: null, not false, which read as a failed login.
+                "login_ok": None if dry_run else t.status == STATUS_OK,
             }
             for t in selected
         ],
@@ -288,11 +289,18 @@ def _save_passwords(
             data["ssh_password_new"] = ""
             changed = True
     if not changed:
-        print(
-            "      credentials.json left unchanged. No collective had every box change, "
-            "or no row matched by FQDN.",
-            file=sys.stderr,
-        )
+        # A partial collective already got its own line above; repeating a
+        # generic one (with a cause that did not apply) only confused the reader.
+        if full:
+            print(
+                "      credentials.json left unchanged. No row matched by FQDN: " + ", ".join(sorted(full)) + ".",
+                file=sys.stderr,
+            )
+        elif not partial:
+            print(
+                "      credentials.json left unchanged. No collective had every box change.",
+                file=sys.stderr,
+            )
         return
     # Same writer and backup as menu C: the file is made owner-only and checked
     # before it replaces credentials.json, and the old copy goes to the backup

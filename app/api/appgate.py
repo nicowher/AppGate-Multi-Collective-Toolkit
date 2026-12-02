@@ -94,7 +94,12 @@ if insecure_api_enabled():
 
 
 def _copy_saved_path(src: Dict[str, Any], dest: Dict[str, Any], path: str) -> None:
-    """Copy one saved slice onto the fresh GET. A missing saved field is removed."""
+    """Copy one saved slice onto the fresh GET. A missing saved field is removed.
+
+    Why this is easy to misuse: a saved key may itself contain a dot. Splitting
+    every dot looks up snmpServer.snmpd.conf as three names, misses the saved
+    text, and the caller can still report a rollback.
+    """
     parts = path.split(".")
     cur_s: Any = src
     cur_d: Any = dest
@@ -851,6 +856,7 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                     # The Controller's reason (redacted, short) so a 4xx can be explained.
                     reason = _strip_controls(redact_preview(getattr(response, "text", "") or "", DEBUG_BODY_PREVIEW))
                     print(f"      DEBUG rights: GET {path} -> {code} {reason!r}", file=sys.stderr)
+        self._client_profile_if_no_portal(out)
         privs = getattr(self, "login_privileges", None)
         needs_status = self._peer_major() >= STATUS_RIGHT_MIN_PEER
         if privs is None:
@@ -872,6 +878,31 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             out.append({"right": "Check Status Appliance", "ok": True,
                         "note": f"not needed on this v{self.api_version} Controller"})
         return out
+
+    def _client_profile_if_no_portal(self, rights: List[Dict[str, Any]]) -> None:
+        """A missing View Client Profile is "not needed" when no appliance in this collective is a portal.
+
+        The right is used only by a portal's PUT (portal.profiles[]). Before,
+        the menu C test login failed the API on a collective with no portal,
+        a false failure. If the appliance list cannot be read the right stays
+        missing (fail closed: the operator checks the Admin Role).
+        """
+        entry = next((r for r in rights if r["right"] == "View Client Profile"), None)
+        if entry is None or entry["ok"] is not False:
+            return
+        try:
+            appliances = self._paged_get("/appliances")
+        except Exception:  # noqa: BLE001 - keep the right as missing
+            return
+        from core.inventory import appliance_functions
+
+        portals = [a for a in appliances if isinstance(a, dict) and "portal" in appliance_functions(a)]
+        # print(f"DEBUG rights: client profile 403, portals={len(portals)} of {len(appliances)}")
+        if not portals:
+            entry["ok"] = True
+            entry["note"] = "not needed (no portal in this collective)"
+        else:
+            entry["note"] = f"missing (HTTP 403); needed by {len(portals)} portal(s)"
 
     def extra_privileges(self) -> List[str]:
         """Change rights in the login reply that the tools never use, as "Type on Target" lines.

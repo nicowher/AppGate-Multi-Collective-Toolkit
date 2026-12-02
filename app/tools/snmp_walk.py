@@ -19,6 +19,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from datetime import datetime, timezone
+from typing import List
 
 from core.ui import boxes, run_summary, step_banner
 from core.inventory import STATUS_FAILED, STATUS_OK
@@ -41,7 +42,7 @@ from core.prompts import (
     snmp_config,
 )
 from core.snmp_model import resolve_snmp
-from core.snmp_validate import SNMPValidator, walk_users
+from core.snmp_validate import USM_ERROR_HINTS, SNMPValidator, walk_hint, walk_users
 from core.utils import (
     halt,
     run_tool,
@@ -166,6 +167,34 @@ def _walk_single(creds: dict) -> int:
     return 1 if any_fail else 0
 
 
+# Failure text that points at the local SNMP library rather than the box.
+_LIBRARY_WORDS = ("cfb", "import", "pysnmp", "cryptograph", "module")
+
+
+def _walk_hints(selected: list) -> List[str]:
+    """Closing hints that match why the boxes failed, instead of one fixed list.
+
+    Before, every run ended with the CFB and vendor-wheel hint, even when every
+    box had answered "unknown user" or "wrong digest", which is about neither.
+    A definite SNMPv3 answer means the box's user differs from credentials.json,
+    so menu 1 is the fix; the library hint shows only for a library failure.
+    """
+    texts = [f"{t.error} {t.detail}".lower() for t in selected if t.status == STATUS_FAILED]
+    usm_hints = {h for _n, h in USM_ERROR_HINTS}
+    usm = [x for x in texts if walk_hint(x) or any(h in x for h in usm_hints)]
+    hints = []
+    if usm:
+        hints.append(f"{len(usm)} box(es) answered, but a user is missing or its passphrases or algorithms differ: "
+                     "run menu 1 on these boxes.")
+    if len(usm) < len(texts):
+        hints.append("Each address in turn (session address, admin name, admin IP, other IPs): check UDP/161, "
+                     "SNMP user/auth/priv, and leftover usmUser.")
+    if any(w in x for x in texts for w in _LIBRARY_WORDS):
+        hints.append("Lab: pysnmp CFB warning is harmless. Air-gap: install vendor wheels (menu D).")
+    # print(f"DEBUG walk hints: failed={len(texts)} usm={len(usm)}")
+    return hints
+
+
 def _walk_inventory(creds: dict) -> int:
     """Walk every selected appliance from the Controller inventory, in parallel, on the address SSH found this session if there is one."""
     # Recorded before login, like the other menus' reports, so the walk report shows how long the run took.
@@ -215,12 +244,7 @@ def _walk_inventory(creds: dict) -> int:
     run_summary(selected, preview=False)
     if failed:
         # The hints once for the run, instead of a block per failed box.
-        print_error(
-            "E10",
-            f"{failed} box(es) did not answer the SNMPv3 walk",
-            "Each address in turn (session address, admin name, admin IP, other IPs): check UDP/161, SNMP user/auth/priv, and leftover usmUser.",
-            "Lab: pysnmp CFB warning is harmless. Air-gap: install vendor wheels (menu D).",
-        )
+        print_error("E10", f"{failed} box(es) did not answer the SNMPv3 walk", *_walk_hints(selected))
 
     if WRITE_RUN_REPORT or DEBUG:
         report = {

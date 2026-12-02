@@ -406,6 +406,11 @@ NTP_VERIFY_DELAY = 3
 # passed since the restart. One check after a fixed wait made the result a race.
 NTP_VERIFY_TIMEOUT = 30
 NTP_VERIFY_INTERVAL = 3
+# Tries in a row on which chrony answers "503 No such source" for a server
+# before the verify stops waiting for it: chrony has no source to sync with,
+# so more time cannot help. 2, not 1, because chrony may still be resolving a
+# name right after the restart.
+NTP_NO_SOURCE_TRIES = 2
 # The appliance customization appends the keyed NTP line to chrony's config
 # only when the key is already on the box when cz-customization runs. Menu 5
 # pulls the configuration from the Controller first, restarts the

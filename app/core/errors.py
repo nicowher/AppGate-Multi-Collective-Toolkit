@@ -36,6 +36,7 @@ CODES: Dict[str, Tuple[str, str]] = {
     "E23": ("Report or backup file could not be written", "Check free space and permissions on reports/."),
     "E24": ("Menu C could not open or save credentials.json", "Fix or move aside the file named in the message, or reopen menu C if it changed on disk."),
     "E25": ("No SNMP users", "Add SNMP users in menu C (Global defaults, or the collective's own list)."),
+    "E26": ("Stopped by the operator before this box finished", "Check the box (menu 2 for SNMP, menu 5 again for NTP) before the next run."),
 }
 
 

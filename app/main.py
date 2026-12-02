@@ -39,12 +39,22 @@ _LAUNCHER_ENV = "AGTK_LAUNCHER"
 _RESTARTED_ENV = "AGTK_RESTARTED"
 
 _sigint_asking = False
+# Set once the operator confirmed a cancel in this tool run. A further Ctrl+C
+# then only ends the stop wait: asking "Cancel this job?" again meant nothing,
+# because the job was already cancelled.
+_cancel_confirmed = False
 
 
-def _ask_cancel_job() -> bool:
-    """Confirm Ctrl+C. Second Ctrl+C during the prompt also cancels."""
+def _ask_cancel_job(at_prompt: bool = False) -> bool:
+    """Confirm Ctrl+C. Second Ctrl+C during the prompt also cancels.
+
+    at_prompt: the Ctrl+C hit a question inside the tool. The tool cannot go
+    back to that question, so N starts the tool again; the question says so
+    (it used to read as if N would continue where the operator was).
+    """
+    hint = " (N starts this tool again)" if at_prompt else ""
     try:
-        ans = input("\nCancel this job and return to menu? [y/N]: ").strip().lower()
+        ans = input(f"\nCancel this job and return to menu?{hint} [y/N]: ").strip().lower()
     except (KeyboardInterrupt, EOFError):
         print()
         return True
@@ -87,19 +97,60 @@ def _signal_exit(_signum, _frame) -> None:
 
 def _sigint_confirm_cancel(signum, frame) -> None:
     """Ask before cancelling. Never nest input() — readline cannot re-enter."""
-    global _sigint_asking
-    # print(f"DEBUG sigint: asking={_sigint_asking}")
+    global _sigint_asking, _cancel_confirmed
+    # print(f"DEBUG sigint: asking={_sigint_asking} confirmed={_cancel_confirmed}")
     if _sigint_asking or _in_stdin_wait(frame):
         raise KeyboardInterrupt
+    if _cancel_confirmed:
+        # The job is already cancelled; this Ctrl+C ends the wait for the boxes
+        # still running. OperatorStop, not a bare KeyboardInterrupt, so the tool
+        # still prints its closing table and the menu does not ask again.
+        print("\n      Stopping the wait. Boxes still running are marked Failed (E26) and named before the menu returns.",
+              file=sys.stderr)
+        raise OperatorStop
     _sigint_asking = True
     try:
         try:
             if _ask_cancel_job():
                 # Confirmed: the menu must not ask again once the job unwinds.
+                _cancel_confirmed = True
                 raise OperatorStop
         except RuntimeError:
             raise KeyboardInterrupt
         print("      Continuing job...", file=sys.stderr)
+    finally:
+        _sigint_asking = False
+
+
+def _wait_for_background() -> None:
+    """Before the menu comes back: wait for boxes a stopped run left still being changed.
+
+    A second Ctrl+C can end a batch's wait while a box is mid-change. Before,
+    the menu came back at once and that box kept changing (and printing)
+    behind the next menu or run. Now the operator sees which boxes are still
+    working, and the menu waits for them; Ctrl+C here returns at once without
+    the cancel question (there is no job left to cancel).
+    """
+    global _sigint_asking
+    from concurrent.futures import wait
+
+    from core.batch import take_background
+
+    pending = take_background()
+    if not pending:
+        return
+    names = ", ".join(t.label() if hasattr(t, "label") else str(t) for t, _f in pending)
+    print(f"\n      {len(pending)} box(es) still being changed in the background: {names}. "
+          "Waiting for it to finish (Ctrl+C returns now).", file=sys.stderr)
+    # print(f"DEBUG cli: waiting on {len(pending)} background box(es)")
+    _sigint_asking = True  # Ctrl+C raises KeyboardInterrupt here instead of asking
+    try:
+        futures = [f for _t, f in pending]
+        while wait(futures, timeout=0.5).not_done:
+            pass
+        print("      Background boxes finished. Check them before the next run.", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("      Not waiting. Those boxes may still be changing.", file=sys.stderr)
     finally:
         _sigint_asking = False
 
@@ -322,6 +373,8 @@ def _run_selected_tool(choice: str, rest: List[str]) -> int:
         sig = getattr(signal, name, None)
         if sig is not None:
             exit_sigs.append((sig, signal.getsignal(sig)))
+    global _cancel_confirmed
+    _cancel_confirmed = False  # a cancel confirmed in an earlier run does not carry over
     try:
         signal.signal(signal.SIGINT, _sigint_confirm_cancel)
         for sig, _prev in exit_sigs:
@@ -336,8 +389,15 @@ def _run_selected_tool(choice: str, rest: List[str]) -> int:
             from ssh.client import ssh_session_pool
 
             with ssh_session_pool():
-                return _dispatch_tool(choice)
-        return _dispatch_tool(choice)
+                try:
+                    return _dispatch_tool(choice)
+                finally:
+                    # Inside the pool: a box still working keeps its SSH session open.
+                    _wait_for_background()
+        try:
+            return _dispatch_tool(choice)
+        finally:
+            _wait_for_background()
     except OperatorStop:
         # The cancel was already confirmed inside the job, and the boxes that
         # had started finished (their counts printed). Asking again was noise.
@@ -345,7 +405,9 @@ def _run_selected_tool(choice: str, rest: List[str]) -> int:
         print("      Stopped by the operator.", file=sys.stderr)
         return 130
     except KeyboardInterrupt:
-        if _ask_cancel_job():
+        # Reached from a Ctrl+C at a prompt inside the tool (the signal handler
+        # asks itself while the tool works), so N here restarts the tool.
+        if _ask_cancel_job(at_prompt=True):
             print("\nOperation cancelled by user", file=sys.stderr)
             return 130
         print("      Restarting this tool...", file=sys.stderr)

@@ -3,8 +3,9 @@
 Lives in ``core/``. Step 0 for SNMP credentials and walk-inventory: turn
 credentials.json into a numbered Controller list. `_require` never exits on
 bad input (re-prompt). `_parse_collectives` prefers collectives[]; old
-single-controller files still work. Duplicate FQDNs warn but still run
-(operator may have copied a row).
+single-controller files still work. A duplicate FQDN halts: two rows with the
+same name would log in twice and the later exclude number would not match
+the row the operator sees.
 
 ``prepare_collectives`` inherits omitted keys from top-level, then prompts
 only for gaps. If every collective already has a field, that field is not
@@ -207,7 +208,13 @@ def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
 
 
 def _row_from_item(item: dict) -> Dict[str, Any]:
-    """Normalize one collectives[] row, or a single-Controller file. Old admin_* keys map to api_* so older files still load."""
+    """Normalize one collectives[] row, or a single-Controller file. Old admin_* keys map to api_* so older files still load.
+
+    Why this is easy to misuse: a missing api_password falls through to
+    admin_password with str(). A JSON true, a decimal, or a list is truthy, so
+    it becomes the password and the prompt never asks. Refuse a non-text
+    secret before that line; do not print the value.
+    """
     row: Dict[str, Any] = {
         "fqdn": str(item.get("fqdn") or item.get("hostname") or "").strip(),
         "agip": str(item.get("agip") or "").strip(),
@@ -219,6 +226,7 @@ def _row_from_item(item: dict) -> Dict[str, Any]:
     if not row.get("api_username"):
         row["api_username"] = _optional_str(item, "admin_username")
     if not row.get("api_password"):
+        # print(f"DEBUG row: admin_password type={type(item.get('admin_password')).__name__}")
         row["api_password"] = str(item.get("admin_password") or "")
     src = item.get("allowed_sources")
     if isinstance(src, dict) and src:
