@@ -111,7 +111,8 @@ class AllowNarrowingTests(unittest.TestCase):
                 mock.patch.object(al, "_lockout_peers", lambda t: ["box.example"]), \
                 mock.patch("sys.stderr", io.StringIO()):
             al._check_lockout([box], narrow, mode="add")
-        for answers, expected in ((["y", "YES"], True), (["y", "yes"], False), (["n"], False)):
+        for answers, expected in ((["y", "YES"], True), (["y", "yes", "YES"], True), (["y", "yes", "n"], False),
+                                 (["y", ""], False), (["n"], False)):
             feed = iter(answers)
             with mock.patch("builtins.input", lambda *_: next(feed)), mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(al._confirm_narrowing([box], narrow), expected, answers)
@@ -147,7 +148,7 @@ class AllowRulesTests(unittest.TestCase):
 
         self.assertEqual(normalize_allow_source({"address": "0.0.0.0", "netmask": "0"}), {"address": "0.0.0.0", "netmask": 0})
         self.assertEqual(normalize_allow_source({"address": "::", "netmask": 0}), {"address": "::", "netmask": 0})
-        for bad in ({"address": "10.1.2.3", "netmask": 0}, {"address": "2001:db8::", "netmask": "0"},
+        for bad in ({"address": "192.0.2.3", "netmask": 0}, {"address": "2001:db8::", "netmask": "0"},
                     {"address": "0.0.0.0", "netmask": "-1"}, {"address": "0.0.0.0", "netmask": 33}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 normalize_allow_source(bad)

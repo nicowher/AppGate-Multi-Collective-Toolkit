@@ -1,4 +1,4 @@
-"""Step 8 / SNMP-Walk: prove the new USM user works (authPriv).
+"""Step 8 / SNMP-Walk: prove the new USM user works (at the user's level: authPriv unless a lab user says auth or noauth).
 
 Lives in ``core/``. Called from ``tools/snmp_credentials.py`` (step 8) and
 ``tools/snmp_walk.py`` (menu 2).
@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
-from core.utils import is_yes, print_error
+from core.utils import clean_for_terminal, is_yes, print_error
 from core.checks import is_ip
 from core.vendor import install_from_vendor
 from config import (
@@ -49,6 +49,13 @@ from config import (
 from core.snmp_model import AUTH_PROTOCOLS, PRIV_PROTOCOLS, canonical_auth, canonical_priv, oid_covers
 
 
+# The tool's level names (rouser ... priv|auth|noauth) as Net-SNMP spells them.
+_NETSNMP_LEVEL = {"priv": "authPriv", "auth": "authNoPriv", "noauth": "noAuthNoPriv"}
+# pysnmp's "no auth" / "no priv" protocol OIDs, used if the named object is missing.
+_NO_AUTH_OID = (1, 3, 6, 1, 6, 3, 10, 1, 1, 1)
+_NO_PRIV_OID = (1, 3, 6, 1, 6, 3, 10, 1, 2, 1)
+
+
 def _pysnmp_object(name: str, fallback: tuple):
     """The pysnmp protocol object by name (pysnmp 7 or older layout), or its OID tuple when pysnmp lacks it."""
     for mod in ("pysnmp.hlapi.v3arch.asyncio", "pysnmp.hlapi"):
@@ -66,6 +73,48 @@ def _pysnmp_object(name: str, fallback: tuple):
 _EMPTY_ANSWERS = ("no such object", "no such instance", "no more variables")
 
 
+# Walk backends already named in DEBUG output this session, so the line prints once.
+_BACKENDS_ANNOUNCED: set = set()
+
+# SNMPv3 answers that settle the walk for a user: the box answered, so the
+# same passphrases on another try or another address of the same box give the
+# same result. Each maps to a plain hint for the operator. The texts are
+# pysnmp's error indications and Net-SNMP's snmpwalk messages, lower case.
+# "not in time window" is left out on purpose: it clears on the next try.
+USM_ERROR_HINTS = (
+    ("unknown usm user", "this user is not set up on the box"),
+    ("unknown user name", "this user is not set up on the box"),
+    ("wrong snmp pdu digest", "the user exists, but its auth passphrase or auth algorithm differs on the box"),
+    ("authentication failure", "the user exists, but its auth passphrase or auth algorithm differs on the box"),
+    ("authenticator mismatched", "the user exists, but its auth passphrase or auth algorithm differs on the box"),
+    ("ciphering services not available or ciphertext is broken",
+     "the auth matched, but the priv passphrase or priv algorithm differs on the box"),
+    ("decryption error", "the auth matched, but the priv passphrase or priv algorithm differs on the box"),
+    ("unsupported snmp security level", "the box has this user at a different security level"),
+    ("unsupported security level", "the box has this user at a different security level"),
+)
+
+
+def walk_hint(error: str) -> str:
+    """The plain hint for a walk error, or "" when the error is not a known SNMPv3 answer."""
+    text = (error or "").lower()
+    for needle, hint in USM_ERROR_HINTS:
+        if needle in text:
+            return hint
+    return ""
+
+
+def describe_walk_error(error: str) -> str:
+    """One short reason for a FAILED line or a report: the backend's message without its prefix, plus the hint."""
+    # The backend's text goes to the console and reports: no control or escape characters.
+    text = clean_for_terminal(error or "").strip()
+    for prefix in ("SNMP walk (pysnmp): ", "SNMP walk (pysnmp) "):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    hint = walk_hint(text)
+    return f"{text} ({hint})" if hint else text
+
+
 class SNMPValidator:
     """Walk one host list in the order given (Target.walk_endpoints) until one endpoint succeeds."""
 
@@ -73,10 +122,22 @@ class SNMPValidator:
         """The walk tool is detected once per validator and the last error is kept for the caller's message."""
         self._tool: Optional[Tuple[Optional[str], Optional[str]]] = None
         self._last_walk_error = ""
+        # Set per call by validate_snmp_walk: stop on a definite SNMPv3 answer.
+        self._stop_on_usm = True
         # Set per call by validate_snmp_walk (one validator per walk; workers do not share one).
         self._auth = canonical_auth(SNMP_AUTH_PROTOCOL)
         self._priv = canonical_priv(SNMP_PRIV_PROTOCOL)
         self._oid = SNMP_WALK_OID.lstrip(".")
+        self._level = "priv"
+
+    @property
+    def last_error(self) -> str:
+        """Why the last walk failed, as one line for the operator (reason and hint); "" after a success."""
+        return describe_walk_error(self._last_walk_error)
+
+    def _usm_answered(self) -> bool:
+        """True when the last error is a definite SNMPv3 answer and this walk stops on one (see USM_ERROR_HINTS)."""
+        return self._stop_on_usm and bool(walk_hint(self._last_walk_error))
 
     def _set_walk_error(self, message: str) -> None:
         """Remember why the last address failed. DEBUG also prints it as it happens."""
@@ -95,21 +156,32 @@ class SNMPValidator:
         auth_protocol: str = "",
         priv_protocol: str = "",
         oid: str = "",
+        stop_on_usm: bool = True,
+        level: str = "priv",
     ) -> bool:
         """Walk each address in order with the passphrases, and stop at the first success. A list means fallbacks; the order comes from Target.walk_endpoints.
 
         Per-address progress prints only with DEBUG: the caller prints the one
-        result line for the box. On failure, _last_walk_error names the
-        addresses that did not answer.
+        result line for the box. On failure, last_error says why (the box's
+        SNMPv3 answer with a plain hint, a timeout, or no answer).
+
+        stop_on_usm: a definite SNMPv3 answer (unknown user, wrong digest)
+        ends the walk for this user at once: no retry, no other address of the
+        same box. Menu 1's walk right after a push passes False, because the
+        Controller may still be reloading snmpd and the answer can change.
 
         auth_protocol / priv_protocol: the user's algorithms (empty: config.py's).
         oid: the subtree to read (empty: SNMP_WALK_OID). Success means an answer
         inside that subtree: with a view, an OID outside it answers with the
         next readable OID or "No Such Object", which used to count as success.
+        level: the user's security level (priv, auth, noauth). A lab user with
+        rouser ... auth has no priv key on the box, so an authPriv walk of it
+        always failed; the walk now asks for the level the user was made with.
         """
         self._auth = canonical_auth(auth_protocol) or canonical_auth(SNMP_AUTH_PROTOCOL)
         self._priv = canonical_priv(priv_protocol) or canonical_priv(SNMP_PRIV_PROTOCOL)
         self._oid = (oid or SNMP_WALK_OID).lstrip(".")
+        self._level = level if level in _NETSNMP_LEVEL else "priv"
         hosts: List[str] = [host] if isinstance(host, str) else [h for h in host if h]
         if not hosts:
             return False
@@ -117,6 +189,7 @@ class SNMPValidator:
         if DEBUG:
             print(f"      DEBUG walk: hosts={hosts} engine_set={bool(engine_id)}", file=sys.stderr)
         self._last_walk_error = ""
+        self._stop_on_usm = stop_on_usm
         tag = label or "walk"
         failed: List[str] = []
         total = len(hosts)
@@ -131,6 +204,11 @@ class SNMPValidator:
                     print(f"      {tag} {i} ok", file=sys.stderr, flush=True)
                 return True
             failed.append(str(i))
+            if self._usm_answered():
+                # The box answered for this user; its other addresses reach the same snmpd.
+                if DEBUG:
+                    print(f"      {tag}: SNMPv3 answer is final; other addresses skipped", file=sys.stderr)
+                break
         self._last_walk_error = self._last_walk_error or f"no answer on address {', '.join(failed)}"
         if DEBUG:
             print(f"      {tag} failed {' '.join(failed)}", file=sys.stderr, flush=True)
@@ -181,6 +259,9 @@ class SNMPValidator:
 
         # cz-configd / snmpd may still be reloading; retry a few times.
         for attempt in range(1, max_attempts + 1):
+            if attempt > 1 and self._usm_answered():
+                # A definite SNMPv3 answer (unknown user, wrong digest): another try gives the same.
+                break
             if attempt > 1:
                 if DEBUG:
                     print(
@@ -192,7 +273,9 @@ class SNMPValidator:
             try:
                 # print(f"DEBUG step8: backend={tool_type} target={ip} engine={engine_id}")
                 if tool_type == "pysnmp":
-                    if DEBUG:
+                    if DEBUG and "pysnmp" not in _BACKENDS_ANNOUNCED:
+                        # Once per session: it printed on every try, address and user.
+                        _BACKENDS_ANNOUNCED.add("pysnmp")
                         print("      Using pysnmp for SNMP walk validation...", file=sys.stderr)
                     if self._validate_snmp_walk_pysnmp(ip, user, auth, priv, engine_id):
                         return True
@@ -218,7 +301,7 @@ class SNMPValidator:
                 )
                 if DEBUG:
                     print(
-                        f"      cmd: {executable} -v3 -u {user} -l authPriv "
+                        f"      cmd: {executable} -v3 -u {user} -l {_NETSNMP_LEVEL[self._level]} "
                         f"-a {self._auth} -x {self._priv} {ip} .{self._oid} "
                         "(passphrases in 0600 snmp.conf)",
                         file=sys.stderr,
@@ -227,7 +310,8 @@ class SNMPValidator:
                 self._set_walk_error(f"SNMP walk timed out after {SNMPWALK_TIMEOUT}s")
 
         if DEBUG:
-            print(f"      SNMP walk validation failed after {max_attempts} attempts", file=sys.stderr)
+            # Fewer tries than max_attempts when a definite SNMPv3 answer ended the loop early.
+            print(f"      SNMP walk validation failed (up to {max_attempts} attempts)", file=sys.stderr)
         return False
 
     def _snmpwalk_with_conf(
@@ -238,15 +322,13 @@ class SNMPValidator:
         createUser uses SHA512; snmp.conf wants SHA-512 (the model's "conf" spelling).
         """
         auth_type = AUTH_PROTOCOLS[self._auth]["conf"]
-        conf = (
-            "defVersion 3\n"
-            f"defSecurityName {user}\n"
-            "defSecurityLevel authPriv\n"
-            f"defAuthType {auth_type}\n"
-            f"defPrivType {PRIV_PROTOCOLS[self._priv]['conf']}\n"
-            f"defAuthPassphrase {auth}\n"
-            f"defPrivPassphrase {priv}\n"
-        )
+        level = _NETSNMP_LEVEL[self._level]
+        conf = f"defVersion 3\ndefSecurityName {user}\ndefSecurityLevel {level}\n"
+        # Only the keys the level uses: an unused passphrase is not written to disk.
+        if self._level != "noauth":
+            conf += f"defAuthType {auth_type}\ndefAuthPassphrase {auth}\n"
+        if self._level == "priv":
+            conf += f"defPrivType {PRIV_PROTOCOLS[self._priv]['conf']}\ndefPrivPassphrase {priv}\n"
         tmp = tempfile.mkdtemp(prefix="mct-snmp-")
         path = os.path.join(tmp, "snmp.conf")
         fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
@@ -258,7 +340,7 @@ class SNMPValidator:
         env["SNMPCONFPATH"] = tmp
         try:
             # -On: numeric OIDs, so the answer can be checked against the walked subtree.
-            cmd = [executable, "-v3", "-l", "authPriv", "-On"]
+            cmd = [executable, "-v3", "-l", level, "-On"]
             if engine_id:
                 hex_id = engine_id[2:] if engine_id.lower().startswith("0x") else engine_id
                 cmd.extend(["-e", f"0x{hex_id}"])
@@ -421,9 +503,11 @@ class SNMPValidator:
 
     def _usm(self, engine_id: Optional[str] = None):
         """pysnmp USM protocol objects for this walk's user (the same table as createUser), plus the engine ID when known."""
+        no_auth = _pysnmp_object("usmNoAuthProtocol", _NO_AUTH_OID)
+        no_priv = _pysnmp_object("usmNoPrivProtocol", _NO_PRIV_OID)
         kwargs = {
-            "authProtocol": _pysnmp_object(*AUTH_PROTOCOLS[self._auth]["pysnmp"]),
-            "privProtocol": _pysnmp_object(*PRIV_PROTOCOLS[self._priv]["pysnmp"]),
+            "authProtocol": no_auth if self._level == "noauth" else _pysnmp_object(*AUTH_PROTOCOLS[self._auth]["pysnmp"]),
+            "privProtocol": _pysnmp_object(*PRIV_PROTOCOLS[self._priv]["pysnmp"]) if self._level == "priv" else no_priv,
         }
         if engine_id:
             hex_id = engine_id[2:] if engine_id.lower().startswith("0x") else engine_id
@@ -434,10 +518,16 @@ class SNMPValidator:
                 pass
         return kwargs
 
+    def _usm_keys(self, auth: str, priv: str) -> tuple:
+        """The passphrases pysnmp gets for this level: none for noauth, auth only for auth."""
+        if self._level == "noauth":
+            return ()
+        return (auth,) if self._level == "auth" else (auth, priv)
+
     def _validate_snmp_walk_pysnmp(
         self, ip: str, user: str, auth: str, priv: str, engine_id: Optional[str] = None
     ) -> bool:
-        """pysnmp walk of this call's OID with authPriv. Used on Windows and when Net-SNMP is missing."""
+        """pysnmp walk of this call's OID at the user's level. Used on Windows and when Net-SNMP is missing."""
         try:
             from pysnmp.hlapi.v3arch.asyncio import (
                 ContextData,
@@ -464,7 +554,7 @@ class SNMPValidator:
                 return False
             for (errorIndication, errorStatus, errorIndex, varBinds) in nextCmd(
                 SnmpEngine(),
-                UsmUserData(user, auth, priv, **self._usm(engine_id)),
+                UsmUserData(user, *self._usm_keys(auth, priv), **self._usm(engine_id)),
                 UdpTransportTarget(
                     (ip, DEFAULT_SNMP_PORT),
                     timeout=SNMPWALK_PROBE_TIMEOUT,
@@ -496,7 +586,7 @@ class SNMPValidator:
             engine = SnmpEngine()
             agen = walk_cmd(
                 engine,
-                UsmUserData(user, auth, priv, **self._usm(engine_id)),
+                UsmUserData(user, *self._usm_keys(auth, priv), **self._usm(engine_id)),
                 transport,
                 ContextData(),
                 ObjectType(ObjectIdentity(self._oid)),
@@ -559,21 +649,26 @@ class SNMPValidator:
             return False
 
 
-def walk_users(target: Any, users: Sequence[Any]) -> List[str]:
-    """Walk one box as each SNMP user (its algorithms, its walk OID); returns "name (.oid)" for each user that got no answer.
+def walk_users(target: Any, users: Sequence[Any], *, stop_on_usm: bool = True) -> List[str]:
+    """Walk one box as each SNMP user (its algorithms, its walk OID); returns "name (.oid): reason" for each user that failed.
 
     Shared by menu 1 step 8 and menu 2, so both check every user the same way.
     The engine ID, when this run read it, lets the walk skip discovery. One
-    validator per user: a validator holds one walk's settings.
+    validator per user: a validator holds one walk's settings. The reason is
+    SNMPValidator.last_error, so the FAILED line says why without DEBUG.
+    stop_on_usm: see SNMPValidator.validate_snmp_walk (menu 1 passes False).
     """
     failed: List[str] = []
     for user in users:
-        ok = SNMPValidator().validate_snmp_walk(
+        validator = SNMPValidator()
+        ok = validator.validate_snmp_walk(
             target.walk_endpoints(), user.name, user.auth, user.priv,
             engine_id=target.engine_id or None, label=f"{target.label()} {user.name}",
             auth_protocol=user.auth_name, priv_protocol=user.priv_name, oid=user.walk_oid(),
+            stop_on_usm=stop_on_usm, level=getattr(user, "level", "priv"),
         )
         if not ok:
-            failed.append(f"{user.name} (.{user.walk_oid()})")
+            why = validator.last_error
+            failed.append(f"{user.name} (.{user.walk_oid()})" + (f": {why}" if why else ""))
     # print(f"DEBUG walk {target.label()}: users={len(users)} failed={failed}")
     return failed

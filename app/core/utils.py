@@ -164,6 +164,11 @@ def run_tool(main_fn: Callable[[], None]) -> None:
     except KeyboardInterrupt:
         print("\nOperation cancelled by user", file=sys.stderr)
         sys.exit(1)
+    except EOFError:
+        # str(EOFError()) is empty, so the generic handler printed a bare "Error:".
+        # print("DEBUG run_tool: EOF on stdin")
+        print("\nInput closed. Stopping; nothing further was applied.", file=sys.stderr)
+        sys.exit(1)
     except HaltError:
         sys.exit(1)
     except Exception as exc:  # noqa: BLE001 - the last stop before a raw traceback
@@ -424,11 +429,38 @@ def load_credentials(path: str) -> Dict[str, Any]:
 
 def prompt_yes(prompt: str, *, default_yes: bool = False) -> bool:
     """A control character is cancel, not No. Ctrl+X must not continue the job."""
-    raw = input(prompt)
+    return prompt_yes_answer(input(prompt), default_yes=default_yes)
+
+
+def prompt_yes_answer(raw: str, *, default_yes: bool = False) -> bool:
+    """prompt_yes's rule on an answer already read, for a prompt that checks another word (Q) first."""
     if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cf" for ch in raw):
         print("\n      Cancelled.", file=sys.stderr)
         raise KeyboardInterrupt
     return is_yes(raw, default_yes=default_yes)
+
+
+CANCEL_ANSWERS = ("", "n", "no", "q", "quit")
+
+
+def confirm_typed_yes(prompt: str) -> bool:
+    """The second step of a risky change: True only for YES typed exactly; N, Q or Enter cancels.
+
+    Any other answer (lowercase yes, a typo) asks again and says why. Before,
+    it cancelled the whole run, so one typo threw away the login, selection
+    and preview. Still fails closed: nothing but YES applies. A control
+    character cancels, as at prompt_yes; Ctrl+C is left to the caller.
+    """
+    while True:
+        raw = input(prompt).strip()
+        if raw == "YES":
+            return True
+        if raw.lower() in CANCEL_ANSWERS:
+            return False
+        if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cf" for ch in raw):
+            return False
+        # print(f"DEBUG confirm: re-ask, answer length={len(raw)}")
+        print("      Type YES in capitals to go ahead, or N to cancel.", file=sys.stderr)
 
 
 def is_yes(answer: str, *, default_yes: bool = False) -> bool:

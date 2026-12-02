@@ -145,12 +145,17 @@ def _walk_single(creds: dict) -> int:
         if users:
             print(f"\n      SNMP walk {hosts}...")
         for user in users:
-            ok = SNMPValidator().validate_snmp_walk(
+            validator = SNMPValidator()
+            ok = validator.validate_snmp_walk(
                 hosts, user.name, user.auth, user.priv, label=f"{ip} {user.name}",
                 auth_protocol=user.auth_name, priv_protocol=user.priv_name, oid=user.walk_oid(),
+                level=user.level,
             )
             state = "PASSED" if ok else "FAILED"
             print(f"      [{state:<7}] {ip} as {user.name} (.{user.walk_oid()})")
+            if not ok and validator.last_error:
+                # The reason was only shown with DEBUG before; a bare FAILED gave nothing to act on.
+                print(f"                {validator.last_error}")
             if DEBUG:
                 print(f"      DEBUG walk-single: user={user.name} ok={ok} hosts={hosts!r}", file=sys.stderr)
             if not ok:
@@ -194,7 +199,8 @@ def _walk_inventory(creds: dict) -> int:
                 file=sys.stderr,
             )
         if not ok:
-            raise RuntimeError("SNMP walk failed for user " + ", ".join(failed))
+            # Each entry carries its reason (SNMPValidator.last_error); "; " keeps them apart.
+            raise RuntimeError("SNMP walk failed for user " + "; ".join(failed))
 
     def _walk_fail(target, exc) -> None:
         """A worker exception marks only this box failed (E10), so the other walks continue; the message names the users that got no answer."""

@@ -42,7 +42,7 @@ def upgrade_main() -> None:
     """Menu U: reinstall the pinned set into vendor/site. A newer release is not taken."""
     # print("DEBUG deps: reinstall pinned vendor set")
     if DEBUG:
-        print(f"      DEBUG deps: pip install --upgrade {VENDOR_PACKAGES}", file=sys.stderr)
+        print(f"      DEBUG deps: reinstall the pinned set {VENDOR_PACKAGES} into vendor/site", file=sys.stderr)
     try:
         upgrade_vendor_packages()
     except Exception as exc:

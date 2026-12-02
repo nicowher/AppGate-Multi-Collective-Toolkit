@@ -154,7 +154,7 @@ def _status_line() -> str:
 
 
 def _prompt_menu_choice() -> str:
-    """Interactive 1/2/3/D/U/Q menu (launchers only start this file)."""
+    """Interactive main menu: 1-6, C, S, D/U (not in a release zip) and Q. Launchers only start this file."""
     from core.color import dim, fail, heading, step
 
     print(heading("AppGate Multi-Collective Toolkit"))
@@ -307,7 +307,7 @@ def _debug_run_header() -> None:
 
 
 def _run_selected_tool(choice: str, rest: List[str]) -> int:
-    """Run SNMP credentials (1), ACAS (2), snmp_walk (3), download_deps (d), or pip upgrade (u).
+    """Run one menu choice (1-6, C, S, D, U) under the Ctrl+C confirm handler, and return its exit code.
 
     rest becomes sys.argv[1:] for that tool. SystemExit from tools is converted
     to a return code so the interactive menu can continue.
@@ -349,6 +349,10 @@ def _run_selected_tool(choice: str, rest: List[str]) -> int:
         return -2
     except HaltError:
         return 1
+    except EOFError:
+        # Closed input inside a tool: no later prompt can be answered, so the
+        # outer handler stops with "Input closed" instead of a bare "Error:".
+        raise
     except Exception as exc:  # noqa: BLE001 - the menu must survive one tool's bug
         # Before, an unexpected error here ended the whole toolkit with a raw
         # traceback. Now it prints like a tool run on its own, and DEBUG adds the

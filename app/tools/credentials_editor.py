@@ -37,7 +37,7 @@ if _APP_DIR not in sys.path:
 from config import CREDENTIALS_BACKUP_KEEP, CREDENTIALS_FILENAME, DEBUG
 from core.color import bad, caution, dim, good  # noqa: E402
 from core.fileperm import FilePermError, require_private_file
-from core.overrides import ROW_KEYS, has_global_slot, join_global, merge_by_key, split_global, top_level_markers
+from core.overrides import ROW_KEYS, has_global_slot, join_global, marker_count, merge_by_key, split_global, top_level_markers
 from core.utils import REPO_ROOT, clean_for_terminal, display_path, print_error, prompt_yes
 from tools.credentials.ask import _ask, _pick, ask_secret, ask_value
 from tools.credentials.document import (
@@ -223,12 +223,15 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
             for n, (key, label, secret) in enumerate(FIELDS, 1):
                 shown = self._display_override(bucket, key, secret) if collective else self._display(bucket, key, secret)
                 print(f"  {n:>2}) {label:<30} {shown}")
-            # Counts leave out the "global" entry; the note says whether a
-            # collective's list adds to the global one or replaces it.
+            # On a collective the "global" entry is not a row; the note says whether
+            # the list adds to the global one or replaces it. On Global it is an
+            # invalid row (E21), counted and marked so this page shows the problem.
             ntp_global, ntp_own = split_global(bucket.get("ntp_servers"))
-            ntp_note = self._list_note(ntp_global, len(ntp_own), "server(s)", collective)
+            ntp_note = self._list_note(ntp_global, len(ntp_own), "server(s)", collective,
+                                       marker_count(bucket.get("ntp_servers")))
             allow = bucket.get("allowed_sources")
-            allow_note = self._list_note(has_global_slot(allow), self._allow_count(allow), "row(s)", collective)
+            allow_note = self._list_note(has_global_slot(allow), self._allow_count(allow), "row(s)", collective,
+                                         marker_count(allow))
             print(f"  {len(FIELDS) + 1:>2}) {'NTP servers >':<30} {ntp_note}")
             print(f"  {len(FIELDS) + 2:>2}) {'Allowed sources >':<30} {allow_note}")
             for i, (key, label, unit) in enumerate(SNMP_LEVELS, len(FIELDS) + 3):
@@ -237,7 +240,8 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                     # Named values, not a list: a collective that sets any uses only its own.
                     note = f"{count} {unit}" if count else ("inherits global" if collective else "none")
                 else:
-                    note = self._list_note(split_global(bucket.get(key))[0], count, unit, collective)
+                    note = self._list_note(split_global(bucket.get(key))[0], count, unit, collective,
+                                           marker_count(bucket.get(key)))
                 print(f"  {i:>2}) {label + ' >':<30} {note}")
             print("   B) Back")
             print(self.NAV_LINE)
@@ -348,10 +352,16 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
         return tagged, "global + own" if own else "global"
 
     @staticmethod
-    def _list_note(include: bool, count: int, unit: str, collective: bool) -> str:
-        """The fields-page note for one list: count, and for a collective whether global is inherited or added."""
+    def _list_note(include: bool, count: int, unit: str, collective: bool, markers: int = 0) -> str:
+        """The fields-page note for one list: count, and for a collective whether global is inherited or added.
+
+        On Global, markers ("global" entries, invalid there) are counted as rows
+        and named, matching the list page where each is a row to delete.
+        """
         if not collective:
-            return f"{count} {unit}" if count else "none"
+            total = count + markers
+            text = f"{total} {unit}" if total else "none"
+            return f'{text}, {markers} invalid ("global")' if markers else text
         if include:
             return f"global + {count} {unit}"
         return f"{count} {unit} (replaces global)" if count else "inherits global"

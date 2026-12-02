@@ -82,6 +82,7 @@ from core.snmp_model import SnmpConfig, SnmpUser
 from core.snmp_validate import walk_users
 from core.utils import (
     OperatorStop,
+    confirm_typed_yes,
     print_unexpected_error,
     run_tool,
     HaltError,
@@ -152,7 +153,7 @@ def _prompt_snmp_mode() -> bool:
 def _api_by_collective(
     targets: List[Target],
     clients: ClientMap,
-    worker: Callable[[Target, AppGateClient], None],
+    worker: Callable[[Target, AppGateClient], Optional[bool]],
 ) -> None:
     """Steps 3 and 6: call the API using the client that owns that appliance.
 
@@ -188,8 +189,10 @@ def _api_by_collective(
             continue
         for target in by_col[col]:
             try:
-                worker(target, client)
-                applied.append((target, client))
+                # A worker that returns False changed nothing (an already pinned box),
+                # so a later failure must not try to roll it back.
+                if worker(target, client) is not False:
+                    applied.append((target, client))
             except AppliancePutError as exc:
                 _fail(target, str(exc), code="E08")
                 _stop_after(target)
@@ -288,7 +291,8 @@ def main() -> None:
                 return False
             if not replace:
                 return True
-            if input("      Type YES to confirm Replace: ").strip() != "YES":
+            # A wrong answer asks again (core.utils.confirm_typed_yes); only N, Q or Enter cancels.
+            if not confirm_typed_yes("      Type YES to confirm Replace (N cancels): "):
                 print("      Cancelled. Nothing was changed.")
                 return False
             return True
@@ -308,10 +312,10 @@ def main() -> None:
         if any(t.status == STATUS_FAILED for t in selected):
             sys.exit(1)
 
-    except KeyboardInterrupt as exc:
-        # A confirmed stop is reported once by the menu; this line would contradict it.
-        if not isinstance(exc, OperatorStop):
-            print("\nOperation cancelled by user", file=sys.stderr)
+    except KeyboardInterrupt:
+        # No message here: the menu asks "Cancel this job?" and prints the cancel
+        # line only after y (run_tool prints it when menu 1 runs on its own).
+        # Printing it here said "cancelled" while the question was still open.
         raise
     except HaltError:
         sys.exit(1)
@@ -341,8 +345,11 @@ def _run_phases_3_to_8(
         _live_phases(selected=selected, clients=clients, collectives=collectives, hashgen=hashgen, replace=replace)
 
 
-def _step4_engine(selected: List[Target], collectives: list, *, restart: bool) -> None:
+def _step4_engine(selected: List[Target], collectives: list, *, restart: bool, pinned_before: Optional[set] = None) -> None:
     """Step 4: read each box's engine ID over SSH (live: restart snmpd first so engineIDType 3 applies).
+
+    pinned_before: appliance ids step 3 found already pinned. Those are read
+    without a restart, and restarted only if the engine ID is not type 3 yet.
 
     Each box starts as soon as its SSH address is settled. Two boxes with the
     same engine ID both fail, because keys localized to one ID would be valid
@@ -351,17 +358,21 @@ def _step4_engine(selected: List[Target], collectives: list, *, restart: bool) -
     step_banner(
         "[4/8]",
         "Read each SNMP engine ID over SSH",
-        f"{boxes(len(_ok(selected)))}, up to {SSH_CONCURRENCY} at a time" + ("; snmpd restarts first" if restart else ""),
+        f"{boxes(len(_ok(selected)))}, up to {SSH_CONCURRENCY} at a time" + (
+            "; snmpd restarts first where engineIDType was just set" if restart and pinned_before
+            else "; snmpd restarts first" if restart else ""),
     )
+    pinned_before = pinned_before or set()
 
     def _ssh_engine(target: Target) -> None:
         """Read one box's engine ID over SSH, because the localized keys depend on it."""
         if target.status == STATUS_FAILED:
             return
         col = collective_for_target(target, collectives)
+        already = restart and target.appliance_id in pinned_before
         engine_id = SNMPEngineFetcher(
             col["ssh_username"], ssh_password_for(target, col)
-        ).get_engine_id(target, restart_snmpd=restart)
+        ).get_engine_id(target, restart_snmpd=restart and not already, restart_if_stale=already)
         if engine_id.lower().startswith("0x"):
             engine_id = engine_id[2:]
         target.engine_id = engine_id
@@ -425,7 +436,17 @@ def _preview_phases(
     n = len(_ok(selected))
     step_banner("[3/8]", f"Pin engineIDType {ENGINE_ID_TYPE} via the Controller API", boxes(n))
     for target in _ok(selected):
-        print_result(target, f"set engineIDType {ENGINE_ID_TYPE}", word="Plan")
+        client = clients.get(int(target.collective))
+        try:
+            pinned = client.engine_id_type3_set(target.appliance_id) if client is not None else False
+        except Exception as exc:  # noqa: BLE001 - the preview stays up; the live step reads the box again
+            print(f"      {target.label()}: could not read snmpd.conf ({type(exc).__name__}); planning the pin",
+                  file=sys.stderr)
+            pinned = False
+        if pinned:
+            print_result(target, f"engineIDType {ENGINE_ID_TYPE} already set; no PUT, no snmpd restart", word="Plan")
+        else:
+            print_result(target, f"set engineIDType {ENGINE_ID_TYPE}", word="Plan")
     _step4_engine(selected, collectives, restart=False)
     _step5_localize(selected, collectives, hashgen)
     mode = "replace" if replace else "add"
@@ -486,14 +507,23 @@ def _live_phases(
     """
     step_banner("[3/8]", f"Pin engineIDType {ENGINE_ID_TYPE} via the Controller API", boxes(len(_ok(selected))))
 
-    def _pin(target: Target, client: AppGateClient) -> None:
-        """Step 3: pin engineIDType 3 so step 4 reads the MAC-based engine ID the keys are localized to."""
-        client.ensure_engine_id_type3(target.appliance_id)
-        print_result(target, f"engineIDType {ENGINE_ID_TYPE} set")
+    # Boxes already pinned: no PUT here, no restart in step 4 unless the engine ID is stale.
+    pinned_before: set = set()
+
+    def _pin(target: Target, client: AppGateClient) -> bool:
+        """Step 3: pin engineIDType 3 so step 4 reads the MAC-based engine ID the keys are localized to. False: already pinned, nothing sent."""
+        if client.ensure_engine_id_type3(target.appliance_id):
+            print_result(target, f"engineIDType {ENGINE_ID_TYPE} set")
+            return True
+        pinned_before.add(target.appliance_id)
+        print_result(target, f"engineIDType {ENGINE_ID_TYPE} already set")
+        return False
 
     _api_by_collective(_ok(selected), clients, _pin)
-    time.sleep(SNMP_RELOAD_DELAY)
-    _step4_engine(selected, collectives, restart=True)
+    if any(t.appliance_id not in pinned_before for t in _ok(selected)):
+        # Only a PUT needs cz-configd to rewrite snmpd.conf before step 4.
+        time.sleep(SNMP_RELOAD_DELAY)
+    _step4_engine(selected, collectives, restart=True, pinned_before=pinned_before)
     _step5_localize(selected, collectives, hashgen)
 
     step_banner("[6/8]", "Push the SNMP configuration through each Controller", boxes(len(_ok(selected))))
@@ -551,11 +581,13 @@ def _live_phases(
     def _walk_one(target: Target) -> None:
         """Step 8: walk as every user with its passphrases. This is the real test that each user works."""
         users = _snmp(collective_for_target(target, collectives)).users
-        failed = walk_users(target, users)
+        # Retries stay on here: right after the push the Controller may still be
+        # reloading snmpd, so "unknown user" can be a moment early, not final.
+        failed = walk_users(target, users, stop_on_usm=False)
         target.walk_ok = not failed
         if failed:
-            # The batch's failure handler prints the one Failed line (E10).
-            raise RuntimeError("SNMP walk failed for user " + ", ".join(failed))
+            # The batch's failure handler prints the one Failed line (E10), with each user's reason.
+            raise RuntimeError("SNMP walk failed for user " + "; ".join(failed))
         print_result(target, f"SNMPv3 walk answered for {len(users)} user(s)")
 
     run_target_batch(

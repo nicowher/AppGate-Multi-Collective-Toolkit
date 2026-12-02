@@ -31,6 +31,7 @@ from core.utils import (
     halt,
     prompt_until_valid,
     prompt_yes,
+    prompt_yes_answer,
 )
 from core.checks import SELECT_HELP, is_valid_host, select_rows
 
@@ -153,7 +154,10 @@ def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
     )
     servers = []
     while True:
-        host = input("      hostname: ").strip()
+        host = input("      hostname (Q cancels): ").strip()
+        if host.lower() in ("q", "quit"):
+            # Before login nothing has been sent; Ctrl+C was the only way out.
+            _cancel_before_login()
         if not host:
             if servers:
                 break
@@ -333,12 +337,12 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
                     "Nothing left after excluding collectives",
                     "Press Enter to keep all Controllers, or skip fewer numbers/FQDNs.",
                 )
-            more_yes = prompt_yes(
-                "      Add another Controller besides those in the file? [y/N]: "
+            more_yes = _ask_add_another(
+                "      Add another Controller besides those in the file? [y/N/Q]: "
             )
             first_ask = False
         else:
-            more_yes = prompt_yes("      Add another Controller? [y/N]: ")
+            more_yes = _ask_add_another("      Add another Controller? [y/N/Q]: ")
         if not more_yes:
             break
         used = set()
@@ -350,8 +354,52 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
         nxt = max(used or {0}) + 1
         while nxt in used:
             nxt += 1
-        _add(nxt, _row_from_item({}))
+        fqdn = _ask_added_fqdn(nxt)
+        if not fqdn:
+            # Enter dropped this Controller; ask "Add another" again.
+            continue
+        row = _row_from_item({})
+        row["fqdn"] = fqdn
+        _add(nxt, row)
     return out
+
+
+def _cancel_before_login() -> None:
+    """Q at a prompt before login: nothing has been done yet, so stop the tool quietly (same as the collectives prompt)."""
+    print("      Cancelled.")
+    raise SystemExit(0)
+
+
+def _ask_add_another(prompt: str) -> bool:
+    """y adds a Controller, Enter or N goes on, Q cancels the run.
+
+    prompt_yes alone reads q as No, so an operator who typed q to stop got a
+    login and a run instead.
+    """
+    raw = input(prompt)
+    if raw.strip().lower() in ("q", "quit"):
+        _cancel_before_login()
+    # Control characters still cancel through prompt_yes's own rule.
+    return prompt_yes_answer(raw)
+
+
+def _ask_added_fqdn(i: int) -> str:
+    """FQDN of a Controller added at the prompt. Enter drops it (""), Q cancels the run.
+
+    The shared field prompt only repeats until a valid host is typed, which
+    left Ctrl+C as the only way out of a Controller added by mistake.
+    """
+    while True:
+        raw = input(f"Collective {i} Controller FQDN (Enter skips; Q cancels): ").strip()
+        if not raw:
+            print("      Not added.")
+            return ""
+        if raw.lower() in ("q", "quit"):
+            _cancel_before_login()
+        if is_valid_host(raw):
+            # print(f"DEBUG collectives: added controller index={i}")
+            return raw
+        print("      Enter the Controller admin FQDN (e.g. ctrl-a.example.com).", file=sys.stderr)
 
 
 def _exclude_collectives(cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -439,7 +487,9 @@ def _prompt_cred_scope(count: int) -> str:
     print("  3) Global, then override selected collectives")
     choice = ""
     while choice not in ("1", "2", "3"):
-        choice = input("Select 1, 2, or 3: ").strip()
+        choice = input("Select 1, 2, 3, or Q: ").strip().lower()
+        if choice in ("q", "quit"):
+            _cancel_before_login()
     return {"1": "global", "2": "per", "3": "override"}[choice]
 
 
@@ -718,11 +768,23 @@ def _prepare_collectives(
         _copy_secret_fields(creds, col, skip=skip, **flags)
 
     if scope == "override":
-        raw = input(
-            "      Re-enter secrets for which collectives? "
-            "(e.g. 1,3,4; Enter = all keep global): "
-        ).strip()
-        tokens = {part.strip().lower() for part in raw.split(",") if part.strip()}
+        known = set()
+        for col in collectives:
+            known.add(str(col.get("index") or "").lower())
+            known.add((col.get("fqdn") or "").lower())
+        known.discard("")
+        while True:
+            raw = input(
+                "      Re-enter secrets for which collectives? "
+                "(e.g. 1,3,4; Enter = all keep global): "
+            ).strip()
+            tokens = {part.strip().lower() for part in raw.split(",") if part.strip()}
+            # A token that names no collective was silently ignored, so a typo meant
+            # nobody got new secrets. Ask again and name it.
+            unknown = sorted(tokens - known)
+            if not unknown:
+                break
+            print(f"      No collective {', '.join(unknown)}. Use a number or FQDN from the list.", file=sys.stderr)
         for col in collectives:
             keys = {
                 str(col.get("index") or "").lower(),
@@ -732,7 +794,7 @@ def _prepare_collectives(
                 continue
             print(
                 f"      Collective {col.get('index')} {col.get('fqdn')}: "
-                "re-enter SSH/SNMP (others keep global).",
+                "re-enter its secrets (others keep global).",
                 flush=True,
             )
             _clear_secret_fields(col, **flags)

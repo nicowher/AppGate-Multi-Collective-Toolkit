@@ -206,6 +206,39 @@ class EditorTests(unittest.TestCase):
         self.assertIn("global entries: included", text)
         self.assertNotIn("global: added", text)
 
+    def test_review_names_top_level_marker_invalid(self) -> None:
+        """On Global the entry was never "included"; the review calls it invalid."""
+        before = {"snmp_extra_lines": ["global", "sysServices 72"]}
+        after = {"snmp_extra_lines": ["sysServices 72"]}
+        text = "\n".join(describe_changes(before, after))
+        self.assertIn('removed the invalid "global" entry', text)
+        self.assertNotIn("no longer included", text)
+
+    def test_global_page_delete_prompt_names_marker(self) -> None:
+        doc = {"snmp_extra_lines": ["global", "sysServices 72"]}
+        ed = self._editor(doc)
+        prompts = []
+        it = iter(["d", "1", "y", "b"])
+
+        def fake_input(prompt=""):
+            prompts.append(prompt)
+            return next(it)
+
+        with mock.patch("builtins.input", fake_input), mock.patch("sys.stdout", io.StringIO()):
+            ed.snmp_extra_page(doc, "Global")
+        self.assertTrue(any("only for a collective's list" in p for p in prompts if "Delete" in p))
+        self.assertEqual(doc["snmp_extra_lines"], ["sysServices 72"])
+
+    def test_global_counts_mark_invalid_entry(self) -> None:
+        """Global page counts include the "global" entry and name it; a collective's type line says global +."""
+        self.assertEqual(ov.marker_count({"all": {"ssh": ["global", _row("192.0.2.0")], "spa": ["Global"]}}), 2)
+        self.assertEqual(ce.CredentialsEditor._list_note(True, 1, "line(s)", False, 1), '2 line(s), 1 invalid ("global")')
+        self.assertEqual(ce.CredentialsEditor._list_note(False, 0, "line(s)", False, 0), "none")
+        block = {"ssh": ["global", _row("192.0.2.0")]}
+        self.assertEqual(ce.CredentialsEditor._type_note(block, 1, True), "global + 1 row(s)")
+        self.assertEqual(ce.CredentialsEditor._type_note(block, 1, False), '2 row(s), 1 invalid ("global")')
+        self.assertEqual(ce.CredentialsEditor._type_note({"ssh": [_row("192.0.2.0")]}, 1, True), "1 row(s)")
+
     def test_effective_view_tags_rows(self) -> None:
         col = {"fqdn": "ctrl.example.com", "snmp_users": ["global", _user("C2only")]}
         doc = {"snmp_users": [_user("A")], "collectives": [col]}

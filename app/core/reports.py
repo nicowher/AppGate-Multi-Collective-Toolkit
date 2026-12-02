@@ -149,7 +149,7 @@ def begin_replaced_run() -> str:
     except OSError:
         pass
     # One line for the folder instead of one "Backup:" line per box.
-    print(f"      Pre-change copies go to {_replaced_run_dir}", file=sys.stderr)
+    print(f"      Pre-change copies go to {display_path(_replaced_run_dir)}", file=sys.stderr)
     return _replaced_run_dir
 
 
@@ -176,6 +176,42 @@ def _pick_paths(body: Dict[str, Any], paths: tuple) -> Dict[str, Any]:
     return out
 
 
+# snmpd.conf directives whose arguments are secrets (v1/v2c communities and
+# the community-to-user mappings); only the directive word is kept.
+_SNMP_SECRET_DIRECTIVES = ("rocommunity", "rocommunity6", "rwcommunity", "rwcommunity6",
+                           "com2sec", "com2sec6", "com2secunix", "authcommunity")
+
+
+def _snmpd_backup_line(line: str) -> str:
+    """One snmpd.conf line safe for disk: createUser keys and community strings hidden, the rest as is."""
+    from core.snmp_model import redact_line  # core.snmp_model does not import this module; kept local anyway
+
+    words = line.strip().split()
+    if words and words[0].lower() in _SNMP_SECRET_DIRECTIVES:
+        return f"{words[0]} (community hidden)"
+    return redact_line(line)
+
+
+def _snmpd_lines_for_backup(redacted: Any, original: Any) -> Any:
+    """Put snmpd.conf back into a redacted copy as a list of safe lines.
+
+    redact_for_backup hides the whole snmpd.conf (it holds localized keys), so
+    a Replace backup kept none of the lines Replace removed. Line by line, only
+    the secret parts are hidden and the rest of the file stays readable.
+    """
+    if not isinstance(redacted, dict) or not isinstance(original, dict):
+        return redacted
+    snmp_src = original.get("snmpServer")
+    snmp_out = redacted.get("snmpServer")
+    if isinstance(snmp_src, dict) and isinstance(snmp_out, dict) and isinstance(snmp_src.get("snmpd.conf"), str):
+        lines = [_snmpd_backup_line(ln) for ln in snmp_src["snmpd.conf"].splitlines() if ln.strip()]
+        snmp_out.pop("snmpd.conf", None)
+        # A key name redact_for_backup does not match, so the lines are not hidden again.
+        snmp_out["snmpd_conf_lines (keys and communities hidden)"] = lines
+        # print(f"DEBUG backup: snmpd.conf lines={len(lines)}")
+    return redacted
+
+
 def write_replaced_snapshot(kind: str, label: str, body: Dict[str, Any], only: tuple = ()) -> None:
     """Save the pre-change copy (redacted) of what a replace or overwrite is about to change.
 
@@ -190,7 +226,7 @@ def write_replaced_snapshot(kind: str, label: str, body: Dict[str, Any], only: t
     try:
         part = _pick_paths(body, only) if only else body
         # print(f"DEBUG backup: {kind} keys={sorted(part)}")
-        payload = json.dumps(redact_for_backup(part), indent=2) + "\n"
+        payload = json.dumps(_snmpd_lines_for_backup(redact_for_backup(part), part), indent=2) + "\n"
         _write_private(path, payload)
         if DEBUG:
             print(f"      Backup: {display_path(path)}", file=sys.stderr)

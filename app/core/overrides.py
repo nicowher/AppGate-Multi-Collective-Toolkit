@@ -126,6 +126,19 @@ ROW_KEYS: Dict[str, Callable[[Any], Any]] = {
 }
 
 
+def marker_count(value: Any) -> int:
+    """How many "global" entries a list, a slot block or a whole allowed_sources map holds.
+
+    Menu C's Global pages count them as (invalid) rows, so the page that
+    leads to the fix shows the same number as the list it opens.
+    """
+    if isinstance(value, list):
+        return sum(1 for r in value if is_marker(r))
+    if isinstance(value, dict):
+        return sum(marker_count(v) for v in value.values())
+    return 0
+
+
 def has_global_slot(allowed: Any) -> bool:
     """True when any slot list of a collective's allowed_sources map holds "global"."""
     if not isinstance(allowed, dict):

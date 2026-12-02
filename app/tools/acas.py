@@ -68,7 +68,8 @@ def _fail(target: Target, message: str) -> None:
         pass
     elif "acas script failed" in low:
         human = "The ACAS script stopped at a step. The report lists the steps that ran."
-    elif "cz-configd is not active" in low:
+    elif "cz-configd" in low:
+        # Harden raises "cz-configd was not active ..." or "cz-configd failed after harden".
         human = "cz-configd did not come back after harden. Check the service on the box."
     else:
         human = "ACAS prep failed on this appliance. The report has the reason."
@@ -113,20 +114,26 @@ HARDEN_CHANGE_MARKERS = (
     "STEP_SUDOERS_RESTORED",
     "STEP_SUDOERS_OK",
     "STEP_SCAP_DIR_REMOVED",
+    # Printed only when nopasswd was true and the script set it back.
+    "STEP_CZCONFIG_NOPASSWD_FALSE",
 )
 
 
 def _already_hardened(text: str) -> bool:
-    """True when harden changed nothing: no change marker, every firewall family already restored or skipped.
+    """True when harden changed nothing.
 
-    `cz-config set nopasswd false` runs every time and cannot report whether it
-    changed anything, so it does not count. Word-matched, so STEP_SUDOERS_OK is
-    not found inside another marker.
+    The script's own verdict decides: it prints STEP_CZCONFIGD_RESTART_SKIP only
+    when no step changed anything (nopasswd included, which it reads before
+    setting). Before, a box where only nopasswd was set back read as already
+    hardened. A change marker still wins, so a script and this list cannot
+    disagree in the "already" direction. Word-matched, so STEP_SUDOERS_OK is not
+    found inside another marker.
     """
     words = {ln.split()[0] for ln in (text or "").splitlines() if ln.strip()}
+    # print(f"DEBUG acas: harden markers={sorted(w for w in words if w.startswith('STEP_'))}")
     if any(m in words for m in HARDEN_CHANGE_MARKERS):
         return False
-    return "STEP_IPTABLES_ALREADY" in words or "STEP_IPTABLES_RESTORE_SKIP" in words
+    return "STEP_CZCONFIGD_RESTART_SKIP" in words
 
 
 def _summarize_output(text: str) -> str:

@@ -6,7 +6,7 @@ from config import ALLOW_SOURCES_SLOT_PARENT
 from core.color import bad
 from core.utils import clean_for_terminal, prompt_yes
 from core.checks import normalize_allow_source
-from core.overrides import GLOBAL_ROW_TEXT, has_global_slot, is_marker, split_global
+from core.overrides import GLOBAL_ROW_TEXT, has_global_slot, is_marker, marker_count, split_global
 from tools.credentials.ask import _ask, _cancellable, _pick
 from tools.credentials.rules import ALLOW_TYPES, _has_control, allow_slots
 
@@ -24,6 +24,21 @@ class AllowPages:
             if isinstance(block, dict):
                 total += sum(len(split_global(rows)[1]) for rows in block.values() if isinstance(rows, list))
         return total
+
+    @staticmethod
+    def _type_note(block: Any, count: int, collective: bool) -> str:
+        """One type's line on the types page, saying what its slots page says.
+
+        A collective type with a "global" slot shows "global + N" (the rows
+        alone read as replacing global). On Global a "global" entry is an
+        invalid row, counted and marked so the problem is visible from here.
+        """
+        markers = marker_count(block) if isinstance(block, dict) else 0
+        if collective:
+            return f"global + {count} row(s)" if markers else f"{count} row(s)"
+        if markers:
+            return f'{count + markers} row(s), {markers} invalid ("global")'
+        return f"{count} row(s)"
 
     @staticmethod
     def _type_key(src: Dict[str, Any], kind: str) -> str:
@@ -53,7 +68,7 @@ class AllowPages:
             for n, kind in enumerate(ALLOW_TYPES, 1):
                 block = src.get(self._type_key(src, kind))
                 count = self._allow_count({kind: block}) if isinstance(block, dict) else 0
-                print(f"  {n:>2}) {kind:<20} {count} row(s)")
+                print(f"  {n:>2}) {kind:<20} {self._type_note(block, count, collective)}")
             print("   B) Back")
             print(self.NAV_LINE)
             choice = _ask("Select a number, B, V, S or Q: ").lower()
@@ -90,8 +105,11 @@ class AllowPages:
                 if collective:
                     plus, count = ("global + " if include else ""), len(own)
                 else:
-                    # Global: "global" is an (invalid) row here, counted like one.
+                    # Global: "global" is an (invalid) row here, counted like one and marked.
                     plus, count = "", len(rows) if isinstance(rows, list) else 0
+                    bad_rows = marker_count(rows)
+                    if bad_rows:
+                        note = f', {bad_rows} invalid ("global"){note}'
                 print(f"  {n:>2}) {clean_for_terminal(str(slot)):<8} {plus}{count} row(s){note}")
             print("   B) Back")
             print(self.NAV_LINE)

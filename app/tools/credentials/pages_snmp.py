@@ -88,7 +88,9 @@ class SnmpPages:
             if n is None:
                 continue
             if choice == "d":
-                if prompt_yes(f"      Delete SNMP user {self._snmp_user_line(own[n - 1]).split()[0]}? [y/N]: "):
+                # The invalid "global" row (Global page only) is named in full, not as a user called "global".
+                label = GLOBAL_ROW_TEXT if is_marker(own[n - 1]) else                     f"SNMP user {self._snmp_user_line(own[n - 1]).split()[0]}"
+                if prompt_yes(f"      Delete {label}? [y/N]: "):
                     rows.pop(off + n - 1)
                 continue
             old = own[n - 1] if isinstance(own[n - 1], dict) else {}
@@ -291,7 +293,9 @@ class SnmpPages:
                 if n is None:
                     continue
                 if choice == "d":
-                    if prompt_yes(f"      Delete {clean_for_terminal(str(own[n - 1]))[:60]}? [y/N]: "):
+                    # The invalid "global" row (Global page only) shows its note, not a bare "global".
+                    label = GLOBAL_ROW_TEXT if is_marker(own[n - 1]) else clean_for_terminal(str(own[n - 1]))[:60]
+                    if prompt_yes(f"      Delete {label}? [y/N]: "):
                         rows.pop(off + n - 1)
                     continue
             else:

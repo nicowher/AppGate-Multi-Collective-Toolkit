@@ -57,18 +57,21 @@ MAC_RE = re.compile(r"link/ether\s+([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
 class SNMPEngineFetcher(SSHSession):
     """SSH helpers for menu 1 steps 4 and 7: read the engine ID, and purge persistent USM rows."""
     def get_engine_id(
-        self, host: Union[str, Sequence[str]], *, restart_snmpd: bool = True
+        self, host: Union[str, Sequence[str]], *, restart_snmpd: bool = True, restart_if_stale: bool = False
     ) -> str:
         """Step 4: SSH to the session address (fallbacks in Target.ssh_endpoints). Read oldEngineID, match MAC.
 
         restart_snmpd=False skips the snmpd bounce (used for DRY_RUN preview).
+        restart_if_stale (live, box already pinned in step 3): read without a
+        restart, and restart only if the engine ID is not type 3 yet, because a
+        pin made earlier takes effect only after snmpd restarts.
         """
         if not self.ssh_user or not self.ssh_password:
             raise ValueError("SSH credentials are required to retrieve the Engine ID")
         return self._with_ssh_endpoints(
             host,
             lambda c: self._configure_and_read_engine_id(
-                c, restart_snmpd=restart_snmpd
+                c, restart_snmpd=restart_snmpd, restart_if_stale=restart_if_stale
             ),
             error="Could not retrieve Engine ID via SSH",
         )
@@ -132,11 +135,14 @@ class SNMPEngineFetcher(SSHSession):
                 sed_usm = ["/^[[:space:]]*usmUser/d"]
                 left_rows = "-e '^[[:space:]]*usmUser'"
             else:
+                # Whitespace or end of line after the name (GNU BRE), not \b: "-" and "."
+                # end a word, so \b let user SW also delete the line of SW-2 or SW.ro.
+                end = "\\([[:space:]]\\|$\\)"
                 grep_rows = " ".join(
-                    f"-e 'usmUser.*\"{pat}\"' -e 'createUser[[:space:]]\\+{pat}\\b'" for pat in pats.values()
+                    f"-e 'usmUser.*\"{pat}\"' -e 'createUser[[:space:]]\\+{pat}{end}'" for pat in pats.values()
                 )
                 sed_usm = [f"/usmUser.*\"{pat}\"/d" for pat in pats.values()]
-                sed_rows = sed_usm + [f"/createUser[[:space:]]\\+{pat}\\b/d" for pat in pats.values()]
+                sed_rows = sed_usm + [f"/createUser[[:space:]]\\+{pat}{end}/d" for pat in pats.values()]
                 left_rows = " ".join(f"-e 'usmUser.*\"{pat}\"'" for pat in pats.values())
             # print(f"DEBUG step7: purge scope={'all users' if drop_others else 'listed users'}")
             backup = {}
@@ -271,9 +277,13 @@ class SNMPEngineFetcher(SSHSession):
         return False
 
     def _configure_and_read_engine_id(
-        self, client: paramiko.SSHClient, *, restart_snmpd: bool = True
+        self, client: paramiko.SSHClient, *, restart_snmpd: bool = True, restart_if_stale: bool = False
     ) -> Optional[str]:
-        """Live run restarts snmpd first so engineIDType 3 is active, then reads oldEngineID. Preview reads only."""
+        """Live run restarts snmpd first so engineIDType 3 is active, then reads oldEngineID. Preview reads only.
+
+        restart_if_stale: no restart first; one restart and a second read only
+        when the engine ID does not match the MAC yet (see get_engine_id).
+        """
         tag = self._tag() or "snmpd"
         if restart_snmpd:
             self._log(f"{tag}: restarting snmpd...", noise=True)
@@ -313,6 +323,9 @@ class SNMPEngineFetcher(SSHSession):
                 f"{tag}: engine ID is not RFC 3411 type-3 yet "
                 f"(expected ...03{expected_suffix}, got {engine_id})"
             )
+            if restart_if_stale and not restart_snmpd:
+                self._log(f"{tag}: engineIDType 3 is pinned but not active yet; restarting snmpd")
+                return self._configure_and_read_engine_id(client, restart_snmpd=True)
             if not restart_snmpd:
                 self._log(
                     f"{tag}: dry-run — using current engine ID; live run pins "

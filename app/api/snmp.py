@@ -51,19 +51,58 @@ class SnmpMixin:
         )
 
     @staticmethod
+    def _snmpd_conf(appliance: Dict[str, Any]) -> str:
+        """The appliance's snmpd.conf text, or "" when snmpServer is missing, null or not an object.
+
+        A GET can return "snmpServer": null on a box with no SNMP set up;
+        .get("snmpServer", {}) then gave None and the next .get raised.
+        """
+        snmp = appliance.get("snmpServer")
+        # print(f"DEBUG snmp: snmpServer type={type(snmp).__name__}")
+        return str(snmp.get("snmpd.conf") or "") if isinstance(snmp, dict) else ""
+
+    @staticmethod
     def _snmpd_lines_without_engine_pins(appliance: Dict[str, Any]) -> list:
         """Current snmpd.conf minus engine pins (and v1/v2c lines when STRIP_V1V2_COMMUNITIES is on), so step 3 leaves exactly one engineIDType line."""
-        existing_conf = appliance.get("snmpServer", {}).get("snmpd.conf", "")
+        existing_conf = SnmpMixin._snmpd_conf(appliance)
         lines = existing_conf.splitlines() if existing_conf else []
         drop = SnmpMixin._engine_pin_patterns() + SnmpMixin._community_patterns()
         return [line for line in lines if not SnmpMixin._line_dropped(line, drop)]
 
-    def ensure_engine_id_type3(self, appliance_id: Optional[str] = None) -> None:
-        """Pin engineIDType via API before SSH reads oldEngineID."""
+    @staticmethod
+    def _engine_type_pinned(appliance: Dict[str, Any]) -> bool:
+        """True when the step 3 PUT would change nothing that matters: SNMP is on and the only engine pin is engineIDType 3.
+
+        Also False while a v1/v2c line is still there with STRIP_V1V2_COMMUNITIES
+        on, because the pin PUT is what strips it before step 4.
+        """
+        snmp = appliance.get("snmpServer")
+        if not isinstance(snmp, dict) or not snmp.get("enabled"):
+            return False
+        lines = str(snmp.get("snmpd.conf") or "").splitlines()
+        if any(SnmpMixin._line_dropped(ln, SnmpMixin._community_patterns()) for ln in lines):
+            return False
+        pins = [ln for ln in lines if SnmpMixin._line_dropped(ln, SnmpMixin._engine_pin_patterns())]
+        return len(pins) == 1 and re.fullmatch(rf"(?i)engineIDType\s+{ENGINE_ID_TYPE}", pins[0].strip()) is not None
+
+    def engine_id_type3_set(self, appliance_id: Optional[str] = None) -> bool:
+        """Preview, read-only: whether step 3 would find engineIDType 3 already pinned (see _engine_type_pinned)."""
+        return self._engine_type_pinned(self._get_appliance(appliance_id))
+
+    def ensure_engine_id_type3(self, appliance_id: Optional[str] = None) -> bool:
+        """Pin engineIDType via API before SSH reads oldEngineID. Returns True when it PUT, False when already pinned.
+
+        An already pinned box is left alone: the PUT made cz-configd rewrite
+        snmpd.conf and step 4 restart snmpd on every rerun for no change.
+        """
         appliance = self._get_appliance(appliance_id)
+        if self._engine_type_pinned(appliance):
+            # print(f"DEBUG step3: appliance={appliance_id} engineIDType already pinned, no PUT")
+            return False
         lines = self._snmpd_lines_without_engine_pins(appliance)
         lines.append(f"engineIDType {ENGINE_ID_TYPE}")
         self._put_snmpd_conf(appliance, "\n".join(lines), enabled=True)
+        return True
 
     @staticmethod
     def _require_snmp_keys(cfg: SnmpConfig, keys: Dict[str, Tuple[str, str]]) -> None:
@@ -95,7 +134,7 @@ class SnmpMixin:
         context: Dict[str, str], replace: bool,
     ) -> Tuple[List[str], List[str]]:
         """New snmpd.conf lines and removed lines for this appliance (core.snmp_model.build_snmpd_conf)."""
-        existing = appliance.get("snmpServer", {}).get("snmpd.conf", "") or ""
+        existing = self._snmpd_conf(appliance)
         drop = self._engine_pin_patterns() + self._community_patterns()
         return build_snmpd_conf(
             existing, cfg, keys, self._snmp_context(appliance, context),
@@ -149,8 +188,10 @@ class SnmpMixin:
             if not re.fullmatch(SNMP_NAME_RE, name or ""):
                 raise AppliancePutError("Refusing SNMP user; it must match SNMP_NAME_RE")
         appliance = self._get_appliance(appliance_id)
-        existing = appliance.get("snmpServer", {}).get("snmpd.conf", "")
-        pats = [re.compile(rf"^\s*createUser\s+{re.escape(n)}\b", re.I) for n in names]
+        existing = self._snmpd_conf(appliance)
+        # Whitespace or end of line after the name, not \b: "-" and "." end a word,
+        # so \b let user SW also strip the line of SW-2 or SW.ro.
+        pats = [re.compile(rf"^\s*createUser\s+{re.escape(n)}(?=\s|$)", re.I) for n in names]
         kept = [line for line in existing.splitlines() if not any(p.match(line) for p in pats)]
         self._put_snmpd_conf(appliance, "\n".join(kept), enabled=True)
 

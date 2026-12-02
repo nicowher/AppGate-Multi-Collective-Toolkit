@@ -314,11 +314,15 @@ def ssh_session_pool():
     NTP service and verifies on the same one. All pooled sessions are closed when
     the run ends, including on Ctrl+C or an error. A nested call reuses the pool.
     """
-    global _POOL
+    global _POOL, _auth_failures
     with _POOL_LOCK:
         owner = _POOL is None
         if owner:
             _POOL = {}
+            # Each menu run gets its own wrong-password budget. The count used to
+            # last the whole toolkit session, so after SSH_AUTH_FAIL_CAP misses no
+            # later run offered the retry. One run still stops before SSHBRUTE.
+            _auth_failures = 0
     try:
         yield
     finally:
@@ -485,7 +489,10 @@ class SSHSession:
         Password auth first; keyboard-interactive is the fallback some
         AppGate boxes require. Inside ssh_session_pool a live session for the
         same user, password and address is reused (no new login). A session is
-        checked for life before fn runs; fn is never re-run after it started.
+        checked for life before fn runs, and this call runs fn at most once.
+        An SSHException or OSError raised once fn has started (a session
+        dropped mid-step) returns False, "connected but failed": the next
+        address is not tried, so the work never runs twice on one box.
         fresh=True always opens a new login and does not pool it (harden's
         recheck after the cz-configd restart).
         """
@@ -493,6 +500,9 @@ class SSHSession:
         client = _pool_take(key)
         reused = client is not None
         keep = False
+        # Set once fn runs: a connection error after that is a failed step on this
+        # box, not a connect miss, so the next address must not run fn again.
+        started = False
         if not reused:
             client = paramiko.SSHClient()
             self._apply_host_key_policy(client)
@@ -522,6 +532,7 @@ class SSHSession:
             else:
                 self._log(f"{self._tag(ip)} new login; {_negotiated_ssh(client.get_transport())}", noise=True)
             self._mark_ssh("", "ok")
+            started = True
             result = fn(client)
             keep = key is not None
             return result
@@ -545,10 +556,14 @@ class SSHSession:
             self._mark_ssh("hostkey", "host key mismatch")
             return None
         except (socket.gaierror, OSError, socket.timeout, TimeoutError) as exc:
+            if started:
+                return self._dropped_mid_step(ip, exc)
             self._ssh_fail_kind = "network"
             self._last_reason = ssh_failure_kind(exc)
             self._log(f"{self._tag(ip)} {type(exc).__name__}: {exc}", noise=True)
         except paramiko.SSHException as exc:
+            if started:
+                return self._dropped_mid_step(ip, exc)
             cnsa = _cnsa_reason(exc)
             if cnsa:
                 self._mark_ssh("cnsa", cnsa)
@@ -567,6 +582,18 @@ class SSHSession:
                 except OSError:
                     pass
         return None
+
+    def _dropped_mid_step(self, ip: str, exc: BaseException) -> bool:
+        """The session failed after the work started: record it and return False ("connected but failed").
+
+        Returning None here made _with_ssh_endpoints try the next address and
+        run the same work again (a second snmpd restart, ACAS script or password
+        set on the same box).
+        """
+        self._mark_ssh("dropped", "session dropped mid-step")
+        # print(f"DEBUG ssh: {ip} dropped mid-step ({type(exc).__name__})")
+        self._log(f"{self._tag(ip)} session dropped mid-step: {type(exc).__name__}: {str(exc)[:SSH_LOG_PREVIEW]}")
+        return False
 
     def _verify_transport_host_key(self, client, ip: str, remote_key) -> None:
         """Transport.connect skips SSHClient host-key checks — apply the same policy."""
@@ -596,6 +623,7 @@ class SSHSession:
 
         transport = None
         sock = None
+        started = False  # see _with_ssh: an error after fn started is not a connect miss
         client = paramiko.SSHClient()
         self._apply_host_key_policy(client)
         try:
@@ -613,12 +641,15 @@ class SSHSession:
             self._log(f"{self._tag(ip)} new login (keyboard-interactive); {_negotiated_ssh(transport)}", noise=True)
             self._mark_ssh("", "ok")
             client._transport = transport
+            started = True
             return fn(client)
         except paramiko.AuthenticationException:
             self._ssh_fail_kind = "auth"
             self._last_reason = "auth failed"
             # print(f"DEBUG ssh: kbd-int auth failed ip={ip!r}")
         except (paramiko.SSHException, OSError, socket.timeout, TimeoutError) as exc:
+            if started:
+                return self._dropped_mid_step(ip, exc)
             if not self._ssh_fail_kind:
                 self._mark_ssh("network", ssh_failure_kind(exc))
             self._log(
@@ -689,7 +720,8 @@ class SSHSession:
             # print(f"DEBUG ssh_endpoints: {self._tag(addr)} try {i + 1}/{len(addrs)}")
             result = self._with_ssh(addr, fn, fresh=fresh)
             if result is False:
-                raise ValueError(f"{error} (connected but failed) ({label or addr})")
+                why = "; session dropped mid-step" if self._ssh_fail_kind == "dropped" else ""
+                raise ValueError(f"{error} (connected but failed{why}) ({label or addr})")
             if result is not None:
                 if DEBUG:
                     self._log(f"{self._tag(addr)} ok")

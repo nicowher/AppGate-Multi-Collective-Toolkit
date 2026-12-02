@@ -179,9 +179,18 @@ def download_vendor_wheels() -> None:
         timeout=VENDOR_DOWNLOAD_TIMEOUT,
     )
     os.makedirs(VENDOR_SITE, exist_ok=True)
-    for name in os.listdir(VENDOR_WHEELS):
-        if name.endswith(".whl"):
-            _extract_wheel(os.path.join(VENDOR_WHEELS, name), VENDOR_SITE)
+    # Same rule as ensure_vendor_site: pip checked only what it just downloaded,
+    # and a wheel left from an older pin (or placed in the folder) was unpacked
+    # unchecked and became importable. Every wheel is checked before any extract.
+    pins = _pinned_wheels()
+    wheels = [name for name in sorted(os.listdir(VENDOR_WHEELS)) if name.endswith(".whl")]
+    for name in wheels:
+        allowed = pins.get(_wheel_name_version(name)) or set()
+        # print(f"DEBUG menu D: wheel={name!r} pinned={bool(allowed)}")
+        if not allowed or _file_sha256(os.path.join(VENDOR_WHEELS, name)) not in allowed:
+            raise ValueError(f"Refusing wheel not in the pin: {name}. Remove it from {VENDOR_WHEELS} and run menu D again.")
+    for name in wheels:
+        _extract_wheel(os.path.join(VENDOR_WHEELS, name), VENDOR_SITE)
     ensure_vendor_site()
     print(f"Unpacked wheels into {VENDOR_SITE}", file=sys.stderr)
 

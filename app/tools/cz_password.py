@@ -8,7 +8,6 @@ the new hash. credentials.json is updated only when every selected box accepts i
 import json
 import os
 import sys
-import tempfile
 import time
 
 _APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +28,7 @@ from core.run import (
     ssh_failure_reason,
 )
 from config import (
+    CREDENTIALS_BACKUP_KEEP,
     CZ_PASSWORD_VERIFY_DELAY,
     DEBUG,
     SSH_CONCURRENCY,
@@ -294,24 +294,22 @@ def _save_passwords(
             file=sys.stderr,
         )
         return
-    text = json.dumps(data, indent=2) + "\n"
+    # Same writer and backup as menu C: the file is made owner-only and checked
+    # before it replaces credentials.json, and the old copy goes to the backup
+    # folder. Copying the old mode kept a group- or world-readable file that way.
+    from tools.credentials.document import backup_file, write_document
+    from tools.credentials.rules import BACKUP_FOLDER
+
     try:
-        mode = os.stat(CREDENTIALS_PATH).st_mode & 0o777
-    except OSError:
-        mode = 0o600
-    tmp = ""
+        backup_file(CREDENTIALS_PATH, BACKUP_FOLDER, CREDENTIALS_BACKUP_KEEP)
+    except (OSError, RuntimeError) as exc:
+        # The write below is atomic, so a missing backup does not risk the file;
+        # recording the password the boxes now use matters more.
+        print(f"      No backup of credentials.json ({type(exc).__name__}); saving anyway.", file=sys.stderr)
     try:
-        fd, tmp = tempfile.mkstemp(prefix="credentials.", suffix=".tmp", dir=os.path.dirname(CREDENTIALS_PATH))
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, CREDENTIALS_PATH)
+        # print(f"DEBUG czpw save: writing {os.path.basename(CREDENTIALS_PATH)}")
+        write_document(CREDENTIALS_PATH, data)
     except Exception as exc:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
         # The boxes already run the new password. Say so, or the operator retries with the old one.
         # Only the error type and OS reason are shown; the file text holds passwords.
         reason = getattr(exc, "strerror", None) or type(exc).__name__

@@ -345,5 +345,84 @@ class MainMenuTests(unittest.TestCase):
         self.assertEqual(run._recent_change_note(box), "")
 
 
+class PreLoginPromptTests(unittest.TestCase):
+    """Q and Enter at the add-another and added-FQDN prompts, before any login."""
+
+    def _answers(self, fn, answers):
+        it = iter(answers)
+        with mock.patch("builtins.input", lambda *_: next(it)),                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            return fn()
+
+    def test_add_another_q_cancels(self) -> None:
+        from core import prompts
+
+        with self.assertRaises(SystemExit) as cm:
+            self._answers(lambda: prompts._ask_add_another("x: "), ["q"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertTrue(self._answers(lambda: prompts._ask_add_another("x: "), ["y"]))
+        self.assertFalse(self._answers(lambda: prompts._ask_add_another("x: "), [""]))
+
+    def test_added_fqdn_enter_drops_q_cancels(self) -> None:
+        from core import prompts
+
+        self.assertEqual(self._answers(lambda: prompts._ask_added_fqdn(4), [""]), "")
+        with self.assertRaises(SystemExit):
+            self._answers(lambda: prompts._ask_added_fqdn(4), ["Q"])
+        got = self._answers(lambda: prompts._ask_added_fqdn(4), ["not a host!", "ctrl.example.com"])
+        self.assertEqual(got, "ctrl.example.com")
+
+
+class MenuCBackTests(unittest.TestCase):
+    """Menu C's Controller FQDN and IP prompts: B keeps the current value instead of being refused."""
+
+    def test_b_keeps_fqdn_and_ip(self) -> None:
+        from tools import credentials_editor as ce
+
+        with mock.patch.object(ce, "load_document", lambda path: ({"collectives": []}, None)):
+            ed = ce.CredentialsEditor("unused.json")
+        with mock.patch("builtins.input", lambda *_: "b"), mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(ed._ask_fqdn("ctrl.example.com", None), "ctrl.example.com")
+            self.assertEqual(ed._ask_fqdn("", None), "")
+            self.assertEqual(ed._ask_agip("192.0.2.10"), "192.0.2.10")
+
+
+class TypedYesTests(unittest.TestCase):
+    """The shared YES confirm asks again on a wrong answer; only exact YES applies."""
+
+    def _run(self, answers):
+        from core.utils import confirm_typed_yes
+
+        it = iter(answers)
+        err = io.StringIO()
+        with mock.patch("builtins.input", lambda *_: next(it)), mock.patch("sys.stderr", err):
+            return confirm_typed_yes("x: "), err.getvalue()
+
+    def test_reasks_then_applies_or_cancels(self) -> None:
+        ok, err = self._run(["yes", "y", "YES"])
+        self.assertTrue(ok)
+        self.assertEqual(err.count("Type YES in capitals"), 2)
+        for cancel in ("", "n", "No", "q", "QUIT"):
+            self.assertFalse(self._run([cancel])[0], cancel)
+        self.assertFalse(self._run(["Y"])[0])
+
+    def test_ctrl_c_at_typed_yes_is_a_prompt_wait(self) -> None:
+        """core.ui installs input() under its own name, so a prompt helper needs no entry of its own."""
+        import sys as _sys
+
+        import main
+        from core import ui  # noqa: F401 - installs the input wrapper
+        from core import utils
+
+        seen = []
+
+        def raw(_prompt=""):
+            seen.append(main._in_stdin_wait(_sys._getframe()))
+            return "n"
+
+        with mock.patch.object(ui, "_builtin_input", raw), mock.patch("sys.stderr", io.StringIO()):
+            utils.confirm_typed_yes("Type YES: ")
+        self.assertEqual(seen, [True])
+
+
 if __name__ == "__main__":
     unittest.main()

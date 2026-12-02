@@ -69,22 +69,28 @@ def _scalar_change(name: str, a: Any, b: Any, *, secret: bool, existed: bool = T
     return f"{name}: {_show(a)} -> {_show(b)}"
 
 
-def _global_change(before: Any, after: Any) -> List[str]:
-    """One line when a list gained or lost the "global" entry (core.overrides), else nothing."""
+def _global_change(before: Any, after: Any, top: bool = False) -> List[str]:
+    """One line when a list gained or lost the "global" entry (core.overrides), else nothing.
+
+    top is the Global bucket: there the entry is invalid (the tools stop with
+    E21), so it was never "included"; the line names it as invalid instead.
+    """
     was, now = split_global(before)[0], split_global(after)[0]
     if was == now:
         return []
+    if top:
+        return ['added an invalid "global" entry' if now else 'removed the invalid "global" entry']
     return ["global entries: " + ("included (global list plus these)" if now else "no longer included")]
 
 
-def _own_only(fn: Callable[[Any, Any], List[str]]) -> Callable[[Any, Any], List[str]]:
+def _own_only(fn: Callable[[Any, Any], List[str]], top: bool = False) -> Callable[[Any, Any], List[str]]:
     """A list diff that first reports the "global" entry, then compares only the own rows.
 
     Without this the entry would read as a server, user or line added or
     removed.
     """
     def wrapped(before: Any, after: Any) -> List[str]:
-        return _global_change(before, after) + fn(split_global(before)[1], split_global(after)[1])
+        return _global_change(before, after, top) + fn(split_global(before)[1], split_global(after)[1])
     return wrapped
 
 
@@ -138,8 +144,8 @@ def _allow_row_label(row: Any) -> str:
     return clean_for_terminal(f"{row.get('address')}/{row.get('netmask')} on {nic}")
 
 
-def _allow_changes(before: Any, after: Any) -> List[str]:
-    """Allowed-sources rows matched by type, slot and address/netmask/NIC: added and removed rows, one line each."""
+def _allow_changes(before: Any, after: Any, top: bool = False) -> List[str]:
+    """Allowed-sources rows matched by type, slot and address/netmask/NIC: added and removed rows, one line each. top: the Global bucket (see _global_change)."""
     a_src = before if isinstance(before, dict) else {}
     b_src = after if isinstance(after, dict) else {}
     lines: List[str] = []
@@ -156,7 +162,7 @@ def _allow_changes(before: Any, after: Any) -> List[str]:
             where = f"{clean_for_terminal(str(kind))} > {clean_for_terminal(str(slot))}"
             if b_val is not None and not isinstance(b_val, list) and a_val != b_val:
                 lines.append(f"{where}: not a list ({type(b_val).__name__}); edit or delete it")
-            lines += [f"{where}: {line}" for line in _global_change(a_val, b_val)]
+            lines += [f"{where}: {line}" for line in _global_change(a_val, b_val, top)]
             lines += [f"{where}: added {r}" for r in b_rows if r not in a_rows]
             lines += [f"{where}: removed {r}" for r in a_rows if r not in b_rows]
     return lines
@@ -225,8 +231,11 @@ def _snmp_extra_changes(before: Any, after: Any) -> List[str]:
 _SECTIONED = ("collectives", "ntp_servers", "allowed_sources", "snmp_users", "snmp_system", "snmp_extra_lines")
 
 
-def _bucket_changes(before: Dict[str, Any], after: Dict[str, Any], indent: str) -> List[str]:
-    """One bucket (Global or a collective): its fields, then NTP servers and Allowed sources as sub-sections."""
+def _bucket_changes(before: Dict[str, Any], after: Dict[str, Any], indent: str, top: bool = False) -> List[str]:
+    """One bucket (Global or a collective): its fields, then NTP servers and Allowed sources as sub-sections.
+
+    top is True for the Global bucket, so a "global" entry there is reported as invalid, not as included.
+    """
     lines: List[str] = []
     for key in list(after) + [k for k in before if k not in after]:
         if key in _SECTIONED:
@@ -240,15 +249,15 @@ def _bucket_changes(before: Dict[str, Any], after: Dict[str, Any], indent: str) 
         line = _scalar_change(str(key), a, b, secret=key in SECRET_KEYS, existed=key in before)
         if line:
             lines.append(indent + line)
-    ntp = _own_only(_ntp_changes)(before.get("ntp_servers"), after.get("ntp_servers"))
+    ntp = _own_only(_ntp_changes, top)(before.get("ntp_servers"), after.get("ntp_servers"))
     if ntp:
         lines += [f"{indent}NTP servers:"] + [f"{indent}  {line}" for line in ntp]
-    allow = _allow_changes(before.get("allowed_sources"), after.get("allowed_sources"))
+    allow = _allow_changes(before.get("allowed_sources"), after.get("allowed_sources"), top)
     if allow:
         lines += [f"{indent}Allowed sources:"] + [f"{indent}  {line}" for line in allow]
-    for title, fn, key in (("SNMP users", _own_only(_snmp_user_changes), "snmp_users"),
+    for title, fn, key in (("SNMP users", _own_only(_snmp_user_changes, top), "snmp_users"),
                            ("SNMP system info", _snmp_system_changes, "snmp_system"),
-                           ("SNMP extra lines", _own_only(_snmp_extra_changes), "snmp_extra_lines")):
+                           ("SNMP extra lines", _own_only(_snmp_extra_changes, top), "snmp_extra_lines")):
         found = fn(before.get(key), after.get(key))
         if found:
             lines += [f"{indent}{title}:"] + [f"{indent}  {line}" for line in found]
@@ -268,7 +277,7 @@ def describe_changes(
     one renamed with its password cleared.
     """
     lines: List[str] = []
-    glob = _bucket_changes(before, after, "  ")
+    glob = _bucket_changes(before, after, "  ", top=True)
     if glob:
         lines += ["Global:"] + glob
     a_cols = before.get("collectives") if isinstance(before.get("collectives"), list) else []

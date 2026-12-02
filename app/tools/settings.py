@@ -16,7 +16,7 @@ if _APP_DIR not in sys.path:
 
 import config
 from config import YES_ANSWERS
-from core.utils import display_path, print_error
+from core.utils import confirm_typed_yes, display_path, print_error
 
 CONFIG_PATH = os.path.join(_APP_DIR, "config.py")
 
@@ -160,8 +160,11 @@ def main() -> bool:
                 first = input(
                     "      INSECURE_API=True skips the Controller CA. Continue? [y/N]: "
                 ).strip().lower()
-                second = input("      Type YES to skip Controller certificate checks: ").strip()
-                if first not in YES_ANSWERS or second != "YES":
+                # YES is asked only after y (it used to be asked after N too). A wrong
+                # answer asks again (core.utils.confirm_typed_yes); N, Q or Enter cancels.
+                if first not in YES_ANSWERS or not confirm_typed_yes(
+                    "      Type YES to skip Controller certificate checks (N cancels): "
+                ):
                     print("      Save cancelled.")
                     continue
             if not values.get("CNSA_STRICT", True) and getattr(config, "CNSA_STRICT", True):

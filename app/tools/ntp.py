@@ -302,6 +302,21 @@ def _ntpdata_ok(output: str, servers: list) -> bool:
     return True
 
 
+def _server_verified(output: str, server: dict) -> bool:
+    """One server's own chronyc output: in sync (see _ntpdata_ok), and with a key, authenticated with valid replies.
+
+    With a key, in sync is not enough: a box without the keyed line still
+    synced unauthenticated and passed.
+    """
+    if not _ntpdata_ok(output, [server]):
+        return False
+    if not _keyed_servers([server]):
+        return True
+    counters = _ntp_counters(output)
+    # print(f"DEBUG ntp verify: {server.get('hostname')} auth={counters['authenticated']} valid_rx={counters['valid_rx']}")
+    return counters["authenticated"] == "yes" and counters["valid_rx"] > 0
+
+
 def _already_set(client, target: Target, servers: list, overwrite: bool) -> bool:
     """True when Add would change nothing on this box (same hostnames, key type, key number, key present).
 
@@ -539,54 +554,69 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         interval = max(1, int(NTP_VERIFY_INTERVAL))
         time.sleep(NTP_VERIFY_DELAY)
         tries = 0
+        # Every configured server is checked on its own output. One combined
+        # ntpdata judged only the first Stratum line and passed when any name
+        # appeared, so a second server that never answered still passed (and in
+        # the other order a good box failed). Servers already verified are not
+        # asked again; all re-checks reuse this box's pooled session.
+        pending = [s for s in servers if str((s or {}).get("hostname") or "").strip()]
+        outputs: Dict[str, str] = {}
         while True:
             tries += 1
-            try:
-                out = session.ntpdata(target, servers)
-            except Exception as exc:
-                raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
-            counters = _ntp_counters(out)
-            # With a key, in sync is not enough: the key must be in use. A box
-            # without the keyed line still synced unauthenticated and passed.
-            verified = _ntpdata_ok(out, servers) and (
-                not keyed or (counters["authenticated"] == "yes" and counters["valid_rx"] > 0)
-            )
-            last = verified or time.monotonic() + interval > deadline
+            still = []
+            for server in pending:
+                try:
+                    out = session.ntpdata(target, [server])
+                except Exception as exc:
+                    raise RuntimeError(f"chronyc ntpdata: {exc}") from exc
+                outputs[str(server.get("hostname"))] = out
+                if not _server_verified(out, server):
+                    still.append(server)
+            pending = still
+            last = not pending or time.monotonic() + interval > deadline
             if DEBUG:
-                if tries == 1 or last:
+                for server in (servers if (tries == 1 or last) else []):
+                    out = outputs.get(str((server or {}).get("hostname")), "")
                     print(f"      DEBUG ntpdata {target.label()} try {tries}: {out[:SSH_LOG_PREVIEW]!r}", file=sys.stderr)
-                    _ntpdata_debug(target.label(), out, servers)
-                else:
+                    _ntpdata_debug(target.label(), out, [server])
+                if not (tries == 1 or last):
                     # One line between the first and last try: the full block repeated
                     # every few seconds buried the result.
-                    print(f"      DEBUG ntpdata {target.label()} try {tries}: stratum {_strata(out) or '?'}, not in sync yet",
-                          file=sys.stderr)
+                    names = ", ".join(str(s.get("hostname")) for s in pending)
+                    print(f"      DEBUG ntpdata {target.label()} try {tries}: not in sync yet: {names}", file=sys.stderr)
             if last:
                 break
             time.sleep(interval)
         waited = int(round(time.monotonic() - started))
-        if not verified:
+        if pending:
+            # The first server that did not verify decides the reason; all of them are named.
+            server = pending[0]
+            name = str(server.get("hostname"))
+            others = [str(s.get("hostname")) for s in pending[1:]]
+            also = f" (also not verified: {', '.join(others)})" if others else ""
+            out = outputs.get(name, "")
             preview = " | ".join(ln.strip() for ln in (out or "").splitlines() if ln.strip())[:SSH_LOG_PREVIEW]
-            print(f"      {target.label()}: chronyc: {preview or '(empty)'}", file=sys.stderr)
+            print(f"      {target.label()}: chronyc ({name}): {preview or '(empty)'}", file=sys.stderr)
             counters = _ntp_counters(out)
-            # print(f"DEBUG ntp {target.label()}: counters={counters}")
-            if keyed and _ntpdata_ok(out, servers) and counters["authenticated"] != "yes":
+            server_keyed = bool(_keyed_servers([server]))
+            # print(f"DEBUG ntp {target.label()}: {name} counters={counters}")
+            if server_keyed and _ntpdata_ok(out, [server]) and counters["authenticated"] != "yes":
                 # In sync, but not with the key: the keyed line is not in use.
-                _fail(target, f"chrony is in sync but not authenticated with the NTP key after {waited} s "
-                              f"(Authenticated: {counters['authenticated'] or '?'}); reboot the box or run menu 5 again",
+                _fail(target, f"chrony is in sync with {name} but not authenticated with the NTP key after {waited} s "
+                              f"(Authenticated: {counters['authenticated'] or '?'}); reboot the box or run menu 5 again{also}",
                       code="E17")
             elif counters["seen"] and counters["rx"] > 0 and counters["valid_rx"] == 0:
                 # Replies arrive and are thrown away: the path is fine, the key is not.
-                _fail(target, f"NTP server replies were rejected in {waited} s (RX {counters['rx']}, valid RX 0, "
+                _fail(target, f"NTP server replies were rejected for {name} in {waited} s (RX {counters['rx']}, valid RX 0, "
                               f"authenticated {counters['authenticated'] or '?'}); check the NTP key, keyType and keyNo "
-                              "on the box and the server", code="E17")
-            elif _ntpdata_not_answered(out, servers):
+                              f"on the box and the server{also}", code="E17")
+            elif _ntpdata_not_answered(out, [server]):
                 # Configured on the box, but no reply: a network path problem, not the setting.
-                _fail(target, f"chrony has the server but got no reply in {waited} s (Stratum 0, Reach 0"
+                _fail(target, f"chrony has {name} but got no reply in {waited} s (Stratum 0, Reach 0"
                               f"{', RX 0' if counters['seen'] else ''}); "
-                              "check that this box can reach the NTP server on UDP 123", code="E17")
+                              f"check that this box can reach the NTP server on UDP 123{also}", code="E17")
             else:
-                _fail(target, f"chronyc ntpdata did not show the configured server in sync after {waited} s", code="E17")
+                _fail(target, f"chronyc ntpdata did not show {name} in sync after {waited} s{also}", code="E17")
             return
         # print(f"DEBUG ntp {target.label()}: verified after {tries} check(s), {waited} s")
         removed = False

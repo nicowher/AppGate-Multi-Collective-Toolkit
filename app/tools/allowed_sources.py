@@ -25,7 +25,6 @@ if _APP_DIR not in sys.path:
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from api.appgate import AppliancePutError
 from config import (
     ALLOW_SOURCES_LOCKOUT_HTTPS,
     ALLOW_SOURCES_LOCKOUT_SSH,
@@ -65,6 +64,7 @@ from core.run import (
 )
 from core.utils import (
     run_tool,
+    confirm_typed_yes,
     halt,
     load_credentials,
     prompt_yes,
@@ -623,8 +623,8 @@ def _confirm_replace(
     if first not in YES_ANSWERS:
         print("      Cancelled.")
         raise SystemExit(0)
-    second = input("      Type YES to confirm replace: ").strip()
-    if second != "YES":
+    # A wrong answer asks again (core.utils.confirm_typed_yes); only N, Q or Enter cancels.
+    if not confirm_typed_yes("      Type YES to confirm replace (N cancels): "):
         print("      Cancelled.")
         raise SystemExit(0)
 
@@ -667,7 +667,7 @@ def _confirm_narrowing(
             print(f"        {target.label()}  {_parent_label(parent)}: {_fmt(rows)}", file=sys.stderr)
     if not prompt_yes("\n      Limit these slots? [y/N]: "):
         return False
-    return input("      Type YES to confirm: ").strip() == "YES"
+    return confirm_typed_yes("      Type YES to confirm (N cancels): ")
 
 
 def _plan_all(selected: List[Target], collectives: list) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
@@ -813,11 +813,7 @@ def _apply_live(
                     f"      DEBUG allow: {target.label()} counts={counts!r} desired={desired!r}",
                     file=sys.stderr,
                 )
-        except AppliancePutError as exc:
-            _fail(target, str(exc))
-            rollback_prior(done)
-            break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a guard refusal (AppliancePutError) or any other error stops the same way
             _fail(target, str(exc))
             rollback_prior(done)
             break

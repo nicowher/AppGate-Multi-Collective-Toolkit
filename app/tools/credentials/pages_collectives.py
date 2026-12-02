@@ -101,10 +101,19 @@ class CollectivePages:
         return False
 
     def _ask_fqdn(self, current: str, skip: Optional[Dict[str, Any]]) -> str:
-        """FQDN prompt with the host check and the duplicate check. Enter keeps current; with no current value it returns "" (cancel)."""
+        """FQDN prompt with the host check and the duplicate check.
+
+        Enter or B keeps the current value; with no current value both return
+        "" (cancel). B is "back" on every other menu C page, so it must not be
+        refused here as a bad FQDN.
+        """
         print(f"      {field_hint('fqdn')}")
+        hint = f"[{current}] (Enter or B keeps)" if current else "[Enter or B cancels]"
         while True:
-            value = _ask(f"      Controller FQDN [{current or 'Enter cancels'}]: ") or current
+            raw = _ask(f"      Controller FQDN {hint}: ")
+            if raw.lower() == "b":
+                return current
+            value = raw or current
             if not value:
                 return ""
             problem = field_error("fqdn", value, {}, self.doc)
@@ -117,11 +126,11 @@ class CollectivePages:
             return value
 
     def _ask_agip(self, current: str) -> str:
-        """Controller IP prompt. Enter keeps; 'clear' removes it."""
+        """Controller IP prompt. Enter or B keeps (B is "back" everywhere else in menu C); 'clear' removes it."""
         print(f"      {field_hint('agip')}")
         while True:
-            raw = _ask(f"      Controller IP [{current or 'none'}] (Enter keeps, '{CLEAR_WORD}' empties): ")
-            if not raw:
+            raw = _ask(f"      Controller IP [{current or 'none'}] (Enter or B keeps, '{CLEAR_WORD}' empties): ")
+            if not raw or raw.lower() == "b":
                 return current
             if raw.lower() == CLEAR_WORD:
                 return ""
