@@ -4,6 +4,8 @@ __pycache__/
 *.pyc
 app/vendor/wheels/
 app/vendor/site/
+app/vendor/site.new/
+app/vendor/site.old/
 app/vendor/RELEASE
 app/vendor/*.zip
 reports/*.json

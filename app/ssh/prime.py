@@ -5,18 +5,22 @@ a new or changed key is asked about here (a worker thread must never prompt),
 and the address that answered is pinned for the session.
 """
 import sys
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Optional
 
-from config import DEBUG, SSH_PORT
+from config import DEBUG, SSH_PORT, SSH_PROBE_HEAD_START, SSHBRUTE_WARN_AT, SSHBRUTE_WINDOW_SEC
 from core.batch import stop_pool_early
 from core.inventory import STATUS_FAILED
 
 from .client import (
     _addr_is_ip,
     _cnsa_key_problem,
-    _host_resolves,
     _read_remote_host_key,
-    _resolved_list,
+    _resolved_addrs,
+    recent_connections,
+    seconds_until_quiet,
+    sshbrute_hint,
     paramiko,
 )
 from .hostkeys import (
@@ -41,20 +45,30 @@ def _probe_box(target) -> dict:
 
     Safe in a worker thread: it prints nothing and changes nothing on the
     target. It stops at the first address that shows a key, or at a CNSA
-    refusal (every NIC runs the same sshd), so a box costs the same connections
-    as before: one for a good admin address. The console lines are returned and
+    refusal (every NIC runs the same sshd). The console lines are returned and
     printed later, in box order, by the main thread.
+
+    The first two addresses (admin name, admin IP) are raced with a head start:
+    the second is probed only if the first has not answered within
+    SSH_PROBE_HEAD_START. A dead admin name used to be waited out in full
+    before the admin IP was tried; a healthy box still costs one connection,
+    which matters because SSHBRUTE counts them.
     """
     out = {"host": "", "key": None, "cnsa": "", "kind": "", "missed": [], "lines": []}
+    candidates = []
     for host in target.ssh_endpoints():
+        # One lookup serves the DEBUG line and the check (it used to be two).
+        found = _resolved_addrs(host)
         if DEBUG and not _addr_is_ip(host):
-            found = _resolved_list(host)
-            out["lines"].append(f"      DEBUG dns {host} -> {', '.join(found) or 'no answer'}")
-        if not _host_resolves(host):
+            out["lines"].append(f"      DEBUG dns {host} -> {', '.join(found or []) or 'no answer'}")
+        if found is None:
             out["missed"].append(f"{host} (no DNS)")
             continue
+        candidates.append(host)
+    results = _race_first_two(candidates[:2])
+    for host in candidates:
         # print(f"DEBUG find_addr: {target.label()} probe {host}")
-        key, cnsa_reason, kind = _read_remote_host_key(host)
+        key, cnsa_reason, kind = results.get(host) or _read_remote_host_key(host)
         if key is None and cnsa_reason:
             out.update(host=host, cnsa=cnsa_reason, kind=kind)
             return out
@@ -66,6 +80,42 @@ def _probe_box(target) -> dict:
         out.update(host=host, key=key)
         return out
     return out
+
+
+def _race_first_two(hosts: list) -> dict:
+    """Host-key reads for up to two addresses, the second started only if the first is slow. {host: result}.
+
+    The first address's result is preferred when both answer, so the order
+    the operator configured still decides. A read still running when the
+    other has answered is left to end on its own timeout (it sends no password).
+    """
+    if not hosts:
+        return {}
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        first = pool.submit(_read_remote_host_key, hosts[0])
+        done, _ = wait([first], timeout=SSH_PROBE_HEAD_START)
+        if done or len(hosts) < 2:
+            return {hosts[0]: first.result()}
+        second = pool.submit(_read_remote_host_key, hosts[1])
+        # print(f"DEBUG find_addr: {hosts[0]} slow; also probing {hosts[1]}")
+        results = {}
+        pending = {first: hosts[0], second: hosts[1]}
+        while pending:
+            done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+            for fut in done:
+                host = pending.pop(fut)
+                results[host] = fut.result()
+            answered = [h for h in (hosts[0], hosts[1]) if h in results and (results[h][0] is not None or results[h][1])]
+            if answered:
+                # The first address wins only if it has answered too; a slow
+                # first address is not waited for once the second has a key,
+                # and is marked so the caller does not probe it again.
+                results.setdefault(hosts[0], (None, "", f"slower than {hosts[1]}"))
+                return results
+        return results
+    finally:
+        pool.shutdown(wait=False)
 
 
 def _find_ssh_address(target, probe: Optional[dict] = None) -> bool:
@@ -152,11 +202,43 @@ def _find_ssh_address(target, probe: Optional[dict] = None) -> bool:
     target.detail = f"port {SSH_PORT}: " + (", ".join(missed) or "no address")
     print(f"      {target.label()}: {target.code} {target.error}", file=sys.stderr)
     if missed and all("timed out" in m for m in missed):
+        hint = sshbrute_hint(target)
+        # Right after this session's own connections the cause is almost
+        # always SSHBRUTE; only otherwise is the firewall or console the lead.
         print(
-            f"      {target.label()}: every address timed out; check SSHBRUTE or a firewall from the appliance console.",
+            f"      {target.label()}: every address timed out; "
+            + (hint if hint else "check SSHBRUTE or a firewall from the appliance console."),
             file=sys.stderr,
         )
     return False
+
+
+def _offer_sshbrute_wait(targets) -> None:
+    """Before any SSH: name boxes this session already connected to SSHBRUTE_WARN_AT or more times lately, and offer to wait.
+
+    Back-to-back menu runs used to lock a hardened box out for the SSHBRUTE
+    window with no warning; the operator only saw every address time out and
+    often retried, which extended the block. Waiting is offered, never forced.
+    """
+    busy = [(t, seconds_until_quiet(t)) for t in targets if recent_connections(t) >= SSHBRUTE_WARN_AT]
+    if not busy:
+        return
+    longest = int(max(wait_s for _t, wait_s in busy)) + 1
+    for target, _wait_s in busy:
+        print(f"      WARNING {target.label()}: {recent_connections(target)} SSH connections from this session in the "
+              f"last {int(SSHBRUTE_WINDOW_SEC)} s; SSHBRUTE on the box may block the next ones.", file=sys.stderr)
+    if not sys.stdin or not sys.stdin.isatty():
+        return
+    from core.utils import prompt_yes
+
+    if not prompt_yes(f"      Wait about {longest} s before connecting (safer)? [y/N]: "):
+        return
+    # print(f"DEBUG prime: waiting {longest} s for SSHBRUTE")
+    end = time.monotonic() + longest
+    while time.monotonic() < end:
+        print(f"\r      Waiting {int(end - time.monotonic())} s ...   ", end="", file=sys.stderr, flush=True)
+        time.sleep(1)
+    print("\r      Waited; connecting now.           ", file=sys.stderr)
 
 
 def iter_primed_targets(targets, collectives):
@@ -183,6 +265,7 @@ def iter_primed_targets(targets, collectives):
         "      SSH: finding each appliance's address and checking host keys before parallel work starts.",
         file=sys.stderr,
     )
+    _offer_sshbrute_wait(targets)
     ready = []
     for target in targets:
         try:

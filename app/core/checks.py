@@ -11,6 +11,25 @@ from typing import Any, Dict, List, Tuple
 from config import APPLIANCE_LIST_MAX
 
 
+def is_control_char(ch: str) -> bool:
+    """One character the toolkit never accepts in a value or an answer.
+
+    C0 controls (newline, tab, escape...), DEL, C1 controls (0x80-0x9F) and
+    Unicode format characters such as a right-to-left mark or a zero-width
+    joiner. The checks had drifted: menu C and the NTP/SNMP models rejected
+    only C0 and DEL, the prompts also format characters, so a value saved in
+    menu C could be refused at load or reach a box looking different from what
+    the operator saw. Every check now calls this one.
+    """
+    code = ord(ch)
+    return code < 32 or 0x7F <= code < 0xA0 or unicodedata.category(ch) == "Cf"
+
+
+def has_control_chars(text: str) -> bool:
+    """True when text holds any character is_control_char refuses."""
+    return any(is_control_char(ch) for ch in text or "")
+
+
 # FQDN: labels of letters/digits/hyphen, at least one dot, TLD 2+ letters.
 _FQDN_RE = re.compile(
     r"(?i)^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
@@ -29,7 +48,7 @@ def expand_exclude_tokens(raw: str) -> set:
         part = part.strip().lower()
         if not part:
             continue
-        if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cf" for ch in part):
+        if has_control_chars(part):
             raise ValueError("Exclude token contains a control or format character.")
         # A number past 9 digits is no row or collective number; refuse it here
         # with a plain message (int() on thousands of digits raises Python's own).
@@ -199,3 +218,19 @@ def is_valid_host(value: str) -> bool:
         return True
     except ValueError:
         return bool(_FQDN_RE.fullmatch(text))
+
+
+def allow_source_key(entry: Any) -> tuple:
+    """Dedupe key of an allowed-sources row: (address, prefix, nic), after normalize_allow_source.
+
+    The one key the menu 6 preview and the PUT both use. The preview used to
+    compare the raw address and prefix while the PUT normalized them, so a
+    zone, letter case or an unparsed address could be "already there" in one
+    and new in the other. A row that does not parse is ("", -1, "").
+    """
+    try:
+        row = normalize_allow_source(entry)
+    except ValueError:
+        return ("", -1, "")
+    return (row["address"], int(row["netmask"]), row.get("nic") or "")
+

@@ -7,7 +7,7 @@ same checks. Nothing here talks to a box or the Controller.
 from typing import Any, Dict, List
 
 from core.utils import halt
-from core.checks import is_valid_host
+from core.checks import has_control_chars, is_valid_host
 from core.overrides import GLOBAL_MARKER, is_marker, merge_by_key, ntp_key, split_global
 
 
@@ -60,7 +60,7 @@ def ntp_key_error(host: str, key_type: str, key_no: str, key: str) -> str:
 
 def _reject_controls(label: str, text: str) -> str:
     """A newline in an NTP field can become a second chrony line."""
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if has_control_chars(text):
         raise ValueError(f"NTP {label} contains a control character")
     return text
 

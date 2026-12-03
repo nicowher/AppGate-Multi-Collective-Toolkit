@@ -12,6 +12,7 @@ instead of reprinting the traceback.
 import os
 import signal
 import sys
+import time
 from typing import List, Optional
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,7 +22,7 @@ if os.path.isdir(_VENDOR_SITE):
 # Pack script drops this file into the GitHub zip only (gitignored). Hides D/U.
 IS_RELEASE = os.path.isfile(os.path.join(_APP_DIR, "vendor", "RELEASE"))
 
-from config import ACAS_MODES, DEBUG, MENU_CHOICE_ALIASES, NO_ANSWERS, YES_ANSWERS
+from config import ACAS_MODES, CTRL_C_REPEAT_SEC, DEBUG, MENU_CHOICE_ALIASES, NO_ANSWERS, YES_ANSWERS
 from core.utils import HaltError, OperatorStop
 # Loaded here so its input() (which drops typed-ahead keys) covers the main menu
 # and the Ctrl+C question too, not only prompts after a tool has been opened.
@@ -39,6 +40,8 @@ _LAUNCHER_ENV = "AGTK_LAUNCHER"
 _RESTARTED_ENV = "AGTK_RESTARTED"
 
 _sigint_asking = False
+# Monotonic times of the previous and the latest Ctrl+C (see _sigint_confirm_cancel).
+_sigint_times = [0.0, 0.0]
 # Set once the operator confirmed a cancel in this tool run. A further Ctrl+C
 # then only ends the stop wait: asking "Cancel this job?" again meant nothing,
 # because the job was already cancelled.
@@ -99,6 +102,8 @@ def _sigint_confirm_cancel(signum, frame) -> None:
     """Ask before cancelling. Never nest input() — readline cannot re-enter."""
     global _sigint_asking, _cancel_confirmed
     # print(f"DEBUG sigint: asking={_sigint_asking} confirmed={_cancel_confirmed}")
+    # Times of the last two Ctrl+C presses, so a repeat of one press can be told apart.
+    _sigint_times[0], _sigint_times[1] = _sigint_times[1], time.monotonic()
     if _sigint_asking or _in_stdin_wait(frame):
         raise KeyboardInterrupt
     if _cancel_confirmed:
@@ -129,12 +134,14 @@ def _wait_for_background() -> None:
     the menu came back at once and that box kept changing (and printing)
     behind the next menu or run. Now the operator sees which boxes are still
     working, and the menu waits for them; Ctrl+C here returns at once without
-    the cancel question (there is no job left to cancel).
+    the cancel question (there is no job left to cancel). A repeat of the
+    press that stopped the job (within CTRL_C_REPEAT_SEC) is ignored, and a box
+    left running keeps its lines held until it finishes (shown before the menu).
     """
     global _sigint_asking
     from concurrent.futures import wait
 
-    from core.batch import take_background
+    from core.batch import drain_background_output, take_background
 
     pending = take_background()
     if not pending:
@@ -144,13 +151,25 @@ def _wait_for_background() -> None:
           "Waiting for it to finish (Ctrl+C returns now).", file=sys.stderr)
     # print(f"DEBUG cli: waiting on {len(pending)} background box(es)")
     _sigint_asking = True  # Ctrl+C raises KeyboardInterrupt here instead of asking
+    futures = [f for _t, f in pending]
     try:
-        futures = [f for _t, f in pending]
-        while wait(futures, timeout=0.5).not_done:
-            pass
-        print("      Background boxes finished. Check them before the next run.", file=sys.stderr)
-    except KeyboardInterrupt:
-        print("      Not waiting. Those boxes may still be changing.", file=sys.stderr)
+        while True:
+            try:
+                while wait(futures, timeout=0.5).not_done:
+                    pass
+                drain_background_output()
+                print("      Background boxes finished. Check them before the next run.", file=sys.stderr)
+                return
+            except KeyboardInterrupt:
+                # The same key press can arrive twice (key repeat, or Windows):
+                # a second event right after the Ctrl+C that ended the stop wait
+                # used to end this wait too, with no third press.
+                if _sigint_times[1] - _sigint_times[0] < CTRL_C_REPEAT_SEC:
+                    # print("DEBUG cli: repeated Ctrl+C ignored in the background wait")
+                    continue
+                print("      Not waiting. Their lines are held and shown before the menu once they finish.",
+                      file=sys.stderr)
+                return
     finally:
         _sigint_asking = False
 
@@ -209,8 +228,12 @@ def _status_line() -> str:
 
 def _prompt_menu_choice() -> str:
     """Interactive main menu: 1-6, C, S, D/U (not in a release zip) and Q. Launchers only start this file."""
+    from core.batch import drain_background_output
     from core.color import dim, fail, heading, step
 
+    # A box left running after a stop prints its held lines here, before the
+    # menu, never into the prompt.
+    drain_background_output()
     print(heading("AppGate Multi-Collective Toolkit"))
     print(_status_line())
     print()
@@ -527,6 +550,27 @@ def _startup_setup() -> bool:
     return code == 0
 
 
+def _warn_pin_mismatch() -> None:
+    """Once at start: name pinned packages that run at another version (Python's own copy wins over vendor/site).
+
+    The load order is kept (a git clone may use the interpreter's packages),
+    but the mismatch used to show only in DEBUG's version line. Only when a
+    pinned set is unpacked in vendor/site, so a plain clone is not nagged.
+    """
+    try:
+        from core.vendor import VENDOR_SITE, pin_mismatches
+
+        if not os.path.isdir(VENDOR_SITE):
+            return
+        diffs = pin_mismatches()
+    except Exception:  # noqa: BLE001 - advice only; never stops the toolkit
+        return
+    if diffs:
+        print("WARNING: not running the pinned vendor set for: " + "; ".join(diffs) + ". "
+              "Python's own installed copy is used first; uninstall it, or use a release zip, to run the pins.",
+              file=sys.stderr)
+
+
 def _cli(argv: Optional[List[str]] = None) -> None:
     """Menu loop. cli() wraps it so closed input is a clean stop, not a traceback."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -534,6 +578,7 @@ def _cli(argv: Optional[List[str]] = None) -> None:
         print(f"Invalid choice. Use {_menu_select_hint()}.", file=sys.stderr)
         sys.exit(2)
     noninteractive = bool(args) and bool(_normalize_menu_choice(args[0]))
+    _warn_pin_mismatch()
     if not noninteractive and not os.environ.get(_RESTARTED_ENV):
         # A save here just carries on into the menu, like a save from menu C.
         _startup_setup()

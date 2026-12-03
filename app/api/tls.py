@@ -6,6 +6,7 @@ Every Controller request goes through _http().
 """
 import ssl
 import sys
+import threading
 import time
 from typing import Any, Dict
 
@@ -22,7 +23,11 @@ except ImportError:
 _CNSA_TLS_CIPHERS = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
 
 
-_cnsa_session = None
+# One CNSA-only session per thread. requests does not promise a Session is
+# safe to share between threads, and menu 5 makes API calls from its SSH
+# worker threads (key strip), so each thread gets its own. Cost: one TLS
+# handshake per worker thread that calls the API.
+_cnsa_local = threading.local()
 
 
 _cnsa_contexts: Dict[Any, ssl.SSLContext] = {}
@@ -147,18 +152,18 @@ def _http():
 
 
 def _http_inner():
-    """The plain transport: requests, or the CNSA-only session."""
-    global _cnsa_session
+    """The plain transport: requests, or this thread's CNSA-only session."""
     # A config.py from before this setting gets the strict default too.
     if not cnsa_strict():
         return requests
-    if _cnsa_session is None:
+    session = getattr(_cnsa_local, "session", None)
+    if session is None:
         session = requests.Session()
         session.trust_env = False  # no proxy or CA bundle from the environment
         session.mount("https://", _CnsaAdapter())
-        _cnsa_session = session
-        # print("DEBUG cnsa: TLS session created")
-    return _cnsa_session
+        _cnsa_local.session = session
+        # print(f"DEBUG cnsa: TLS session created for thread {threading.current_thread().name}")
+    return session
 
 
 def _disable_tls_verify() -> None:

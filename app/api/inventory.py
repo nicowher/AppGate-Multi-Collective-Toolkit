@@ -80,11 +80,14 @@ class InventoryMixin:
             raise RuntimeError("GET /appliances returned non-JSON")
         if isinstance(payload, list):
             return payload
-        if not isinstance(payload, dict):
-            return []
-        chunk = payload.get("data")
+        chunk = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(chunk, list):
-            chunk = []
+            # Same rule as _paged_get: a reply with no list is an error, not an
+            # empty collective (it used to read as "0 appliances" with no reason).
+            raise RuntimeError(
+                f"GET /appliances returned an unexpected reply (a JSON {type(payload).__name__} "
+                "with no list of appliances); check the Controller version and the API user's View rights"
+            )
         total = _range_total(payload.get("range"))
         if total is not None and total > len(chunk):
             # print(f"DEBUG appliances: first page n={len(chunk)} total={total}")
@@ -251,7 +254,8 @@ class InventoryMixin:
         # The name is printed in the table, every result line and the reports, so
         # control and bidi characters from the Controller are removed here once.
         name = _strip_display(str(appliance.get("name") or appliance.get("id") or "?")) or "?"
-        aid = appliance.get("id") or ""
+        # Text, like the status map's keys: a numeric id used to miss its health row.
+        aid = str(appliance.get("id") or "")
         if not aid:
             return None
         if appliance.get("activated") is False:

@@ -119,6 +119,51 @@ HARDEN_CHANGE_MARKERS = (
 )
 
 
+# What each change marker did, for the result line. A step that found the box
+# already in place prints an ALREADY marker instead, so it is not listed.
+UNHARDEN_CHANGES = (
+    ("STEP_CZCONFIG_NOPASSWD_TRUE", "cz-config nopasswd on"),
+    ("STEP_SUDOERS_DROPIN_OK", "sudo drop-in written"),
+    ("STEP_SUDOERS_OK", "sudoers block written"),
+    ("STEP_SCAP_DIR_OK", "SCAP folder created"),
+    ("STEP_BANNER_OK", "banner TTY skip added"),
+    ("STEP_IPTABLES_OK", "SSHBRUTE opened"),
+)
+HARDEN_CHANGES = (
+    ("STEP_DROPIN_REMOVED", "sudo drop-in removed"),
+    ("STEP_CZCONFIG_NOPASSWD_FALSE", "cz-config nopasswd off"),
+    ("STEP_IPTABLES_RESTORED", "SSHBRUTE rules restored"),
+    ("STEP_BANNER_RESTORED", "banner restored"),
+    ("STEP_SUDOERS_RESTORED", "sudoers restored"),
+    ("STEP_SUDOERS_OK", "sudoers block removed"),
+    ("STEP_SCAP_DIR_REMOVED", "SCAP folder removed"),
+)
+
+
+def _verdict(mode: str, text: str) -> str:
+    """The box's result line from the script's markers: "already ..." only when no step changed anything.
+
+    Before, unharden said "already unhardened" whenever an earlier saved rule
+    copy existed, even when this run had just written the banner skip, and a
+    changed box only said "unhardened"/"hardened again". Now every change this
+    run made is named, so the run record matches what happened on the box.
+    """
+    words = [ln.split()[0] for ln in (text or "").splitlines() if ln.strip()]
+    table = UNHARDEN_CHANGES if mode == "unharden" else HARDEN_CHANGES
+    done = []
+    for marker, label in table:
+        if marker in words and label not in done:
+            done.append(label)
+    if mode == "unharden":
+        if not done:
+            kept = "; saved firewall rules kept" if "STEP_IPTABLES_SAVED_KEPT" in words else ""
+            return f"already unhardened; nothing changed{kept}"
+        return "unhardened for the ACAS scan: " + ", ".join(done)
+    if not done and _already_hardened(text):
+        return "already hardened; nothing to restore"
+    return "hardened again: " + (", ".join(done) or "settings re-applied")
+
+
 def _already_hardened(text: str) -> bool:
     """True when harden changed nothing.
 
@@ -149,10 +194,12 @@ def _summarize_output(text: str) -> str:
         "STEP_SUDOERS_OK",
         "STEP_SUDOERS_DROPIN_OK",
         "STEP_SUDOERS_ALREADY",
+        "STEP_SUDOERS_DROPIN_ALREADY",
         "STEP_CZCONFIG_NOPASSWD_TRUE",
         "STEP_BANNER_OK",
         "STEP_BANNER_ALREADY",
         "STEP_SCAP_DIR_OK",
+        "STEP_SCAP_DIR_ALREADY",
         "STEP_BANNER_SKIP",
         # Harden markers: what was put back, and what was already in place.
         "STEP_DROPIN_REMOVED",
@@ -247,20 +294,11 @@ def _apply_live(confirmed: List[Target], collectives: list, mode: str) -> None:
         else:
             out = session.harden(target)
         target.status = STATUS_OK
-        if mode == "unharden" and "STEP_IPTABLES_SAVED_KEPT" in out:
-            # A saved rule copy from an earlier unharden is still there, so the box
-            # was already unhardened. Say so: the operator otherwise reads the same
-            # "unhardened" line and cannot tell a rerun did nothing new.
-            target.detail = "already unhardened; saved firewall rules kept"
-            # print(f"DEBUG acas {target.label()}: already unhardened (saved rules kept)")
-            print_result(target, "already unhardened; saved firewall rules kept")
-        elif mode == "harden" and _already_hardened(out):
-            # Nothing was put back: say so, as unharden does for a rerun.
-            target.detail = "already hardened; nothing to restore"
-            # print(f"DEBUG acas {target.label()}: already hardened")
-            print_result(target, "already hardened; nothing to restore")
-        else:
-            print_result(target, "unhardened for the ACAS scan" if mode == "unharden" else "hardened again")
+        line = _verdict(mode, out)
+        # The report keeps the same line: a change used to leave detail empty.
+        target.detail = line
+        # print(f"DEBUG acas {target.label()}: {line}")
+        print_result(target, line)
         if DEBUG:
             print(f"      {target.label()}: {_summarize_output(out)}")
             for ln in out.splitlines():
@@ -287,8 +325,8 @@ def main() -> None:
 
     clients = login_collectives(collectives, step="[1/3]")
     selected = select_appliances(clients, step="[2/3]")
-    if mode in ("unharden", "deharden"):
-        print("This weakens STIG until you harden again.", file=sys.stderr)
+    # The STIG note is printed once, right before the change (before_apply);
+    # it also used to print here, before the preview.
     def _stig_note() -> None:
         """Unharden weakens STIG until harden runs again; say it right before the change."""
         if mode in ("unharden", "deharden"):

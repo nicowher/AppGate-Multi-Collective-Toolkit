@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from api.appgate import AppGateClient
-from config import SSH_LOG_PREVIEW
+from config import API_LOGIN_CONCURRENCY, APPGATE_ADMIN_PORT, SSH_LOG_PREVIEW
 from core.color import fail as color_fail
 from core.color import ok as color_ok
 from core.inventory import STATUS_FAILED, STATUS_PENDING, STATUS_PREVIEW, Target, mark_label_collisions, prompt_exclusions
@@ -137,6 +138,9 @@ def rollback_prior(done: list) -> None:
             client.restore_noted(target.appliance_id)
             target.status = STATUS_FAILED
             target.error = "rolled back after a later appliance failed"
+            # A detail written on success (menu 6's slot counts) would read as current.
+            if target.detail:
+                target.detail = f"rolled back; the change had been: {target.detail}"
             print(f"      {target.label()}: rolled back", file=sys.stderr)
         except Exception as exc:
             target.status = STATUS_FAILED
@@ -147,12 +151,39 @@ def rollback_prior(done: list) -> None:
             )
 
 
+class _LoginJob:
+    """One collective's login for the parallel runner. label() names it without any field of the row.
+
+    The runner prints a job's label (DEBUG timing, "Stopping: waiting for ...");
+    the row itself holds the API password, so it is never the job object.
+    """
+
+    def __init__(self, col: Dict[str, Any]) -> None:
+        self.col = col
+        self.idx = int(col["index"])
+
+    def label(self) -> str:
+        """[index] host, as the login lines show it."""
+        return f"[{self.idx}] {self.col.get('fqdn') or self.col.get('agip') or ''}"
+
+
 def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
-    """POST /admin/login per collective. Fail-soft; halt if none succeed."""
+    """POST /admin/login per collective, up to API_LOGIN_CONCURRENCY at a time. Fail-soft; halt if none succeed.
+
+    Logins used to run one after another, so a Controller that did not answer
+    held up every other one for its full timeout. They now run in parallel
+    through the shared runner, each collective's lines printed together.
+    """
+    from core.batch import run_target_batch
+
     step_banner(step, "Log in to each Controller API", f"{len(collectives)} Controller{'s' if len(collectives) != 1 else ''}")
     clients: ClientMap = {}
-    for col in collectives:
-        idx = int(col["index"])
+    ca_only: List[int] = []  # collectives that stopped only on a CA file (E06)
+    lock = threading.Lock()
+
+    def _login_one(job: _LoginJob) -> None:
+        """One collective: log in, or print why not (E06 / E02). Never raises, so the others go on."""
+        col, idx = job.col, job.idx
         user = col.get("api_username") or col.get("admin_username") or ""
         password = col.get("api_password") or col.get("admin_password") or ""
         host = col.get("fqdn") or col.get("agip") or ""
@@ -163,31 +194,61 @@ def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
                 f"[{idx}] LOGIN FAILED: missing api_username/api_password",
                 "Set api_username and api_password (global or per collective).",
             )
-            continue
+            return
         print(f"      [{idx}] {host} as {user}...")
         client = AppGateClient(col.get("fqdn") or "", fallback_ip=col.get("agip") or "")
         try:
             client.login(user, password)
-            clients[idx] = client
+            with lock:
+                clients[idx] = client
             print(f"      [{idx}] {color_ok('Authenticated')}")
         except Exception as exc:
+            from core.ca_pin import CaPinError
+
+            if isinstance(exc, CaPinError):
+                # A CA problem is E06 only: nothing was contacted, so it is not a
+                # login failure (E02) and not "could not reach".
+                with lock:
+                    ca_only.append(idx)
+                print_error("E06", f"[{idx}] {exc}", "INSECURE_API=True skips the file. LAB_MODE does not.")
+                return
             text = str(exc)
-            if "No CA file" in text or "not a CA" in text or "Could not verify permissions" in text:
+            # Hints follow the cause: a Controller that never answered got the
+            # password hints, and a wrong password got the network ones.
+            if "not a CA" in text or "Could not verify permissions" in text:
                 hints = (
                     "Copy the AppGate .cer to the path in the E06 line. No password was sent.",
                     "INSECURE_API=True skips the file. LAB_MODE does not.",
                 )
+            elif text.startswith("Could not reach Controller"):
+                hints = (
+                    f"From this computer: DNS for the FQDN, routing, and any firewall to port {APPGATE_ADMIN_PORT}. "
+                    "No password was sent to an address that did not answer.",
+                )
+            elif "HTTP 401" in text or "HTTP 403" in text:
+                hints = ("Fix api_username / api_password for this collective in menu C, then run again.",)
             else:
                 hints = (
                     "Check api_username/api_password and MFA exemption.",
-                    "Port 8443 /admin. A bad CA file is E06, not a password error.",
+                    f"Port {APPGATE_ADMIN_PORT} /admin. A bad CA file is E06, not a password error.",
                 )
             print_error("E02", f"[{idx}] LOGIN FAILED: {exc}", *hints)
+
+    def _unexpected(job: _LoginJob, exc: BaseException) -> None:
+        """A bug inside one login must not stop the others; say which collective, never its row."""
+        print_error("E02", f"{job.label()} LOGIN FAILED: {type(exc).__name__}: {exc}")
+
+    jobs = [_LoginJob(col) for col in collectives]
+    # print(f"DEBUG login: {len(jobs)} collective(s), up to {API_LOGIN_CONCURRENCY} at a time")
+    run_target_batch(jobs, _login_one, API_LOGIN_CONCURRENCY, _unexpected)
     if not clients:
+        if ca_only and len(ca_only) == len(collectives):
+            # print("DEBUG login: every collective stopped on its CA file")
+            halt("E06", "No Controller could be used: each one is missing a usable CA file (see above)")
         halt(
             "E02",
             "No Controller accepted login",
-            "If E06 printed a certs\\ path, copy the AppGate .cer there. Otherwise check API creds and port 8443.",
+            "Each Controller's reason and next step are shown above.",
         )
     return clients
 

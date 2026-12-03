@@ -48,7 +48,7 @@ from config import (
     USM_SED_RETRIES,
 )
 
-from .client import SSHSession
+from .client import SSHSession, SshCommandError, SshCommandTimeout
 
 OLD_ENGINE_RE = re.compile(r"oldEngineID\s+(?:0x)?([0-9a-fA-F]+)", re.IGNORECASE)
 MAC_RE = re.compile(r"link/ether\s+([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
@@ -126,9 +126,9 @@ class SNMPEngineFetcher(SSHSession):
             # Keep these users' current rows so they can be put back if a new key
             # never appears. Without them a failed recreate leaves the box with no
             # SNMP user. The rows hold localized keys and are never printed.
-            # _sudo returns the word "timeout" when a read times out. That is not
-            # data: without a real backup nothing is deleted, snmpd is started
-            # again, and the box keeps its current users.
+            # A read that times out raises SshCommandTimeout. That is not data:
+            # without a real backup nothing is deleted, snmpd is started again,
+            # and the box keeps its current users.
             if drop_others:
                 grep_rows = "-e '^[[:space:]]*usmUser' -e '^[[:space:]]*createUser'"
                 sed_rows = ["/^[[:space:]]*usmUser/d", "/^[[:space:]]*createUser/d"]
@@ -147,91 +147,113 @@ class SNMPEngineFetcher(SSHSession):
             # print(f"DEBUG step7: purge scope={'all users' if drop_others else 'listed users'}")
             backup = {}
             for path in paths:
-                rows = self._sudo(
-                    client,
-                    f"grep -h {grep_rows} {path} 2>/dev/null || true",
-                    check=False,
-                )
-                # print(f"DEBUG step7: backup read path={path} timed_out={rows == 'timeout'}")
-                if (rows or "").strip() == "timeout":
+                try:
+                    rows = self._sudo(
+                        client,
+                        f"grep -h {grep_rows} {path} 2>/dev/null || true",
+                        check=False,
+                    )
+                except SshCommandTimeout:
+                    rows = None
+                # print(f"DEBUG step7: backup read path={path} timed_out={rows is None}")
+                if rows is None:
                     print(
                         f"      {tag}: could not read the current usmUser rows (SSH timeout); "
                         "nothing was deleted. Starting snmpd again.",
                         file=sys.stderr,
                     )
-                    self._start_snmpd(client)
+                    self._ensure_snmpd_running(client, tag)
                     return False
                 lines = [ln for ln in (rows or "").splitlines() if ln.strip() and not ln.startswith("[sudo]")]
                 if lines:
                     backup[path] = lines
             # print(f"DEBUG step7: backup files={list(backup)} rows={sum(len(v) for v in backup.values())}")
-            for path in paths:
-                for expr in sed_rows:
-                    self._sudo(client, f"sed -i '{expr}' {path} || true", check=False)
-            leftover = ""
-            for _try in range(USM_SED_RETRIES):
-                leftover = self._sudo(
-                    client,
-                    f"grep -h {left_rows} {SNMP_PERSISTENT_CONF} "
-                    f"{SNMP_PERSISTENT_CONF_ALT} 2>/dev/null || true",
-                    check=False,
-                )
-                if not leftover.strip():
-                    break
-                print(
-                    f"      {tag}: usmUser still present; retrying delete ({_try + 1}/{USM_SED_RETRIES})...",
-                    file=sys.stderr,
-                )
+            # Every return from here on leaves snmpd running and, once rows are
+            # deleted, either the new keys or the saved rows in place. A command
+            # that fails or stalls part-way used to skip that and could leave snmpd
+            # stopped, or the rows gone with nothing put back.
+            deleted = False
+            try:
                 for path in paths:
-                    for expr in sed_usm:
+                    for expr in sed_rows:
                         self._sudo(client, f"sed -i '{expr}' {path} || true", check=False)
-            if leftover.strip():
-                n_left = len([ln for ln in leftover.splitlines() if ln.strip()])
-                print(
-                    f"      {tag}: usmUser still present after purge ({n_left} line(s); keys redacted)",
-                    file=sys.stderr,
-                )
-                # print(f"DEBUG step7: leftover usmUser redacted count={n_left}")
-                self._start_snmpd(client)
-                return False
-            self._log(
-                (f"{tag}: Removed persistent usmUser rows for all users. Starting snmpd so createUser can recreate {who_all}..."
-                 if drop_others else
-                 f"{tag}: Removed persistent usmUser rows for {who_all}. Starting snmpd so createUser can recreate them..."),
-                noise=True,
-            )
-            if not self._start_snmpd(client):
-                return False
-            waiting = {name: keep for name, keep in keeps.items() if keep}
-            if not waiting:
-                return True
-            for attempt in range(1, USM_RECREATE_WAITS + 1):
-                time.sleep(SNMP_RELOAD_DELAY)
-                for name in list(waiting):
-                    created = self._sudo(
+                deleted = True
+                leftover = ""
+                for _try in range(USM_SED_RETRIES):
+                    leftover = self._sudo(
                         client,
-                        f"grep -h 'usmUser.*\"{pats[name]}\"' {SNMP_PERSISTENT_CONF} "
+                        f"grep -h {left_rows} {SNMP_PERSISTENT_CONF} "
                         f"{SNMP_PERSISTENT_CONF_ALT} 2>/dev/null || true",
                         check=False,
                     )
-                    # print(f"DEBUG step7: recreate attempt={attempt} user={name} found={waiting[name] in (created or '').lower()}")
-                    if waiting[name] in (created or "").lower():
-                        del waiting[name]
+                    if not leftover.strip():
+                        break
+                    print(
+                        f"      {tag}: usmUser still present; retrying delete ({_try + 1}/{USM_SED_RETRIES})...",
+                        file=sys.stderr,
+                    )
+                    for path in paths:
+                        for expr in sed_usm:
+                            self._sudo(client, f"sed -i '{expr}' {path} || true", check=False)
+                if leftover.strip():
+                    n_left = len([ln for ln in leftover.splitlines() if ln.strip()])
+                    print(
+                        f"      {tag}: usmUser still present after purge ({n_left} line(s); keys redacted)",
+                        file=sys.stderr,
+                    )
+                    # print(f"DEBUG step7: leftover usmUser redacted count={n_left}")
+                    self._ensure_snmpd_running(client, tag)
+                    return False
+                self._log(
+                    (f"{tag}: Removed persistent usmUser rows for all users. Starting snmpd so createUser can recreate {who_all}..."
+                     if drop_others else
+                     f"{tag}: Removed persistent usmUser rows for {who_all}. Starting snmpd so createUser can recreate them..."),
+                    noise=True,
+                )
+                if not self._start_snmpd(client):
+                    # The rows are already gone. Put the saved ones back (that helper
+                    # starts snmpd again), or the box could be left with no SNMP user.
+                    print(f"      {tag}: snmpd did not start after the rows were removed; putting the old rows back.",
+                          file=sys.stderr)
+                    self._restore_usm_rows(client, tag, who_all, backup, all_users=drop_others)
+                    return False
+                waiting = {name: keep for name, keep in keeps.items() if keep}
                 if not waiting:
-                    self._log(f"{tag}: snmpd recreated usmUser {who_all} with the new keys.", noise=True)
                     return True
+                for attempt in range(1, USM_RECREATE_WAITS + 1):
+                    time.sleep(SNMP_RELOAD_DELAY)
+                    for name in list(waiting):
+                        created = self._sudo(
+                            client,
+                            f"grep -h 'usmUser.*\"{pats[name]}\"' {SNMP_PERSISTENT_CONF} "
+                            f"{SNMP_PERSISTENT_CONF_ALT} 2>/dev/null || true",
+                            check=False,
+                        )
+                        # print(f"DEBUG step7: recreate attempt={attempt} user={name} found={waiting[name] in (created or '').lower()}")
+                        if waiting[name] in (created or "").lower():
+                            del waiting[name]
+                    if not waiting:
+                        self._log(f"{tag}: snmpd recreated usmUser {who_all} with the new keys.", noise=True)
+                        return True
+                    print(
+                        f"      {tag}: Waiting for createUser to persist {', '.join(waiting)} "
+                        f"(attempt {attempt}/{USM_RECREATE_WAITS})...",
+                        file=sys.stderr,
+                    )
                 print(
-                    f"      {tag}: Waiting for createUser to persist {', '.join(waiting)} "
-                    f"(attempt {attempt}/{USM_RECREATE_WAITS})...",
+                    f"      {tag}: createUser has not written the new key for {', '.join(waiting)} yet; "
+                    "leaving the API lines in place.",
                     file=sys.stderr,
                 )
-            print(
-                f"      {tag}: createUser has not written the new key for {', '.join(waiting)} yet; "
-                "leaving the API lines in place.",
-                file=sys.stderr,
-            )
-            self._restore_usm_rows(client, tag, who_all, backup, all_users=drop_others)
-            return False
+                self._restore_usm_rows(client, tag, who_all, backup, all_users=drop_others)
+                return False
+            except SshCommandError as exc:
+                print(f"      {tag}: {exc}", file=sys.stderr)
+                if deleted:
+                    self._restore_usm_rows(client, tag, who_all, backup, all_users=drop_others)
+                else:
+                    self._ensure_snmpd_running(client, tag)
+                raise
 
         ok = self._with_ssh_endpoints(
             host,
@@ -254,6 +276,8 @@ class SNMPEngineFetcher(SSHSession):
         """
         if not backup:
             print(f"      {tag}: no earlier usmUser rows for '{user}' to restore.", file=sys.stderr)
+            # Still make sure snmpd runs: this is also the path after a failed start.
+            self._ensure_snmpd_running(client, tag)
             return False
         if not self._stop_snmpd(client):
             print(f"      {tag}: could not stop snmpd to restore '{user}'; the box may have no SNMP user.", file=sys.stderr)
@@ -267,7 +291,7 @@ class SNMPEngineFetcher(SSHSession):
             ) or (-1, "")
             # print(f"DEBUG step7: restore path={path} rows={len(lines)} rc={rc}")
             ok = ok and rc == 0
-        started = self._start_snmpd(client)
+        started = self._ensure_snmpd_running(client, tag)
         if ok and started:
             who = "all users" if all_users else f"'{user}'"
             print(f"      {tag}: put back the previous usmUser rows for {who}; the box keeps its old SNMP keys.", file=sys.stderr)
@@ -339,18 +363,42 @@ class SNMPEngineFetcher(SSHSession):
         return engine_id
 
     def _stop_snmpd(self, client: paramiko.SSHClient) -> bool:
-        """Stop snmpd and confirm it is down before editing persistent USM. A running snmpd writes its rows back on exit."""
-        for _ in range(SNMPD_STOP_RETRIES):
-            self._sudo(client, "systemctl stop snmpd", check=False)
-            self._sudo(client, "service snmpd stop", check=False)
-            self._sudo(client, "killall -q snmpd || true", check=False)
-            time.sleep(SNMPD_STOP_POLL_SEC)
-            status = (self._sudo(client, "systemctl is-active snmpd || true") or "").strip()
-            if status == "timeout":
-                return False
-            if status != "active":
-                return True
+        """Stop snmpd and confirm it is down before editing persistent USM. A running snmpd writes its rows back on exit.
+
+        False means nothing may be edited. When the stop could not be
+        confirmed (a command failed or stalled), snmpd is started again first:
+        it used to return with snmpd possibly stopped and nothing to restart it.
+        """
+        try:
+            for _ in range(SNMPD_STOP_RETRIES):
+                self._sudo(client, "systemctl stop snmpd", check=False)
+                self._sudo(client, "service snmpd stop", check=False)
+                self._sudo(client, "killall -q snmpd || true", check=False)
+                time.sleep(SNMPD_STOP_POLL_SEC)
+                status = (self._sudo(client, "systemctl is-active snmpd || true") or "").strip()
+                if status != "active":
+                    return True
+        except SshCommandError as exc:
+            print(f"      Could not confirm snmpd stopped ({exc}); starting it again.", file=sys.stderr)
+            self._ensure_snmpd_running(client, "snmpd")
+            return False
         print("      snmpd still active after stop attempts.", file=sys.stderr)
+        return False
+
+    def _ensure_snmpd_running(self, client: paramiko.SSHClient, tag: str) -> bool:
+        """Best-effort start on a failure path. Never raises: it runs while another error is being handled.
+
+        Without it a failed step could leave SNMP down on the box until someone
+        noticed. A start that also fails is said plainly, so the operator checks the box.
+        """
+        try:
+            if self._start_snmpd(client):
+                return True
+        except SshCommandError as exc:
+            # print(f"DEBUG step7: start after failure raised {type(exc).__name__}")
+            print(f"      {tag}: starting snmpd again failed ({exc}).", file=sys.stderr)
+            return False
+        print(f"      {tag}: snmpd is not running after the failure; start it on the box.", file=sys.stderr)
         return False
 
     def _start_snmpd(self, client: paramiko.SSHClient) -> bool:
@@ -378,11 +426,11 @@ class SNMPEngineFetcher(SSHSession):
     def _read_iface_mac(self, client: paramiko.SSHClient) -> Optional[str]:
         """MAC of ETH_IFACE. A type-3 engine ID must end with it (RFC 3411)."""
         iface = shlex.quote(ETH_IFACE)
-        output = self._run(client, f"ip -o link show {iface}")
+        output = self._run(client, f"ip -o link show {iface}", check=False)
         match = MAC_RE.search(output or "")
         if match:
             return match.group(1).lower()
-        output = self._run(client, f"ip addr show {iface}")
+        output = self._run(client, f"ip addr show {iface}", check=False)
         match = MAC_RE.search(output or "")
         return match.group(1).lower() if match else None
 

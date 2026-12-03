@@ -109,11 +109,18 @@ class NtpPages:
         for i, name in enumerate(options, 1):
             print(f"        {i}) {name}")
         keep_label = cur_type or "none"
-        raw = _ask(f"      Key type 1-{len(options)} [Enter keeps {keep_label}]: ")
-        if raw.isdigit() and 1 <= int(raw) <= len(options):
-            key_type = "" if options[int(raw) - 1] == "none" else options[int(raw) - 1]
-        else:
-            key_type = cur_type
+        # Only Enter keeps the current type. Any other answer that is not a menu
+        # number asks again: it used to keep the current type, which on a new
+        # server is "none", so typing the type's name saved a server with no key.
+        while True:
+            raw = _ask(f"      Key type 1-{len(options)} [Enter keeps {keep_label}]: ")
+            if not raw:
+                key_type = cur_type
+                break
+            if raw.isdigit() and 1 <= int(raw) <= len(options):
+                key_type = "" if options[int(raw) - 1] == "none" else options[int(raw) - 1]
+                break
+            print(f"      Enter a number from 1 to {len(options)}, or Enter to keep {keep_label}.", file=sys.stderr)
         key_no, key = "", ""
         if key_type:
             if key_type == "SHA256" and cnsa_strict() and not _lab():

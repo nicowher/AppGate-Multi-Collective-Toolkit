@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
-from core.utils import clean_for_terminal, is_yes, print_error
+from core.utils import clean_for_terminal, is_yes, lookup_addresses, print_error
 from core.checks import is_ip
 from core.vendor import install_from_vendor
 from config import (
@@ -195,6 +195,18 @@ class SNMPValidator:
         total = len(hosts)
         for i, addr in enumerate(hosts, 1):
             target = self._walk_target(addr)
+            if not self._addr_is_ip(target) and lookup_addresses(target, SNMPWALK_PROBE_TIMEOUT) is None:
+                # A name that does not resolve was walked like a timeout: retried,
+                # with pysnmp's raw "getaddrinfo failed" text, once per user. It is
+                # final for this address; the shared lookup cache means the next
+                # user of this box does not ask DNS again.
+                self._last_walk_error = f"{target} does not resolve"
+                if DEBUG:
+                    # Per-address progress is DEBUG only; the box's result line carries the reason.
+                    more = "; trying the next address" if i < total else ""
+                    print(f"      {tag}: {target} does not resolve{more}", file=sys.stderr, flush=True)
+                failed.append(str(i))
+                continue
             attempts = WALK_IP_ATTEMPTS if self._addr_is_ip(target) else WALK_FQDN_ATTEMPTS
             # Per-address progress only with DEBUG: the caller prints one result line per box.
             if DEBUG:
@@ -282,11 +294,6 @@ class SNMPValidator:
                     continue
 
                 # Passphrases go in a 0600 snmp.conf, never on argv.
-                # SnmpSoft has no conf-file equivalent, so that backend is not used.
-                if tool_type == "snmpsoft":
-                    if self._validate_snmp_walk_pysnmp(ip, user, auth, priv, engine_id):
-                        return True
-                    continue
                 result = self._snmpwalk_with_conf(
                     executable, ip, user, auth, priv, engine_id
                 )
@@ -384,8 +391,16 @@ class SNMPValidator:
         return self._tool
 
     def _detect_snmpwalk(self) -> Tuple[Optional[str], Optional[str]]:
-        """Return (backend, executable). backend is snmpsoft, netsnmp, pysnmp, or None."""
+        """Return (backend, executable). backend is netsnmp, pysnmp, or None.
+
+        SnmpSoft's snmpwalk is never used: it only takes passphrases on the
+        command line, where other local users can read them. It is still probed
+        for, because its --help would otherwise pass the Net-SNMP check below.
+        Before, detection returned it and the walk then fell back to pysnmp
+        without saying why; now it is skipped here and the operator is told once.
+        """
         candidates = ["snmpwalk", "snmpwalk.exe", "SnmpWalk.exe", "SnmpWalk"]
+        snmpsoft = set()
 
         for candidate in candidates:
             if shutil.which(candidate) is None:
@@ -395,12 +410,16 @@ class SNMPValidator:
                     [candidate], capture_output=True, text=True, timeout=SNMPWALK_DETECT_TIMEOUT
                 )
                 if "SnmpSoft" in ((probe.stdout or "") + (probe.stderr or "")):
-                    return ("snmpsoft", candidate)
+                    snmpsoft.add(candidate)
             except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
                 pass
+        if snmpsoft and "snmpsoft" not in _BACKENDS_ANNOUNCED:
+            _BACKENDS_ANNOUNCED.add("snmpsoft")
+            print(f"      SnmpSoft snmpwalk found ({', '.join(sorted(snmpsoft))}); not used, because it takes "
+                  "passphrases on the command line.", file=sys.stderr)
 
         for candidate in candidates:
-            if shutil.which(candidate) is None:
+            if shutil.which(candidate) is None or candidate in snmpsoft:
                 continue
             try:
                 probe = subprocess.run(

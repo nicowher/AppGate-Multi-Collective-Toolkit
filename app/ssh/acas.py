@@ -10,7 +10,8 @@ Unharden (SSH on the address found for this box this session):
      ACAS NOPASSWD block (re-runs do not append duplicates)
   2. wrap ``ACAS_BANNER_FILE`` (ssh_confirm.sh) with ``if [ -t 0 ]``
    3. mkdir ``ACAS_SCAP_HOME`` (/home/svc-acas) for SCAP. Harden removes it.
-  4. iptables/ip6tables -F SSHBRUTE; -A ACCEPT **last**
+  4. iptables/ip6tables: flush SSHBRUTE and add ACCEPT in one iptables-restore
+     commit (checked afterwards), **last**
      (cz-config set can rebuild the firewall if we flush first). The pre-flush
      rules are saved only if no saved copy exists, so a second unharden cannot
      overwrite the real rules with the open state.
@@ -174,22 +175,41 @@ trap rollback_sudoers EXIT
 echo STEP_SUDOERS_START
 DROP={drop}
 SUDOERS={sudoers}
-printf '%s\\n' {user_q} > "$DROP"
-chmod 440 "$DROP"
-if visudo -cf "$DROP" >/dev/null 2>&1; then
-  echo STEP_SUDOERS_DROPIN_OK
+# Each step says ALREADY when the box was already in that state, so menu 3
+# can tell a rerun that changed nothing from one that changed something.
+if [ -f "$DROP" ] && [ ! -L "$DROP" ] && [ "$(cat "$DROP")" = {user_q} ]; then
+  echo STEP_SUDOERS_DROPIN_ALREADY
 else
-  rm -f "$DROP"
-  echo STEP_SUDOERS_FAIL drop-in
-  exit 1
-fi
-if command -v cz-config >/dev/null 2>&1; then
-  if cz-config set -j users/0/nopasswd true; then
-    echo STEP_CZCONFIG_NOPASSWD_TRUE
+  printf '%s\\n' {user_q} > "$DROP"
+  chmod 440 "$DROP"
+  if visudo -cf "$DROP" >/dev/null 2>&1; then
+    echo STEP_SUDOERS_DROPIN_OK
   else
-    echo STEP_CZCONFIG_NOPASSWD_FAIL
+    rm -f "$DROP"
+    echo STEP_SUDOERS_FAIL drop-in
+    exit 1
   fi
 fi
+if command -v cz-config >/dev/null 2>&1; then
+  cur=$(cz-config get -j users/0/nopasswd </dev/null 2>/dev/null | tr -d ' "\\r\\n')
+  if [ "$cur" = "true" ]; then
+    echo STEP_CZCONFIG_NOPASSWD_ALREADY
+  elif cz-config set -j users/0/nopasswd true; then
+    echo STEP_CZCONFIG_NOPASSWD_TRUE
+  else
+    # Stop, as harden does: without this setting a later cz-configd rewrite
+    # drops the NOPASSWD drop-in, and the run would still have reported OK.
+    rm -f "$DROP" || true
+    echo STEP_CZCONFIG_NOPASSWD_FAIL
+    exit 1
+  fi
+fi
+# Already unhardened: the block is there once and the user line nowhere else.
+# Rewriting it anyway reported a change (and added a blank line) on every rerun.
+if [ "$(grep -c -x -F -- {mark_b} "$SUDOERS")" = 1 ] && [ "$(grep -c -x -F -- {mark_e} "$SUDOERS")" = 1 ] \
+   && [ "$(grep -c -x -F -- {user_q} "$SUDOERS")" = 1 ]; then
+  echo STEP_SUDOERS_ALREADY
+else
 [ -f "${{SUDOERS}}.pre-acas" ] || cp -a "$SUDOERS" "${{SUDOERS}}.pre-acas"
 tmp="${{SUDOERS}}.acas.$$"
 awk -v b={mark_b} -v e={mark_e} -v line={user_q} '
@@ -210,11 +230,16 @@ else
   echo STEP_SUDOERS_FAIL visudo
   exit 1
 fi
+fi
 
 echo STEP_SCAP_DIR
-mkdir -p {scap}
-chmod 755 {scap} 2>/dev/null || true
-echo STEP_SCAP_DIR_OK {scap}
+if [ -d {scap} ] && [ ! -L {scap} ]; then
+  echo STEP_SCAP_DIR_ALREADY {scap}
+else
+  mkdir -p {scap}
+  chmod 755 {scap} 2>/dev/null || true
+  echo STEP_SCAP_DIR_OK {scap}
+fi
 
 echo STEP_BANNER_START
 f={banner}
@@ -274,8 +299,43 @@ for bin in {bins}; do
       mv -f "$tmp" "$rules"
       echo STEP_IPTABLES_SAVED "$bin"
     fi
-    "$bin" -w -F {chain}
-    "$bin" -w -A {chain} -j ACCEPT
+    # The chain is already just the ACCEPT rule: nothing to change for this family.
+    before=$("$bin" -S {chain} | grep '^-A' || true)
+    if [ "$before" = "-A {chain} -j ACCEPT" ]; then
+      echo STEP_IPTABLES_ALREADY "$bin"
+      continue
+    fi
+    # Flush and ACCEPT in one iptables-restore commit, the way harden restores
+    # the chain: two separate commands could stop after the flush and leave the
+    # chain empty while the run reported a failure. A failed commit leaves the
+    # chain as it was. No restore tool: stop before changing anything.
+    restore="${{bin}}-restore"
+    if ! command -v "$restore" >/dev/null 2>&1; then
+      echo STEP_IPTABLES_FAIL "$bin" no-restore-tool
+      exit 1
+    fi
+    batch=$(mktemp "$ruledir/${{bin}}.open.XXXXXX") || exit 1
+    {{
+      echo "*filter"
+      echo "-F {chain}"
+      echo "-A {chain} -j ACCEPT"
+      echo "COMMIT"
+    }} > "$batch"
+    # DEBUG: uncomment to keep the batch for inspection (rules only, no secrets)
+    # cp "$batch" "$ruledir/${{bin}}.open.last"
+    if ! "$restore" -w --noflush < "$batch" 2>/dev/null; then
+      if ! "$restore" --noflush < "$batch"; then
+        rm -f "$batch"
+        echo STEP_IPTABLES_FAIL "$bin" restore
+        exit 1
+      fi
+    fi
+    rm -f "$batch"
+    live=$("$bin" -S {chain} | grep '^-A' || true)
+    if [ "$live" != "-A {chain} -j ACCEPT" ]; then
+      echo STEP_IPTABLES_FAIL "$bin" verify
+      exit 1
+    fi
     echo STEP_IPTABLES_OK "$bin"
     "$bin" -w -S {chain} || true
   else
@@ -399,6 +459,9 @@ if [ -f "${{f}}.pre-acas" ]; then
   mv "${{f}}.pre-acas" "$f"
   echo "STEP_BANNER_RESTORED $f"
   changed=1
+else
+  # Said, so the output shows this step ran and found nothing to put back.
+  echo "STEP_BANNER_ALREADY $f"
 fi
 SUDOERS={sudoers}
 if [ -f "${{SUDOERS}}.pre-acas" ]; then
@@ -436,6 +499,8 @@ if [ -e {scap} ] || [ -L {scap} ]; then
   rm -rf {scap} || {{ echo STEP_SCAP_DIR_REMOVE_FAIL; exit 1; }}
   echo STEP_SCAP_DIR_REMOVED
   changed=1
+else
+  echo STEP_SCAP_DIR_ALREADY
 fi
 if [ "$changed" = 1 ]; then
   echo STEP_CZCONFIGD_RESTART

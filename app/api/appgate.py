@@ -40,6 +40,7 @@ from config import (
     APPGATE_API_VERSION,
     API_AUTH_FAIL_CODES,
     API_ERROR_BODY_PREVIEW,
+    APPLIANCE_GET_REUSE_SEC,
     APPLIANCE_PUT_REUSE_SEC,
     DEBUG_BODY_PREVIEW,
     APPGATE_PROVIDER,
@@ -54,6 +55,7 @@ import copy
 import ipaddress
 import atexit
 import json
+import os
 import re
 import socket
 import ssl
@@ -61,9 +63,10 @@ import time
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.ca_pin import CaPinError, require_ca_file
+from core.ca_pin import CaPinError, ca_candidates, require_ca_file
 from core.utils import peer_major, print_error
 from core.reports import redact_preview
+from core.docpath import doc_path_get, doc_path_keys, doc_path_set, is_missing
 
 
 from .allow_sources import AllowSourcesMixin
@@ -94,28 +97,53 @@ if insecure_api_enabled():
 
 
 def _copy_saved_path(src: Dict[str, Any], dest: Dict[str, Any], path: str) -> None:
-    """Copy one saved slice onto the fresh GET. A missing saved field is removed.
+    """Copy one saved slice onto the fresh GET. A field the saved copy did not have is removed.
 
-    Why this is easy to misuse: a saved key may itself contain a dot. Splitting
-    every dot looks up snmpServer.snmpd.conf as three names, misses the saved
-    text, and the caller can still report a rollback.
+    A saved key may itself contain a dot (snmpServer.snmpd.conf), so the path
+    is resolved with core.docpath, the same rule the backup writer uses.
+    Splitting at every dot once missed snmpd.conf: nothing was copied and the
+    rollback still said "rolled back". Afterwards the field is read back, and a
+    value that does not match the saved copy raises, so a rollback that did
+    not restore the field is reported as failed, never as done.
     """
-    parts = path.split(".")
-    cur_s: Any = src
-    cur_d: Any = dest
-    for part in parts[:-1]:
-        nxt = cur_s.get(part) if isinstance(cur_s, dict) else None
-        if not isinstance(nxt, dict):
-            return
-        if not isinstance(cur_d.get(part), dict):
-            cur_d[part] = {}
-        cur_s = nxt
-        cur_d = cur_d[part]
-    leaf = parts[-1]
-    if isinstance(cur_s, dict) and leaf in cur_s:
-        cur_d[leaf] = copy.deepcopy(cur_s[leaf])
-    elif isinstance(cur_d, dict):
-        cur_d.pop(leaf, None)
+    keys = doc_path_keys(src, path)
+    if keys is not None:
+        doc_path_set(dest, keys, doc_path_get(src, path))
+    else:
+        # The field was not there before the change: take it out again.
+        dest_keys = doc_path_keys(dest, path)
+        if dest_keys is not None:
+            parent = dest
+            for key in dest_keys[:-1]:
+                parent = parent[key]
+            parent.pop(dest_keys[-1], None)
+    before = doc_path_get(src, path)
+    after = doc_path_get(dest, path)
+    # print(f"DEBUG rollback: {path} restored={before == after or (is_missing(before) and is_missing(after))}")
+    if not ((is_missing(before) and is_missing(after)) or (not is_missing(after) and before == after)):
+        raise AppliancePutError(f"rollback could not restore {path}; the box keeps the changed value")
+
+
+def _network_reason(exc: BaseException) -> str:
+    """A plain reason for a Controller address that did not answer, instead of urllib3's text.
+
+    The raw text (connection pool, object addresses, retry wording) read like a
+    crash and pointed nowhere; it is kept for DEBUG only.
+    """
+    text = repr(exc)
+    if "NameResolution" in text or "getaddrinfo" in text or "Name or service not known" in text:
+        return "name does not resolve"
+    if isinstance(exc, requests.exceptions.ConnectTimeout) or "ConnectTimeout" in text or "timed out" in text:
+        return f"no answer on port {APPGATE_ADMIN_PORT} in {API_TIMEOUT} s"
+    if "refused" in text.lower():
+        return f"connection refused on port {APPGATE_ADMIN_PORT}"
+    return f"could not connect ({type(exc).__name__})"
+
+
+def _is_connect_failure(exc: BaseException) -> bool:
+    """True when nothing answered (DNS, connect timeout, refused): later calls to that address would only wait again."""
+    return isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout)) and not \
+        isinstance(exc, requests.exceptions.SSLError)
 
 
 def _cert_name_mismatch(exc: Any) -> bool:
@@ -254,6 +282,8 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         self.fqdn = (fqdn or "").strip()
         self.fallback_ip = (fallback_ip or "").strip()
         self.endpoints = [h for h in (self.fqdn, self.fallback_ip) if h]
+        # Set by a call that found nothing answering (see _identity_provider_names); login reads it.
+        self._unreachable: Optional[BaseException] = None
         if not self.endpoints:
             raise ValueError("Controller FQDN or IP is required")
         self.agip = self.endpoints[0]
@@ -339,7 +369,7 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         # print(f"DEBUG version text: names={names!r}")
         return str(max(names)) if names else ""
 
-    def _use_controller_api_version(self) -> None:
+    def _use_controller_api_version(self) -> Optional[BaseException]:
         """GET /admin/version has no auth. A version already learned this session is reused.
 
         AppGate documents application/json for this endpoint, so it is tried first,
@@ -352,7 +382,7 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         if cached:
             # print(f"DEBUG version: reuse {cached} for {self.agip}")
             self._set_peer_version(cached, note=" (learned earlier this session)")
-            return
+            return None
         accepts = (
             "application/json",
             self.headers.get("Accept") or "application/json",
@@ -373,10 +403,14 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                     allow_redirects=False,
                 )
             except requests.exceptions.RequestException as exc:
-                # A certificate that does not name this host gets a short reason, not the urllib3 chain.
-                last = "the certificate does not list this name" if _cert_name_mismatch(exc) else str(exc)
                 if DEBUG:
                     print(f"      DEBUG version GET failed accept={accept!r} err={exc}", file=sys.stderr)
+                if _is_connect_failure(exc):
+                    # Nothing answered: another Accept header cannot help. This used to
+                    # wait API_TIMEOUT three times here, then twice more in login.
+                    return exc
+                # A certificate that does not name this host gets a short reason, not the urllib3 chain.
+                last = "the certificate does not list this name" if _cert_name_mismatch(exc) else type(exc).__name__
                 continue
             full_body = response.text or ""
             body = full_body[:LOGIN_BODY_PREVIEW]
@@ -392,7 +426,7 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             named = self._version_in_text(full_body)
             if named:
                 self._set_peer_version(named)
-                return
+                return None
             if response.status_code != 200:
                 last = f"HTTP {response.status_code} body={body!r}"
                 continue
@@ -404,9 +438,10 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             version = self._peer_from_payload(payload)
             if version:
                 self._set_peer_version(version)
-                return
+                return None
             last = f"no peerVersion keys={sorted(payload) if isinstance(payload, dict) else type(payload).__name__}"
         print(f"      API version probe failed ({last}); login stays on v{self.api_version}", file=sys.stderr)
+        return None
 
     def _peer_major(self) -> int:
         """This Controller's peer version (core.utils.peer_major). A non-numeric value stays on the v24 login body."""
@@ -432,6 +467,11 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         except requests.exceptions.RequestException as exc:
             if DEBUG:
                 print(f"      DEBUG providers: {exc}", file=sys.stderr)
+            if _is_connect_failure(exc):
+                # Nothing answered. When the version was learned earlier this
+                # session (no probe ran), this is the first call to the address;
+                # login reads this and moves on instead of waiting again.
+                self._unreachable = exc
             return []
         if DEBUG:
             print(
@@ -496,6 +536,13 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         # even when the FQDN answered but its certificate did not name it.
         fqdn_failure = ""
         pinned = ""
+        # Addresses skipped only because their CA file is missing. They are
+        # reported once, as one E06 naming every file looked for: before, each
+        # address printed its own E06 and the caller added "LOGIN FAILED: Could
+        # not reach" (E02), although nothing was contacted.
+        no_ca: List[str] = []
+        # Plain "<address>: <reason>" for each address that did not answer.
+        failures: List[str] = []
         for host in self.endpoints:
             self._set_endpoint(host)
             if not insecure_api_enabled():
@@ -506,13 +553,24 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                     if pinned and not exc.fatal:
                         self._ca_bundle = pinned
                     else:
-                        print_error("E06", str(exc))
                         last_connect_error = exc
                         if exc.fatal:
                             break
+                        no_ca.append(host)
                         continue
-            self._use_controller_api_version()
+            unreachable = self._use_controller_api_version()
+            if unreachable is not None:
+                last_connect_error = unreachable
+                failures.append(f"{host}: {_network_reason(unreachable)}")
+                self._say_unreachable(host, unreachable)
+                continue
+            self._unreachable = None
             names = self._identity_provider_names()
+            if self._unreachable is not None:
+                last_connect_error = self._unreachable
+                failures.append(f"{host}: {_network_reason(self._unreachable)}")
+                self._say_unreachable(host, self._unreachable)
+                continue
             provider_name = self._match_provider(provider or self.provider, names)
             if DEBUG and names and provider_name not in names:
                 print(
@@ -575,10 +633,8 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                 continue
             except (requests.ConnectionError, requests.Timeout, OSError) as exc:
                 last_connect_error = exc
-                print(
-                    f"      Cannot reach {host} ({type(exc).__name__}); trying fallback...",
-                    file=sys.stderr,
-                )
+                failures.append(f"{host}: {_network_reason(exc)}")
+                self._say_unreachable(host, exc)
                 continue
             named = self._version_in_text(response.text or "")
             if (
@@ -606,10 +662,8 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                     continue
                 except (requests.ConnectionError, requests.Timeout, OSError) as exc:
                     last_connect_error = exc
-                    print(
-                        f"      Cannot reach {host} on the retry ({type(exc).__name__}); trying fallback...",
-                        file=sys.stderr,
-                    )
+                    failures.append(f"{host}: {_network_reason(exc)} (on the retry)")
+                    self._say_unreachable(host, exc)
                     continue
                 if DEBUG:
                     # print(f"DEBUG login retry status={response.status_code}")
@@ -621,10 +675,9 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             if response.status_code != 200:
                 if response.status_code in API_AUTH_FAIL_CODES:
                     self._handle_login_error(response, username, provider_name)
-                print(
-                    f"      {host} returned HTTP {response.status_code}; trying fallback...",
-                    file=sys.stderr,
-                )
+                later = self.endpoints[self.endpoints.index(host) + 1:] if host in self.endpoints else []
+                print(f"      {host} returned HTTP {response.status_code}" + (f"; trying {later[0]}" if later else ""),
+                      file=sys.stderr)
                 last_connect_error = RuntimeError(f"HTTP {response.status_code} from {host}")
                 continue
             # print(f"DEBUG login: host={host!r} status={response.status_code}")
@@ -663,9 +716,29 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             if DEBUG:
                 self._debug_tls(host, tls_info)
             return token
+        if isinstance(last_connect_error, CaPinError):
+            if last_connect_error.fatal or not no_ca:
+                raise last_connect_error
+            files = ", ".join(os.path.basename(ca_candidates(h)[0]) for h in no_ca)
+            # print(f"DEBUG login: no CA file for {no_ca}")
+            raise CaPinError(
+                f"No CA file for {' or '.join(no_ca)}; nothing was contacted and no password was sent. "
+                f"Copy the Controller's AppGate .cer into {os.path.dirname(ca_candidates(no_ca[0])[0])} as {files} "
+                "(one is enough)"
+            )
+        if failures:
+            raise RuntimeError(f"Could not reach Controller {self.fqdn or self.fallback_ip}: {'; '.join(failures)}")
         raise RuntimeError(
             f"Could not reach Controller {self.fqdn or self.fallback_ip}: {last_connect_error}"
         )
+
+    def _say_unreachable(self, host: str, exc: BaseException) -> None:
+        """One plain line per address that did not answer; "trying <next>" only when another address is left."""
+        later = self.endpoints[self.endpoints.index(host) + 1:] if host in self.endpoints else []
+        tail = f"; trying {later[0]}" if later else ""
+        print(f"      {host}: {_network_reason(exc)}{tail}", file=sys.stderr)
+        if DEBUG:
+            print(f"      DEBUG {host}: {exc}", file=sys.stderr)
 
     def _peer_tls(self, host: str) -> Dict[str, Any]:
         """One extra TLS handshake to read what the Controller negotiates and its certificate key.
@@ -765,50 +838,41 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                   file=sys.stderr)
 
     def _handle_login_error(self, response: requests.Response, _username: str, provider: str) -> None:
-        """Provide actionable guidance for common 401/403 responses."""
+        """Raise one plain reason for a refused login (401/403); the caller prints it once as E02.
+
+        It used to print its own "ERROR: ..." block plus three generic tips
+        (two of them about providerName and the id field, which do not apply to
+        a wrong password), and the caller then printed two more E02 blocks.
+        The Controller's text is redacted and cleaned of control characters.
+        """
         try:
             body = response.json()
             msg = _strip_controls(redact_preview(str(body.get("message", response.text)), LOGIN_BODY_PREVIEW))
             err_id = body.get("id", "")
             failure = body.get("failureType", "")
-        except (ValueError, TypeError, requests.JSONDecodeError):
+        except (ValueError, TypeError, AttributeError, requests.JSONDecodeError):
             msg = _strip_controls(redact_preview(response.text or f"HTTP {response.status_code}", LOGIN_BODY_PREVIEW))
             err_id = ""
             failure = ""
-
-        if response.status_code == 401:
-            if "MFA" in msg or failure == "MfaRequired" or "twoFactor" in msg.lower():
-                print(
-                    "ERROR: Admin MFA is enabled. Either disable MFA for this API user in AppGate, "
-                    "or use a SAML/OIDC provider that supports token-based login.",
-                    file=sys.stderr,
-                )
-            elif "unauthorized" in err_id or "Invalid username or password" in msg:
-                print(
-                    "ERROR: Invalid username or password. Verify the credentials and try again.",
-                    file=sys.stderr,
-                )
+        code = response.status_code
+        if DEBUG:
+            # The id field and provider only matter for a few replies; shown for tracing, not as advice.
+            print(f"      DEBUG login refused: HTTP {code} id={err_id!r} failure={failure!r} provider={provider!r} "
+                  f"id_field={self._login_id_field}", file=sys.stderr)
+        if code == 401:
+            if "MFA" in msg or failure == "MfaRequired" or "twofactor" in msg.lower():
+                reason = "Admin MFA is on for this API user; exempt it, or use a provider with token login"
+            elif "unauthorized" in str(err_id) or "Invalid username or password" in msg:
+                reason = f"the API user name or password is wrong (provider {provider})"
             else:
-                print(f"ERROR: Login failed (HTTP 401): {msg}", file=sys.stderr)
-            print(
-                "\nTroubleshooting tips:\n"
-                "  - Confirm the account has API access and is exempt from Admin MFA\n"
-                "  - Verify providerName is correct (common values: 'local', 'saml', 'oidc')\n"
-                "  - Ensure machineId (peer 24) or deviceId (peer 25) is accepted\n",
-                file=sys.stderr,
+                reason = msg
+            raise RuntimeError(f"API login refused (HTTP 401): {reason}")
+        if code == 403:
+            raise RuntimeError(
+                f"API login refused (HTTP 403) for {_username}: {msg}. The account signed in but is denied "
+                "admin access; check its Admin Role"
             )
-        elif response.status_code == 403:
-            print(
-                f"ERROR: HTTP 403 from API v{self.api_version} as {_username} "
-                f"({self._login_id_field}): {msg}\n"
-                "Accept matched this Controller. This is not the v24 header rejection. "
-                "The account authenticated far enough to be denied admin rights.",
-                file=sys.stderr,
-            )
-        else:
-            print(f"ERROR: Login failed (HTTP {response.status_code}): {msg}", file=sys.stderr)
-
-        raise RuntimeError(f"Login failed (HTTP {response.status_code})")
+        raise RuntimeError(f"Login failed (HTTP {code}): {msg}")
 
     # Rights the tools need (README "API Admin Role"): label, collection probed by a
     # one-item read-only GET. Edit Appliance has no safe probe; it is read from
@@ -989,9 +1053,16 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                 chunk = payload.get("data")
                 body_range = str(payload.get("range") or "")
             else:
-                chunk = []
+                chunk = None
             if not isinstance(chunk, list):
-                chunk = []
+                # A reply with no list in it is not "no appliances": reading it
+                # as empty made a broken Controller reply look like an empty
+                # collective, so nothing was selected and nothing was said.
+                # print(f"DEBUG paged_get: {path} unexpected {type(payload).__name__}")
+                raise RuntimeError(
+                    f"GET {path} returned an unexpected reply (a JSON {type(payload).__name__} "
+                    "with no list of items); check the Controller version and the API user's View rights"
+                )
             # print(f"DEBUG paged_get: path={path} start={start} n={len(chunk)}")
             if not chunk:
                 break
@@ -1026,13 +1097,13 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         aid = appliance_id
         if not aid:
             raise RuntimeError("Appliance ID is not set.")
-        cached = None if fresh else self._take_put_reply(str(aid))
+        cached = None if fresh else (self._take_put_reply(str(aid)) or self._take_get_reply(str(aid)))
         if cached is not None:
             payload, token = cached
             self._appliance_match[str(aid)] = token
             # print(f"DEBUG appliance {aid}: reusing the PUT reply instead of a GET")
             if DEBUG:
-                print(f"      DEBUG api GET /admin/appliances/{aid} skipped (reused this run's PUT reply)", file=sys.stderr)
+                print(f"      DEBUG api GET /admin/appliances/{aid} skipped (reused a recent PUT or GET reply)", file=sys.stderr)
             return payload
         response = _http().get(
             f"{self.base_url}/appliances/{aid}",
@@ -1047,7 +1118,36 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             raise RuntimeError(f"GET appliance {aid} returned non-object JSON")
         self._remember_match(aid, response, payload)
         _log_unknown_appliance_keys(payload, f"GET /appliances/{aid}")
+        self._keep_get_reply(str(aid), payload)
         return payload
+
+    def _keep_get_reply(self, aid: str, payload: Dict[str, Any]) -> None:
+        """Keep this GET for the next _get_appliance of the same box (APPLIANCE_GET_REUSE_SEC; off at 0).
+
+        The preview GETs every box, then the live step GETs it again only to
+        get the same document. Reuse is once, only with a version token (the
+        PUT's If-Match then still names what the preview saw, so the Controller
+        can refuse a stale write), and any PUT drops it (_put_appliance_body).
+        """
+        if APPLIANCE_GET_REUSE_SEC <= 0:
+            return
+        token = self._appliance_match.get(aid, "")
+        if not token:
+            return
+        if not hasattr(self, "_get_replies"):
+            self._get_replies = {}
+        self._get_replies[aid] = (time.monotonic(), copy.deepcopy(payload), token)
+
+    def _take_get_reply(self, aid: str):
+        """(appliance, If-Match token) from a recent GET of this appliance, used once; or None."""
+        entry = (getattr(self, "_get_replies", None) or {}).pop(aid, None)
+        if not entry or APPLIANCE_GET_REUSE_SEC <= 0:
+            return None
+        saved_at, payload, token = entry
+        if time.monotonic() - saved_at > APPLIANCE_GET_REUSE_SEC:
+            return None
+        # print(f"DEBUG appliance {aid}: reusing the earlier GET")
+        return copy.deepcopy(payload), token
 
     def _take_put_reply(self, aid: str):
         """(appliance, If-Match token) from a recent PUT reply of this appliance, used once; or None."""
@@ -1171,6 +1271,8 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         aid = body.get("id")
         if not aid:
             raise AppliancePutError(f"Refusing {what} PUT; appliance id missing")
+        # A GET kept for reuse no longer matches the box once a PUT is sent.
+        (getattr(self, "_get_replies", None) or {}).pop(str(aid), None)
         token = self._appliance_match.get(str(aid), "")
         if not token:
             raise AppliancePutError(

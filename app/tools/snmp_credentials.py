@@ -488,10 +488,15 @@ def _preview_phases(
             try:
                 removed = client.plan_snmp_config(cfg, _context(target), appliance_id=target.appliance_id, replace=True) \
                     if client is not None else []
-            except Exception as exc:  # noqa: BLE001 - the preview stays up; the live PUT reads the box again
-                print(f"      {target.label()}: could not read snmpd.conf to list removals ({type(exc).__name__})",
-                      file=sys.stderr)
-                removed = []
+            except Exception as exc:  # noqa: BLE001 - the preview stays up for the other boxes
+                # Without the current snmpd.conf the lines Replace would remove are
+                # unknown. Before, the preview said "remove: nothing" and the
+                # Replace could be confirmed; the box is now left out of the run.
+                # print(f"DEBUG snmp: replace preview read failed for {target.label()}: {type(exc).__name__}")
+                _fail(target, f"could not read the current snmpd.conf ({type(exc).__name__}), so the lines Replace "
+                              "would remove are unknown; this box is left out. Run menu 1 again, or use Add",
+                      code="E27")
+                continue
             for line in removed:
                 print(caution(f"            remove: {line}", stream=sys.stdout))
             if not removed:

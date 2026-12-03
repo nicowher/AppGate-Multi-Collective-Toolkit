@@ -427,6 +427,18 @@ def _ntp_changes(current: List[dict], servers: list, overwrite: bool) -> Tuple[L
             lines.append(f"{row['hostname']}: key {old_label} -> {new_label}")
             if new_label == "none":
                 drops.append(row["hostname"])
+    # A box that has a keyed server now and none after the change loses NTP
+    # authentication even when no single server is unkeyed: an Overwrite that
+    # drops the only keyed server did that behind a plain y/N. Those removed
+    # servers count as key drops too, so the confirm asks for a typed YES.
+    if overwrite:
+        after = desired
+    else:
+        after = [r for r in current if r["hostname"] not in wanted] + desired
+    if any(_row_keyed(r) for r in current) and not any(_row_keyed(r) for r in after):
+        for row in current:
+            if _row_keyed(row) and row["hostname"] not in drops:
+                drops.append(row["hostname"])
     if overwrite:
         order = [r["hostname"] for r in desired]
         if [r["hostname"] for r in current if r["hostname"] in wanted] != [h for h in order if h in by_host] or lines:
@@ -868,7 +880,8 @@ def _confirm(waiting: List[Target]) -> bool:
     losing = [t for t in waiting if (int(t.collective), t.appliance_id) in _KEY_DROPS]
     if not losing:
         return True
-    print("      These servers would lose their NTP key (no authentication afterwards):", file=sys.stderr)
+    print("      These keyed servers would be removed or lose their key (no authentication afterwards):",
+          file=sys.stderr)
     for t in losing:
         print(f"        {t.label()}: {', '.join(_KEY_DROPS[(int(t.collective), t.appliance_id)])}", file=sys.stderr)
     # print(f"DEBUG ntp: key drops on {len(losing)} box(es), asking for YES")

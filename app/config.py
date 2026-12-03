@@ -97,6 +97,11 @@ WALK_CONCURRENCY = 5
 DEBUG = False
 # Write timestamped reports/*.json; console dump only if DEBUG is on.
 WRITE_RUN_REPORT = True
+# How many reports of each type (and pre-change folders under reports/replaced)
+# to keep; the oldest are deleted when a new one is written. 0 keeps every one.
+# Reports hold site data (hostnames, addresses, pre-change configs), so they
+# should not pile up on the operator's PC.
+REPORT_KEEP = 50
 # Unix mode for new report files (owner read/write only). Windows ignores most bits.
 REPORT_FILE_MODE = 0o600
 # When True: preview still runs, Apply is not offered. False: preview, then Apply.
@@ -144,6 +149,12 @@ API_ERROR_BODY_PREVIEW = 500
 # a stale If-Match with 409 or 412; the AppGate API does not document it. Then a
 # short value such as 30 is reasonable.
 APPLIANCE_PUT_REUSE_SEC = 0
+# Seconds the preview's GET of an appliance may stand in for the live step's
+# GET of the same appliance (once, and only when it carries a version or ETag
+# for If-Match). It saves one Controller round trip per box after the preview.
+# Same caveat as APPLIANCE_PUT_REUSE_SEC: off (0) until a live test shows the
+# Controller refuses a PUT whose If-Match is stale (409 or 412).
+APPLIANCE_GET_REUSE_SEC = 0
 # DEBUG-only reply snippets (version probe, status retry): short, and redacted first.
 DEBUG_BODY_PREVIEW = 160
 SSH_LOG_PREVIEW = 300
@@ -316,11 +327,27 @@ API_AUTH_FAIL_CODES = (401, 403)
 # Timeouts (seconds)
 # ============================================================================
 # WAN-safe: 8s covers satellite/DoD RTT; 3s prime skips dead NICs.
+# A Ctrl+C this soon after the one before it is taken as the same key press
+# (key repeat, or Windows delivering it twice) and ignored while the menu
+# waits for a box still being changed in the background.
+CTRL_C_REPEAT_SEC = 1.0
 SSH_TIMEOUT = 8
 SSH_AUTH_TIMEOUT = 8
 # Address search only: how long one unauthenticated host-key read may wait
 # before the next address is tried (skip dead overlay IPs quickly).
 SSH_PRIME_TIMEOUT = 3
+# Seconds the first SSH address (the admin name) gets before the next one (the
+# admin IP) is probed too. A healthy box answers well within it, so it still
+# costs one connection; a dead name no longer costs the full SSH_PRIME_TIMEOUT.
+SSH_PROBE_HEAD_START = 1.0
+# SSHBRUTE on a hardened box blocks an address after a few SSH connections in
+# a short time (a lab box locked out after about six in two minutes). The
+# toolkit counts its own connections per box for the whole session: before a
+# run it warns about a box with SSHBRUTE_WARN_AT or more in the last
+# SSHBRUTE_WINDOW_SEC seconds and offers to wait, and a timeout right after
+# such connections is named as probably SSHBRUTE. Set them to the box's rule.
+SSHBRUTE_WINDOW_SEC = 120
+SSHBRUTE_WARN_AT = 4
 # cz-configd restart (ACAS harden) can outlast a normal SSH command.
 ACAS_SSH_TIMEOUT = 60
 # Harden restarts cz-configd in the background and exits, so the service is
@@ -342,6 +369,9 @@ ACAS_SUDOERS_MARK_BEGIN = "# BEGIN ACAS-SCAN"
 ACAS_SUDOERS_MARK_END = "# END ACAS-SCAN"
 ACAS_MODES = ("unharden", "deharden", "harden", "reharden")
 API_TIMEOUT = 12
+# Controllers logged in to at the same time in step 1. One that does not answer
+# then holds up only itself, not every other collective.
+API_LOGIN_CONCURRENCY = 4
 SNMPWALK_TIMEOUT = 8
 SNMPWALK_DETECT_TIMEOUT = 1
 SNMPWALK_HELP_TIMEOUT = 3

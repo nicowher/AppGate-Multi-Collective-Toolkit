@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Optional
 
 from config import DEBUG
 
@@ -137,6 +137,10 @@ def run_target_batch(
     buffers: Dict[int, list] = {}
     # Boxes still running, so their held lines can be shown if the batch ends early.
     live: Dict[int, "_BoxBuffer"] = {}
+    # Workers add and remove entries while the main thread may read both maps
+    # on an early stop. One lock keeps that safe on any Python build, including
+    # one without the global interpreter lock.
+    maps_lock = threading.Lock()
 
     def _run(target):
         """Worker wrapper: collect this box's output; keep it even when the worker raises.
@@ -146,7 +150,8 @@ def run_target_batch(
         """
         buf = _BoxBuffer()
         _BOX_TLS.buf = buf
-        live[id(target)] = buf
+        with maps_lock:
+            live[id(target)] = buf
         started = time.monotonic()
         try:
             return worker(target)
@@ -154,8 +159,9 @@ def run_target_batch(
             if DEBUG:
                 label = target.label() if hasattr(target, "label") else str(target)
                 _BOX_TLS.buf.append(("err", f"      DEBUG {label}: {time.monotonic() - started:.1f} s in this step\n"))
-            buffers[id(target)] = buf
-            live.pop(id(target), None)
+            with maps_lock:
+                buffers[id(target)] = buf
+                live.pop(id(target), None)
             _BOX_TLS.buf = None
 
     pool = ThreadPoolExecutor(max_workers=workers)
@@ -173,9 +179,13 @@ def run_target_batch(
             handled.add(future)
             try:
                 future.result()
-                _flush_box(buffers.pop(id(target), []), out_w, err_w)
+                with maps_lock:
+                    chunks = buffers.pop(id(target), [])
+                _flush_box(chunks, out_w, err_w)
             except Exception as exc:
-                _flush_box(buffers.pop(id(target), []), out_w, err_w)
+                with maps_lock:
+                    chunks = buffers.pop(id(target), [])
+                _flush_box(chunks, out_w, err_w)
                 on_fail(target, exc)
             done += 1
             if progress:
@@ -203,18 +213,30 @@ def run_target_batch(
                         on_fail(target, exc)
         finally:
             # Finished boxes not printed yet, then any box still running (a
-            # second Ctrl+C stopped the wait): its lines so far are shown, and
-            # anything it writes later goes straight to the console.
+            # second Ctrl+C stopped the wait): its lines so far are shown now,
+            # and what it writes later stays held in its buffer. The menu prints
+            # it under "Background box finished:" (drain_background_output).
+            # Writing it straight to the console put it into the menu prompt.
             # print(f"DEBUG batch: flushing {len(buffers)} finished and {len(live)} running box(es)")
-            for chunks in list(buffers.values()):
-                _flush_box(chunks, out_w, err_w)
-            for buf in list(live.values()):
-                buf.closed = True
-                _flush_box(list(buf), out_w, err_w)
-            if install:
-                sys.stdout, sys.stderr = real_out, real_err
+            running_bufs: Dict[int, "_BoxBuffer"] = {}
+            try:
+                with maps_lock:
+                    done_chunks = list(buffers.values())
+                    running_bufs = dict(live)
+                for chunks in done_chunks:
+                    _flush_box(chunks, out_w, err_w)
+                for buf in running_bufs.values():
+                    # Only the lines taken here are removed; a line the worker adds
+                    # meanwhile stays for the later block.
+                    shown = buf[:]
+                    del buf[:len(shown)]
+                    _flush_box(shown, out_w, err_w)
+            finally:
+                # Always put the real streams back, even if printing a held block fails.
+                if install:
+                    sys.stdout, sys.stderr = real_out, real_err
             if not finished:
-                _mark_unfinished(futures, handled, on_fail)
+                _mark_unfinished(futures, handled, on_fail, running_bufs)
 
 
 # Reasons for boxes a stopped batch did not finish. Kept free of the words the
@@ -232,7 +254,8 @@ _BACKGROUND: list = []
 _BACKGROUND_LOCK = threading.Lock()
 
 
-def _mark_unfinished(futures: Dict[Any, Any], handled: set, on_fail: Callable) -> None:
+def _mark_unfinished(futures: Dict[Any, Any], handled: set, on_fail: Callable,
+                     running_bufs: Optional[Dict[int, "_BoxBuffer"]] = None) -> None:
     """After a batch ended early: no box may keep a status its unfinished work does not support.
 
     Before, a box still running when a second Ctrl+C ended the wait kept the
@@ -252,7 +275,7 @@ def _mark_unfinished(futures: Dict[Any, Any], handled: set, on_fail: Callable) -
         has_status = hasattr(target, "status")
         if not fut.done():
             with _BACKGROUND_LOCK:
-                _BACKGROUND.append((target, fut))
+                _BACKGROUND.append((target, fut, (running_bufs or {}).get(id(target))))
             if has_status:
                 fail_box(target, STILL_RUNNING_TEXT, STILL_RUNNING_TEXT, STOPPED_CODE)
             # print(f"DEBUG batch: {getattr(target, 'label', lambda: target)()} still running after the stop")
@@ -266,8 +289,31 @@ def _mark_unfinished(futures: Dict[Any, Any], handled: set, on_fail: Callable) -
 
 
 def take_background() -> list:
-    """The (box, future) pairs a stopped batch left running, and forget them. The menu waits on these."""
+    """The (box, future) pairs a stopped batch left running. The menu waits on these; they stay listed until drained."""
     with _BACKGROUND_LOCK:
-        items = [(t, f) for t, f in _BACKGROUND if not f.done()]
-        _BACKGROUND.clear()
-    return items
+        return [(t, f) for t, f, _b in _BACKGROUND if not f.done()]
+
+
+def drain_background_output(out=None, err=None) -> list:
+    """Print each background box that has finished, under a header, and forget it. Returns their labels.
+
+    Called before the menu is shown and after the menu's wait. A box still
+    running stays listed and keeps its lines held, so nothing lands in a prompt.
+    """
+    with _BACKGROUND_LOCK:
+        done = [item for item in _BACKGROUND if item[1].done()]
+        _BACKGROUND[:] = [item for item in _BACKGROUND if not item[1].done()]
+    out = out or sys.stdout
+    err = err or sys.stderr
+    labels = []
+    for target, fut, buf in done:
+        label = target.label() if hasattr(target, "label") else str(target)
+        labels.append(label)
+        outcome = "finished" if fut.exception() is None else f"ended with an error ({fut.exception()})"
+        err.write(f"\n      Background box {outcome}: {label}\n")
+        err.flush()
+        if buf is not None:
+            buf.closed = True
+            _flush_box(buf[:], out, err)
+    # print(f"DEBUG batch: drained {len(labels)} background box(es)")
+    return labels

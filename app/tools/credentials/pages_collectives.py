@@ -152,6 +152,9 @@ class CollectivePages:
             row["agip"] = agip
         self.collectives().append(row)
         print(f"      Added collective {len(self.collectives())}: {fqdn}. Other fields inherit Global until set.")
+        note = self.missing_ca_note(row)
+        if note:
+            print(f"      {note}")
 
     def collective_page(self, number: int, col: Dict[str, Any]) -> None:
         """One collective: FQDN, IP, overrides, test login, CA file, delete."""
@@ -251,6 +254,30 @@ class CollectivePages:
         for line, tag in extra:
             print(f"      {clean_for_terminal(str(line))[:90]}  {dim(tag)}")
         _ask("      Enter to go back: ")
+
+    @staticmethod
+    def missing_ca_note(col: Dict[str, Any]) -> str:
+        """Advice when no CA file exists for the collective's FQDN or IP, else "".
+
+        A new collective used to be added and saved with no word about its CA
+        file; the operator found out from the E06 at the next tool run. Login
+        accepts either file, so only both missing is reported. Advice only.
+        """
+        from core.ca_pin import ca_candidates
+
+        fqdn = str(col.get("fqdn") or "").strip()
+        hosts = [h for h in (fqdn, str(col.get("agip") or "").strip()) if h]
+        try:
+            if any(os.path.isfile(p) for h in hosts for p in ca_candidates(h)):
+                return ""
+            expected = os.path.basename(ca_candidates(fqdn or hosts[0])[0]) if hosts else ""
+        except Exception:  # noqa: BLE001 - a name clash is shown on the collective page
+            return ""
+        if not expected:
+            return ""
+        # print(f"DEBUG creds editor: no CA file for {fqdn or hosts[0]}")
+        return (f"No CA file yet for {clean_for_terminal(fqdn or hosts[0])}: copy the Controller's .cer to "
+                f"certs/{expected}, or use 4) Controller CA file on its page. Tools stop with E06 until then.")
 
     @staticmethod
     def _ca_status(col: Dict[str, Any]) -> str:

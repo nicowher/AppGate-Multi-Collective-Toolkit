@@ -6,10 +6,11 @@ the secret-redaction rules sit next to the writers that need them.
 import json
 import os
 import re
+import shutil
 import sys
 from typing import Any, Dict
 
-from config import DEBUG, REPORT_FILE_MODE, REPORTS_DIRNAME, WRITE_RUN_REPORT
+from config import DEBUG, REPORT_FILE_MODE, REPORT_KEEP, REPORTS_DIRNAME, WRITE_RUN_REPORT
 from core.utils import REPO_ROOT, display_path, print_error
 
 
@@ -51,6 +52,7 @@ def write_json_report(prefix: str, payload: Dict[str, Any]) -> None:
         path = os.path.join(reports_dir, f"{prefix}-{_utc_stamp()}.json")
         _write_private(path, text + "\n")
         print(f"      Report written: {display_path(path)}", file=sys.stderr)
+        _prune_reports(reports_dir, prefix)
     except OSError as exc:
         print_error("E23", f"Could not write report file: {exc}")
 
@@ -137,6 +139,52 @@ def redact_for_backup(obj: Any) -> Any:
     return obj
 
 
+# A report or pre-change folder name ends in the UTC stamp _utc_stamp writes
+# (20261202T205710_393375Z), so names of one type sort oldest first.
+_STAMP_RE = r"\d{8}T\d{6}_\d+Z"
+
+
+def _prune_reports(reports_dir: str, prefix: str) -> None:
+    """Keep the newest REPORT_KEEP reports of this type; delete the older ones.
+
+    Reports were never deleted: one lab PC held 256 after a few weeks, all with
+    hostnames, addresses and appliance ids. Only files named <prefix>-<stamp>.json
+    are touched, so "acas" never matches "acas-harden" reports. 0 keeps all. A
+    failed delete is said and skipped; it never stops the run.
+    """
+    keep = int(REPORT_KEEP or 0)
+    if keep <= 0:
+        return
+    pattern = re.compile(rf"^{re.escape(prefix)}-{_STAMP_RE}\.json$")
+    try:
+        names = sorted(n for n in os.listdir(reports_dir) if pattern.match(n))
+    except OSError:
+        return
+    for name in names[: max(0, len(names) - keep)]:
+        try:
+            os.remove(os.path.join(reports_dir, name))
+        except OSError as exc:
+            print(f"      Could not delete old report {name}: {exc}", file=sys.stderr)
+    # print(f"DEBUG reports: {prefix} kept={min(len(names), keep)} removed={max(0, len(names) - keep)}")
+
+
+def _prune_replaced(folder: str, keep_name: str) -> None:
+    """Keep the newest REPORT_KEEP pre-change folders under reports/replaced; never the one this run just made."""
+    keep = int(REPORT_KEEP or 0)
+    if keep <= 0:
+        return
+    pattern = re.compile(rf"^{_STAMP_RE}$")
+    try:
+        names = sorted(n for n in os.listdir(folder)
+                       if pattern.match(n) and os.path.isdir(os.path.join(folder, n)))
+    except OSError:
+        return
+    for name in names[: max(0, len(names) - keep)]:
+        if name == keep_name:
+            continue
+        shutil.rmtree(os.path.join(folder, name), ignore_errors=True)
+
+
 def begin_replaced_run() -> str:
     """One folder per live replace/overwrite run: reports/replaced/<UTC>/."""
     global _replaced_run_dir
@@ -150,29 +198,22 @@ def begin_replaced_run() -> str:
         pass
     # One line for the folder instead of one "Backup:" line per box.
     print(f"      Pre-change copies go to {display_path(_replaced_run_dir)}", file=sys.stderr)
+    _prune_replaced(os.path.dirname(_replaced_run_dir), keep_name=stamp)
     return _replaced_run_dir
 
 
 def _pick_paths(body: Dict[str, Any], paths: tuple) -> Dict[str, Any]:
     """Only the given dot paths of an appliance document (plus id, name, version)."""
+    # A key may itself contain a dot (snmpd.conf). core.docpath resolves the
+    # path the same way the rollback does, so the backup and the restore always
+    # agree on which field a path names.
+    from core.docpath import doc_path_get, doc_path_keys, doc_path_set
+
     out: Dict[str, Any] = {k: body[k] for k in ("id", "name", "version") if k in body}
-
-    def _copy(src: Any, dst: Dict[str, Any], path: str) -> None:
-        """Copy one dot path. A key may itself contain a dot (snmpd.conf), so the
-        whole remaining path is tried as one key before splitting at a dot."""
-        if not isinstance(src, dict):
-            return
-        if path in src:
-            dst[path] = src[path]
-            return
-        head, _, rest = path.partition(".")
-        if rest and head in src:
-            _copy(src[head], dst.setdefault(head, {}), rest)
-            if not dst[head]:
-                del dst[head]
-
     for path in paths:
-        _copy(body, out, path)
+        keys = doc_path_keys(body, path)
+        if keys is not None:
+            doc_path_set(out, keys, doc_path_get(body, path))
     return out
 
 
@@ -232,3 +273,9 @@ def write_replaced_snapshot(kind: str, label: str, body: Dict[str, Any], only: t
             print(f"      Backup: {display_path(path)}", file=sys.stderr)
     except OSError as exc:
         print_error("E23", f"Could not write replace backup: {exc}")
+        # The PUT used to run anyway, so a Replace or Overwrite could change a
+        # box with no pre-change copy on disk. Raising here stops that box
+        # before its PUT; the caller treats it like a failed PUT.
+        raise RuntimeError(
+            f"pre-change backup could not be written ({exc}); nothing was changed on this appliance"
+        ) from exc

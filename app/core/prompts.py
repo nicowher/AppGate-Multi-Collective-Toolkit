@@ -64,7 +64,7 @@ def _require(
     validator=None,
     validator_msg: str = "Enter IPv4, IPv6, or an FQDN (e.g. host.example.com).",
 ) -> str:
-    """Use credentials.json if valid; otherwise keep asking (never exit)."""
+    """Use credentials.json if valid; otherwise keep asking. Q or quit at a visible prompt cancels the tool."""
     return prompt_until_valid(
         creds,
         field,
@@ -210,10 +210,10 @@ def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
 def _row_from_item(item: dict) -> Dict[str, Any]:
     """Normalize one collectives[] row, or a single-Controller file. Old admin_* keys map to api_* so older files still load.
 
-    Why this is easy to misuse: a missing api_password falls through to
-    admin_password with str(). A JSON true, a decimal, or a list is truthy, so
-    it becomes the password and the prompt never asks. Refuse a non-text
-    secret before that line; do not print the value.
+    Why this is easy to misuse: a missing api_password falls through to the
+    old admin_password key. It used to go through str(), so a JSON true, a
+    decimal or a list became the password text and the prompt never asked. It
+    now goes through _optional_str like every other field; the value is never printed.
     """
     row: Dict[str, Any] = {
         "fqdn": str(item.get("fqdn") or item.get("hostname") or "").strip(),
@@ -227,7 +227,9 @@ def _row_from_item(item: dict) -> Dict[str, Any]:
         row["api_username"] = _optional_str(item, "admin_username")
     if not row.get("api_password"):
         # print(f"DEBUG row: admin_password type={type(item.get('admin_password')).__name__}")
-        row["api_password"] = str(item.get("admin_password") or "")
+        # Same rule as every other row field: true/false or a decimal stops
+        # with E21, a list or object reads as empty (inherit or prompt).
+        row["api_password"] = _optional_str(item, "admin_password")
     src = item.get("allowed_sources")
     if isinstance(src, dict) and src:
         row["allowed_sources"] = src
@@ -250,9 +252,17 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
     raw = creds.get("collectives")
     rows: List[Dict[str, Any]] = []
     if isinstance(raw, list) and raw:
-        for item in raw:
+        for pos, item in enumerate(raw, 1):
             if not isinstance(item, dict):
-                continue
+                # Skipping it shifted every later Controller's number, so menu C
+                # (which counts every entry) and the tools disagreed and an
+                # exclude number could skip the wrong Controller.
+                # print(f"DEBUG collectives: entry {pos} is {type(item).__name__}")
+                halt(
+                    "E21",
+                    f"credentials.json collectives entry {pos} is a JSON {type(item).__name__}, not an object",
+                    "Each entry must be an object such as {\"fqdn\": \"ctrl.example.com\"}. Fix or remove that entry.",
+                )
             rows.append(_row_from_item(item))
     else:
         rows.append(_row_from_item(creds))
@@ -784,8 +794,11 @@ def _prepare_collectives(
         while True:
             raw = input(
                 "      Re-enter secrets for which collectives? "
-                "(e.g. 1,3,4; Enter = all keep global): "
+                "(e.g. 1,3,4; Enter = all keep global; Q cancels): "
             ).strip()
+            if raw.lower() in ("q", "quit"):
+                # Q was read as a collective name and asked again; nothing is done yet.
+                _cancel_before_login()
             tokens = {part.strip().lower() for part in raw.split(",") if part.strip()}
             # A token that names no collective was silently ignored, so a typo meant
             # nobody got new secrets. Ask again and name it.

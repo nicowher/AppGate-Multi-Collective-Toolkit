@@ -6,19 +6,16 @@ from typing import Any, Dict, Tuple
 import config  # read at call time so LAB_MODE / CNSA_STRICT are current
 from config import (
     APPLIANCE_FUNCTION_NAMES,
-    CREDENTIALS_BACKUP_DIR,
     CREDENTIALS_FILENAME,
     SNMP_NAME_RE,
     STIG_PASSWORD_MIN_LEN,
 )
 from core.utils import REPO_ROOT, cnsa_strict
-from core.checks import is_valid_host
+from core.checks import has_control_chars, is_valid_host
 
 
 CREDENTIALS_PATH = os.path.join(REPO_ROOT, CREDENTIALS_FILENAME)
 
-
-BACKUP_FOLDER = os.path.join(REPO_ROOT, CREDENTIALS_BACKUP_DIR)
 
 
 # key, label, secret. The order is the menu order on the Global and Overrides pages.
@@ -126,7 +123,7 @@ def field_hint(key: str) -> str:
 
 def _has_control(text: str) -> bool:
     """A control character in a field can become a second line in a config file on the box."""
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+    return has_control_chars(text)
 
 
 def field_error(key: str, value: str, bucket: Dict[str, Any], doc: Dict[str, Any]) -> str:

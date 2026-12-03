@@ -40,14 +40,13 @@ from core.fileperm import FilePermError, require_private_file
 from core.overrides import ROW_KEYS, has_global_slot, join_global, marker_count, merge_by_key, split_global, top_level_markers
 from core.utils import REPO_ROOT, clean_for_terminal, display_path, print_error, prompt_yes
 from tools.credentials.ask import _ask, _pick, ask_secret, ask_value
+from core.credfile import backup_file, write_document
 from tools.credentials.document import (
     EditorError,
-    backup_file,
     file_digest,
     load_document,
     move_single_controller,
     rename_legacy,
-    write_document,
 )
 from tools.credentials.login_check import LoginCheck
 from tools.credentials.pages_allow import AllowPages
@@ -56,7 +55,6 @@ from tools.credentials.pages_ntp import NtpPages
 from tools.credentials.pages_snmp import SnmpPages
 from tools.credentials.review import _color_change, change_count, describe_changes
 from tools.credentials.rules import (
-    BACKUP_FOLDER,
     CREDENTIALS_PATH,
     DEFAULT_SSH_USER,
     FIELDS,
@@ -232,6 +230,8 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
             allow = bucket.get("allowed_sources")
             allow_note = self._list_note(has_global_slot(allow), self._allow_count(allow), "row(s)", collective,
                                          marker_count(allow))
+            ntp_note = self._invalid_note(bucket, "ntp_servers") or ntp_note
+            allow_note = self._invalid_note(bucket, "allowed_sources") or allow_note
             print(f"  {len(FIELDS) + 1:>2}) {'NTP servers >':<30} {ntp_note}")
             print(f"  {len(FIELDS) + 2:>2}) {'Allowed sources >':<30} {allow_note}")
             for i, (key, label, unit) in enumerate(SNMP_LEVELS, len(FIELDS) + 3):
@@ -242,7 +242,7 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                 else:
                     note = self._list_note(split_global(bucket.get(key))[0], count, unit, collective,
                                            marker_count(bucket.get(key)))
-                print(f"  {i:>2}) {label + ' >':<30} {note}")
+                print(f"  {i:>2}) {label + ' >':<30} {self._invalid_note(bucket, key) or note}")
             print("   B) Back")
             print(self.NAV_LINE)
             choice = _ask("Select a number, B, V, S or Q: ").lower()
@@ -254,6 +254,10 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                 print("      Invalid choice.", file=sys.stderr)
                 continue
             n = int(choice)
+            if n > len(FIELDS):
+                level_key = ("ntp_servers", "allowed_sources") + tuple(k for k, _l, _u in SNMP_LEVELS)
+                if self._guard_wrong_type(bucket, level_key[n - len(FIELDS) - 1]):
+                    continue
             if n <= len(FIELDS):
                 key, label, secret = FIELDS[n - 1]
                 self.edit_field(bucket, key, label, secret, collective=collective)
@@ -267,6 +271,39 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                 self.snmp_system_page(bucket, title)
             else:
                 self.snmp_extra_page(bucket, title, collective=collective)
+
+    # The JSON type each list or object level must have in credentials.json.
+    LEVEL_TYPES = {"ntp_servers": list, "allowed_sources": dict, "snmp_users": list,
+                   "snmp_system": dict, "snmp_extra_lines": list}
+
+    def _invalid_note(self, bucket: Dict[str, Any], key: str) -> str:
+        """The page line for a stored value of the wrong JSON type, or "" (the normal note is shown)."""
+        want = self.LEVEL_TYPES.get(key)
+        value = bucket.get(key)
+        if want is None or value is None or isinstance(value, want):
+            return ""
+        return bad(f"invalid ({type(value).__name__}); open to clear it")
+
+    def _guard_wrong_type(self, bucket: Dict[str, Any], key: str) -> bool:
+        """True (page not opened) when the stored value has the wrong JSON type and the operator keeps it.
+
+        Opening such a page used to treat the value as empty, so Back or one
+        edit silently replaced or deleted what was in the file. Now the value is
+        named as invalid and changed only when the operator clears it (C).
+        """
+        want = self.LEVEL_TYPES.get(key)
+        value = bucket.get(key)
+        if want is None or value is None or isinstance(value, want):
+            return False
+        kind = "list" if want is list else "object"
+        print(f"      {key} is stored as a JSON {type(value).__name__}, not a {kind}; the tools stop with E21 on it.",
+              file=sys.stderr)
+        answer = _ask("      C clears it so it can be set again here; Enter leaves the file as it is: ").lower()
+        if answer == "c":
+            del bucket[key]
+            print(f"      {key} cleared (saved only when you save).")
+        # print(f"DEBUG creds editor: wrong type {key}={type(value).__name__} cleared={answer == 'c'}")
+        return True
 
     # ----- NTP servers
 
@@ -404,6 +441,11 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
         if not [c for _i, c in self._rows()]:
             print("      WARNING: no collectives yet. Every tool needs at least one Controller.", file=sys.stderr)
         self.review()
+        # Advice in the save review: a collective no tool can use yet (E06 at the next run).
+        for _i, col in self._rows():
+            note = self.missing_ca_note(col)
+            if note:
+                print(caution(f"    {note}"))
         if not prompt_yes(f"\n      Save these changes to {CREDENTIALS_FILENAME}? [y/N]: "):
             print("      Not saved.")
             return False
@@ -412,7 +454,7 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                         "Reopen menu C to edit the current file.")
             raise EditorError("changed on disk")
         try:
-            backup = backup_file(self.path, BACKUP_FOLDER, CREDENTIALS_BACKUP_KEEP) if self.digest else ""
+            backup = backup_file(self.path, keep=CREDENTIALS_BACKUP_KEEP) if self.digest else ""
             write_document(self.path, self.doc)
         except (OSError, FilePermError) as exc:
             print_error("E24", f"Could not save {CREDENTIALS_FILENAME}: {exc}",
@@ -422,7 +464,50 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
             print(f"      Previous file kept as {os.path.relpath(backup, REPO_ROOT)}.")
         print(f"      Saved {display_path(self.path)}.")
         self.saved = True
+        self._offer_ca_cleanup()
         return True
+
+    def _offer_ca_cleanup(self) -> None:
+        """After a save that removed collectives: name their CA files in certs/ and offer to delete them (default keep).
+
+        Deleting a collective used to leave its CA file behind with no word. A
+        stale trusted CA then stayed on disk and would be trusted again,
+        without the operator placing a file, by a later collective with the
+        same FQDN or IP. A file another collective still uses is never offered.
+        """
+        from core.ca_pin import ca_candidates
+
+        def _hosts(doc: Any) -> set:
+            rows = doc.get("collectives") if isinstance(doc, dict) else None
+            out = set()
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict):
+                    for key in ("fqdn", "agip"):
+                        host = str(row.get(key) or "").strip()
+                        if host:
+                            out.add(host.lower())
+            return out
+
+        kept = _hosts(self.doc)
+        gone = _hosts(self.original) - kept
+        in_use = {os.path.normcase(f) for h in kept for f in ca_candidates(h)}
+        files = sorted({f for h in gone for f in ca_candidates(h)
+                        if os.path.isfile(f) and os.path.normcase(f) not in in_use})
+        # print(f"DEBUG ca cleanup: removed hosts={sorted(gone)} files={len(files)}")
+        if not files:
+            return
+        print("      CA files of the removed collective(s) are still in certs:")
+        for path in files:
+            print(f"        {os.path.basename(path)}")
+        if not prompt_yes("      Delete them? [y/N]: "):
+            print("      Kept.")
+            return
+        for path in files:
+            try:
+                os.remove(path)
+                print(f"      Deleted {os.path.basename(path)}.")
+            except OSError as exc:
+                print(f"      Could not delete {os.path.basename(path)}: {exc}", file=sys.stderr)
 
     def run(self) -> bool:
         """Top menu loop. True when a save happened (main.py then returns to the main menu).

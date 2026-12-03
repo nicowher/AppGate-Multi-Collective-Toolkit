@@ -25,11 +25,13 @@ import re
 import socket
 import sys
 import threading
+import time
 from core.typeahead import getpass  # clears typed-ahead keys before the hidden prompt
 from typing import Any, Callable, Dict, Optional, Sequence
 
 # Imported first for its side effect: vendor/site goes on sys.path (core/vendor.py).
 import core.vendor  # noqa: F401,E402
+from core.checks import has_control_chars
 from core.fileperm import FilePermError, require_private_file
 from config import DEBUG, YES_ANSWERS
 
@@ -228,6 +230,42 @@ def resolve_with_timeout(host: str, port, timeout: float, family: int = 0, sockt
     return box["result"]
 
 
+# Name lookups are kept briefly, so one run's SSH probe, SSH address walk and
+# SNMP walk share one answer (a failed lookup too: each miss used to wait the
+# full time limit again, once per user in the SNMP walk). Short enough that a
+# DNS change is seen by the next run.
+_DNS_CACHE_SEC = 60
+_DNS_CACHE: Dict[str, Any] = {}
+_DNS_LOCK = threading.Lock()
+
+
+def lookup_addresses(name: str, timeout: float) -> Optional[list]:
+    """The IP addresses a host name resolves to (no zone, lower case), or None when it does not resolve in time. Cached."""
+    key = (name or "").strip().lower()
+    if not key:
+        return None
+    now = time.monotonic()
+    with _DNS_LOCK:
+        hit = _DNS_CACHE.get(key)
+    if hit is not None and now - hit[0] < _DNS_CACHE_SEC:
+        # print(f"DEBUG dns: cached {name!r}")
+        return list(hit[1]) if hit[1] is not None else None
+    answer = resolve_with_timeout(key, None, timeout)
+    out: Optional[list] = None
+    if answer is not None:
+        out = []
+        for info in answer:
+            try:
+                ip = str(info[4][0]).split("%", 1)[0].lower()
+            except (IndexError, TypeError):
+                continue
+            if ip not in out:
+                out.append(ip)
+    with _DNS_LOCK:
+        _DNS_CACHE[key] = (now, out)
+    return list(out) if out is not None else None
+
+
 # This file lives in app/core/; vendor/ and launchers stay under app/ and repo root.
 CORE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(CORE_DIR)
@@ -260,6 +298,15 @@ def install_machine_id() -> str:
     return value
 
 
+# Top-level credentials.json fields that must be text (user names and secrets).
+# The rest (collectives, ntp_servers, snmp_users, allowed_sources, ...) are
+# lists or objects on purpose.
+TEXT_ONLY_KEYS = frozenset({
+    "ssh_username", "ssh_password", "ssh_password_new",
+    "api_username", "api_password", "admin_username", "admin_password",
+})
+
+
 def prompt_until_valid(
     creds: Dict[str, Any],
     field: str,
@@ -273,8 +320,13 @@ def prompt_until_valid(
     validator: Optional[Callable[[str], bool]] = None,
     validator_msg: str = "Enter IPv4, IPv6, or an FQDN (e.g. host.example.com).",
 ) -> str:
-    """Read a field from creds or stdin. Invalid values re-prompt; never exit."""
-    value = str(creds.get(field) or "").strip()
+    """Read a field from creds or stdin. Invalid values re-prompt; Q or quit at a visible prompt cancels the tool."""
+    raw = creds.get(field)
+    if isinstance(raw, (list, dict, bool, float)):
+        # Never str() a non-text value into a password or name; the value itself is not printed.
+        halt("E21", f"credentials.json: {field} is {type(raw).__name__}, not text",
+             'Write it as a quoted string, for example "' + field + '": "...".')
+    value = str(raw or "").strip()
     from_file = bool(value)
     while True:
         if value:
@@ -321,6 +373,11 @@ def prompt_until_valid(
                     continue
         else:
             value = input(f"{prompt}: ").strip()
+            # Q / quit cancels like the other pre-login prompts. Visible fields
+            # only: a hidden secret may really be "q", so it is never read as quit.
+            if value.lower() in ("q", "quit"):
+                print("      Cancelled.")
+                raise SystemExit(0)
         from_file = False
         if required and not value:
             print("      This field is required. Try again.", file=sys.stderr)
@@ -386,7 +443,11 @@ def load_credentials(path: str) -> Dict[str, Any]:
         wrong_type = []
         for key, value in data.items():
             # Keep objects/arrays (collectives[], mibs[]) — do not stringify them.
-            if isinstance(value, (list, dict)):
+            # A user name or secret written as a list or object is refused: it
+            # used to become its Python text and was sent as the password.
+            if isinstance(value, (list, dict)) and key in TEXT_ONLY_KEYS:
+                wrong_type.append(f"{key} is a {'list' if isinstance(value, list) else 'object'}")
+            elif isinstance(value, (list, dict)):
                 out[key] = value
             elif isinstance(value, (bool, float)):
                 # str(True) is "True"; it would be sent as a password or user name.
@@ -434,7 +495,7 @@ def prompt_yes(prompt: str, *, default_yes: bool = False) -> bool:
 
 def prompt_yes_answer(raw: str, *, default_yes: bool = False) -> bool:
     """prompt_yes's rule on an answer already read, for a prompt that checks another word (Q) first."""
-    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cf" for ch in raw):
+    if has_control_chars(raw):
         print("\n      Cancelled.", file=sys.stderr)
         raise KeyboardInterrupt
     return is_yes(raw, default_yes=default_yes)
@@ -457,7 +518,7 @@ def confirm_typed_yes(prompt: str) -> bool:
             return True
         if raw.lower() in CANCEL_ANSWERS:
             return False
-        if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cf" for ch in raw):
+        if has_control_chars(raw):
             return False
         # print(f"DEBUG confirm: re-ask, answer length={len(raw)}")
         print("      Type YES in capitals to go ahead, or N to cancel.", file=sys.stderr)

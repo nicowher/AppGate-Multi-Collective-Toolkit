@@ -70,7 +70,7 @@ from core.utils import (
     prompt_yes,
     resolve_with_timeout,
 )
-from core.checks import format_scoped_ip, normalize_allow_source
+from core.checks import allow_source_key, format_scoped_ip, normalize_allow_source
 from core.reports import begin_replaced_run, write_json_report
 
 
@@ -108,17 +108,13 @@ def _normalize_source(entry: Any) -> Dict[str, Any]:
 
 
 def _source_key(entry: Dict[str, Any]) -> Tuple[str, int, str]:
-    """Dedupe key: address, prefix length, nic (empty = Any). The same shape as the API mixin's key.
+    """Dedupe key: address, prefix length, nic (empty = Any), normalized exactly as the PUT does.
 
-    Why this is easy to misuse: it does not run the shared normalizer. A zone,
-    letter case, or unparsed address compares here and not on the PUT, so a
-    preview can call a row new that the PUT treats as already present, or the
-    reverse. Callers that need the PUT's key should use that normalizer.
-    Prefix 0 stays 0 (0.0.0.0/0 and ::/0 are valid rows); "netmask or -1"
-    used to turn it into -1, which only matched because both sides did it.
+    It used to compare the raw values, so the preview could call a row new
+    that the PUT then found already there (or the reverse). Prefix 0 stays 0
+    (0.0.0.0/0 and ::/0 are valid rows).
     """
-    raw = entry.get("netmask")
-    return (entry.get("address") or "", int(raw) if raw is not None and raw != "" else -1, entry.get("nic") or "")
+    return allow_source_key(entry)
 
 
 def _is_host_route(address: str, netmask: int) -> bool:
@@ -182,15 +178,24 @@ def _desired_slots(target: Target, col: dict) -> Dict[str, List[Dict[str, Any]]]
         return {}
     lower = {str(k).replace(" ", "").lower(): v for k, v in src.items()}
     by_slot: Dict[str, List[Dict[str, Any]]] = {}
+    # A misspelled slot, or a block or slot of the wrong JSON type, used to be
+    # skipped with no word and the rest of the plan applied, so the operator
+    # thought a slot was set that was never sent. Each now fails this box
+    # (ValueError, caught by _plan_one) and names the type, slot and reason.
     for fn in ("all", *target.functions):
         block = src.get(fn) or lower.get(str(fn).lower()) or {}
         if not isinstance(block, dict):
-            continue
+            raise ValueError(f"allowed_sources.{fn} is a JSON {type(block).__name__}, not an object of slots")
         for slot, rows in block.items():
             name = str(slot).strip().lower()
             if name not in ALLOW_SOURCES_SLOT_PARENT:
-                continue
-            # print(f"DEBUG allow: slot={name!r} rows={len(rows) if isinstance(rows, list) else 'bad'}")
+                raise ValueError(
+                    f"allowed_sources.{fn}.{str(slot)[:40]} is not a slot name "
+                    f"(use one of: {', '.join(sorted(ALLOW_SOURCES_SLOT_PARENT))})"
+                )
+            if not isinstance(rows, list):
+                raise ValueError(f"allowed_sources.{fn}.{name} is a JSON {type(rows).__name__}, not a list of rows")
+            # print(f"DEBUG allow: slot={name!r} rows={len(rows)}")
             _merge_entries(by_slot.setdefault(name, []), rows)
     return by_slot
 
@@ -206,6 +211,12 @@ def _slots_to_parents(
             continue
         _merge_entries(by_parent.setdefault(parent, []), rows)
     return by_parent
+
+
+def _fmt_key(key: tuple) -> str:
+    """One row key (address, prefix, nic) as the plan shows rows: 192.0.2.10/32 on eth0."""
+    address, prefix, nic = key
+    return f"{address}/{prefix}" + (f" on {nic}" if nic else "")
 
 
 def _fmt(entries: List[Dict[str, Any]]) -> str:
@@ -351,6 +362,7 @@ def _print_plan(
     mode: str,
     desired: Dict[str, List[Dict[str, Any]]],
     adds: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    current: Optional[Dict[str, set]] = None,
 ) -> None:
     """Dry-run: GUI slot names. DEBUG dumps the raw parent dict separately.
 
@@ -358,10 +370,33 @@ def _print_plan(
     gains. The slot then shows "+ rows" and how many planned rows are already
     there, or "already set"; before, every planned row read as "would add"
     even when the slot held it. Without adds the planned rows are shown.
+
+    current (Replace, when the box's slots were read): each slot's rows today,
+    by key. The slot then shows "- removed", "+ added" and "= kept"; before,
+    only the resulting rows were shown, so a removal (the change that can lock
+    people out) could only be found by comparing with the Current lines.
     """
     print(f"      {label}: would {mode}")
     width = max(len(_parent_label(p)) for p in desired) if desired else 3
+    pad = " " * (width + 2)
     for parent, rows in desired.items():
+        if current is not None and parent in current:
+            have = current[parent]
+            want = {_source_key(e) for e in rows}
+            removed = [k for k in sorted(have - want, key=str)]
+            added = [e for e in rows if _source_key(e) not in have]
+            kept = [e for e in rows if _source_key(e) in have]
+            name = f"{_parent_label(parent):<{width}}"
+            parts = []
+            if removed:
+                parts.append(caution("- " + ", ".join(_fmt_key(k) for k in removed), stream=sys.stdout))
+            if added:
+                parts.append("+ " + _fmt(added))
+            if kept:
+                parts.append("= " + _fmt(kept) + "  (kept)")
+            for n, part in enumerate(parts or ["no change"]):
+                print(f"            {name if n == 0 else pad[:-2]}  {part}")
+            continue
         if adds is None or parent not in adds:
             print(f"            {_parent_label(parent):<{width}}  {_fmt(rows)}")
             continue
@@ -613,6 +648,11 @@ def _confirm_wide_prefixes(plans: Dict[str, Dict[str, List[Dict[str, Any]]]]) ->
     return prompt_yes("      Apply them anyway? [y/N]: ")
 
 
+# Replace: each box's slot keys as the preview read them, so the final
+# "Replace plan (all changes)" can show removals too. Filled by _preview.
+_REPLACE_CURRENT: Dict[str, Dict[str, set]] = {}
+
+
 def _confirm_replace(
     selected: List[Target],
     plans: Dict[str, Dict[str, List[Dict[str, Any]]]],
@@ -622,7 +662,7 @@ def _confirm_replace(
     for target in selected:
         desired = plans.get(_plan_key(target))
         if desired:
-            _print_plan(target.label(), "replace", desired)
+            _print_plan(target.label(), "replace", desired, current=_REPLACE_CURRENT.get(_plan_key(target)))
     first = input("\n      Proceed with replace? [y/N]: ").strip().lower()
     if first not in YES_ANSWERS:
         print("      Cancelled.")
@@ -732,6 +772,7 @@ def _preview(
         adds = {}
     if fresh is None:
         fresh = {}
+    _REPLACE_CURRENT.clear()
     mode = "replace" if overwrite else "add"
     for target in selected:
         key = _plan_key(target)
@@ -766,16 +807,32 @@ def _preview(
                 for p in desired if p in slots
             }
             adds[key] = box_adds
-        if slots is not None and not overwrite:
+        if slots is not None:
             present = [p for p in desired if p in slots]
-            if present and all(
-                {_source_key(e) for e in desired[p]} <= slots[p]["keys"] for p in present
-            ):
+            if overwrite:
+                # Replace changes nothing when every slot it writes already holds
+                # exactly the planned rows (order aside, no extra or unreadable
+                # row). It used to go through y, typed YES and a PUT anyway.
+                same = present and all(
+                    {_source_key(e) for e in desired[p]} == slots[p]["keys"]
+                    and slots[p].get("rows", -1) == len(slots[p]["keys"])
+                    for p in present
+                )
+            else:
+                same = present and all(
+                    {_source_key(e) for e in desired[p]} <= slots[p]["keys"] for p in present
+                )
+            # print(f"DEBUG allow: {target.label()} already set={bool(same)} mode={mode}")
+            if same:
                 target.status = STATUS_UNCHANGED
                 print_result(target, "already set")
                 narrowing.pop(key, None)
                 continue
-        _print_plan(target.label(), mode, desired, box_adds)
+        box_current = None
+        if overwrite and slots is not None:
+            box_current = {p: set(slots[p]["keys"]) for p in desired if p in slots}
+            _REPLACE_CURRENT[key] = box_current
+        _print_plan(target.label(), mode, desired, box_adds, current=box_current)
         for parent in open_now:
             print(caution(f"            {_parent_label(parent)}: open to ANY address now -> after this, only the rows above",
                           stream=sys.stdout))
@@ -824,7 +881,11 @@ def _apply_live(
             )
             target.status = STATUS_OK
             done.append((target, client))
-            print_result(target, _counts_line(counts, adds.get(_plan_key(target)), overwrite=overwrite))
+            line = _counts_line(counts, adds.get(_plan_key(target)), overwrite=overwrite)
+            # Kept as the report's detail: the report is the run record, and it
+            # used to say nothing about which slots a run changed.
+            target.detail = line
+            print_result(target, line)
             if DEBUG:
                 print(
                     f"      DEBUG allow: {target.label()} counts={counts!r} desired={desired!r}",

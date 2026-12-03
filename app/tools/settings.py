@@ -31,6 +31,7 @@ EDITABLE = (
     ("ALLOW_SOURCES_LOCKOUT_SSH", bool, "abort replace if this host fails new SSH rules"),
     ("ALLOW_SOURCES_LOCKOUT_HTTPS", bool, "abort replace if this host fails Admin/SPA HTTPS rules"),
     ("WRITE_RUN_REPORT", bool, "write reports/*.json"),
+    ("REPORT_KEEP", int, "reports kept per type, oldest deleted (0 = keep all)"),
     ("SSH_TIMEOUT", int, "SSH command timeout (seconds)"),
     ("SSH_PRIME_TIMEOUT", int, "per-address host-key read and DNS wait (skip dead NICs)"),
     ("SSH_AUTH_TIMEOUT", int, "SSH connect/auth timeout (seconds)"),

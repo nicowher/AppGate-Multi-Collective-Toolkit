@@ -45,10 +45,10 @@ class CzPasswordSaveTests(unittest.TestCase):
             cols = [{"index": "1", "fqdn": "a.example", "ssh_password_new": "NEW"},
                     {"index": "2", "fqdn": "b.example", "ssh_password_new": "NEW"}]
             boxes = [_box(1, "a1", STATUS_FAILED), _box(2, "b1", STATUS_OK), _box(2, "b2", STATUS_OK)]
-            import tools.credentials.rules as rules
+            import core.credfile as credfile
 
             # The save backs up the old file; keep that out of the real backup folder.
-            with mock.patch.object(cz, "CREDENTIALS_PATH", path),                     mock.patch.object(rules, "BACKUP_FOLDER", os.path.join(folder, "backups")),                     mock.patch("sys.stderr", io.StringIO()):
+            with mock.patch.object(cz, "CREDENTIALS_PATH", path),                     mock.patch.object(credfile, "BACKUP_FOLDER", os.path.join(folder, "backups")),                     mock.patch("sys.stderr", io.StringIO()):
                 cz._save_passwords({}, cols, boxes, boxes)
             with open(path, encoding="utf-8") as fh:
                 saved = json.load(fh)

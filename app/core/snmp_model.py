@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import config
 from config import SNMP_AUTH_PROTOCOL, SNMP_NAME_RE, SNMP_PRIV_PROTOCOL
+from core.checks import has_control_chars, is_control_char
 
 # System group: the default walk target, and the subtree a view should include
 # for sysName / sysUpTime to stay readable.
@@ -64,6 +65,9 @@ PLACEHOLDERS = ("hostname", "name", "collective", "site")
 SYSTEM_VALUE_MAX = 255
 EXTRA_LINE_MAX = 512
 OID_MAX_ARCS = 128
+# An OID sub-identifier is an unsigned 32-bit number (RFC 2578), so larger
+# arcs are refused before they are written into snmpd.conf.
+OID_ARC_MAX = 4294967295
 
 # Extra-line directives that are never accepted: the toolkit writes these itself
 # (a second copy would fight it), and these run programs or read other files on
@@ -104,7 +108,7 @@ def _min_passphrase() -> int:
 
 def _has_control(text: str) -> bool:
     """A control character in any snmpd.conf value would become a second directive on the box."""
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text or "")
+    return has_control_chars(text)
 
 
 def canonical_auth(value: Any) -> str:
@@ -139,6 +143,10 @@ def normalize_oid(value: Any) -> str:
     arcs = text.split(".")
     if len(arcs) > OID_MAX_ARCS:
         raise ValueError(f"OID has more than {OID_MAX_ARCS} parts")
+    # Digits are checked before int(): a part of thousands of digits would be a
+    # slow conversion and a huge snmpd.conf line on boxes already changed.
+    if any(len(a.lstrip("0")) > len(str(OID_ARC_MAX)) or int(a) > OID_ARC_MAX for a in arcs):
+        raise ValueError(f"each OID part must be 0-{OID_ARC_MAX}")
     # Leading zeros are dropped so 1.03 and 1.3 are the same subtree.
     return ".".join(str(int(a)) for a in arcs)
 
@@ -245,7 +253,7 @@ def user_errors(raw: Any, *, lab: Optional[bool] = None) -> List[str]:
             continue
         if len(value) < _min_passphrase():
             errors.append(f"{label}: {key} passphrase is shorter than {_min_passphrase()} characters")
-        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        if any(ch.isspace() for ch in value) or has_control_chars(value):
             errors.append(f"{label}: {key} passphrase contains a space or a control character")
     if not lab and isinstance(raw.get("auth"), str) and raw.get("auth") and raw.get("auth") == raw.get("priv"):
         errors.append(f"{label}: auth and priv passphrases must differ (LAB_MODE off)")
@@ -361,7 +369,7 @@ def parse_system(value: Any) -> Dict[str, str]:
 
 def render_system(system: Dict[str, str], context: Dict[str, str]) -> List[str]:
     """snmpd.conf lines for the system values, placeholders filled for one box (control characters removed from the filled text)."""
-    safe = {p: "".join(ch for ch in str(context.get(p) or "") if not (ord(ch) < 32 or ord(ch) == 127)) for p in PLACEHOLDERS}
+    safe = {p: "".join(ch for ch in str(context.get(p) or "") if not is_control_char(ch)) for p in PLACEHOLDERS}
     lines = []
     for key in SYSTEM_KEYS:
         if key in system:

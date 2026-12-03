@@ -52,7 +52,7 @@ from core.utils import (
     run_tool,
 )
 from core.reports import write_json_report
-from ssh.client import run_ssh_batch, ssh_password_for
+from ssh.client import run_ssh_batch, ssh_password_for, sshbrute_hint
 from ssh.prime import iter_primed_targets
 from ssh.password import CzPassword
 
@@ -62,6 +62,9 @@ def _fail(target: Target, message: str) -> None:
     human = ssh_failure_reason(message)
     if human:
         pass
+    elif "verify" in low and "sshbrute" in low:
+        human = ("Password was probably set, but the check login was blocked: probably SSHBRUTE from this session's "
+                 "own connections. Wait a few minutes, then run menu 4 again.")
     elif "verify" in low:
         human = "Password may be set, but login with the new password failed. Wait and retry."
     else:
@@ -118,13 +121,18 @@ def _apply_live(confirmed: List[Target], collectives: list) -> None:
                 if ln.startswith("STEP_"):
                     print(f"        {ln}", file=sys.stderr)
         if not ok:
+            # The password change ran and then the check login timed out: right
+            # after this run's own connections that is usually SSHBRUTE, not a
+            # failed change, so say so instead of a bare "wait and retry".
+            hint = sshbrute_hint(target)
             print_error(
                 "E13",
                 f"{target.label()}: login verify FAILED",
                 "cz-config set may have applied; SSH with the new password failed.",
-                "Wait and retry menu 4, or SSH manually with ssh_password_new.",
+                (hint[0].upper() + hint[1:] + ". Menu 4 will then log in with the new password.") if hint
+                else "Wait and retry menu 4, or SSH manually with ssh_password_new.",
             )
-            raise RuntimeError("login verify FAILED")
+            raise RuntimeError("login verify FAILED" + (f"; {hint}" if hint else ""))
         target.status = STATUS_OK
         print_result(target, "password changed; login with it verified")
 
@@ -211,6 +219,13 @@ def _save_passwords(
         print(f"      Could not update credentials.json: {exc}", file=sys.stderr)
         return
     if not isinstance(data, dict):
+        # The boxes already took the new password, so a silent return left the
+        # old one in the file and the next run failed login with no warning.
+        print(
+            f"      Could not update credentials.json: the file is a JSON {type(data).__name__}, not an object. "
+            "The changed boxes now use the NEW password; record it by hand.",
+            file=sys.stderr,
+        )
         return
     done_ids = {t.appliance_id for t in applied}
     pool = list(inventory) if inventory else list(selected)
@@ -302,14 +317,14 @@ def _save_passwords(
                 file=sys.stderr,
             )
         return
-    # Same writer and backup as menu C: the file is made owner-only and checked
-    # before it replaces credentials.json, and the old copy goes to the backup
-    # folder. Copying the old mode kept a group- or world-readable file that way.
-    from tools.credentials.document import backup_file, write_document
-    from tools.credentials.rules import BACKUP_FOLDER
+    # The shared writer in core/credfile.py (menu C uses it too): the file is
+    # made owner-only and checked before it replaces credentials.json, and the
+    # old copy goes to the backup folder. Copying the old mode kept a group- or
+    # world-readable file that way.
+    from core.credfile import backup_file, write_document
 
     try:
-        backup_file(CREDENTIALS_PATH, BACKUP_FOLDER, CREDENTIALS_BACKUP_KEEP)
+        backup_file(CREDENTIALS_PATH, keep=CREDENTIALS_BACKUP_KEEP)
     except (OSError, RuntimeError) as exc:
         # The write below is atomic, so a missing backup does not risk the file;
         # recording the password the boxes now use matters more.

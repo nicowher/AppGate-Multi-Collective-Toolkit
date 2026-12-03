@@ -2,9 +2,9 @@
 import sys
 from typing import Any, Dict
 
-from config import NTP_SHA384_MIN_PEER
+from config import APPGATE_ADMIN_PORT, NTP_SHA384_MIN_PEER
 from core.color import bad, caution, good
-from core.utils import HaltError, clean_for_terminal, print_error
+from core.utils import HaltError, clean_for_terminal, peer_major, print_error
 from core.ntp_model import canonical_ntp_key_type
 from tools.credentials.rules import FIELD_KEYS
 
@@ -60,14 +60,13 @@ class LoginCheck:
             if "No CA file" in text or "not a CA" in text or "Could not verify permissions" in text:
                 print_error("E06", f"API test: {exc}", "Use 4) Controller CA file on this collective to install it.")
             else:
-                print_error("E02", f"API test: {exc}", "Check the API username and password, and port 8443 /admin.")
+                print_error("E02", f"API test: {exc}", f"Check the API username and password, and port {APPGATE_ADMIN_PORT} /admin.")
             return False
         print(f"      API login OK (peer API v{client.api_version}).")
         rights_ok = self._report_rights(client)
-        try:
-            peer = int(str(client.api_version or "0"))
-        except ValueError:
-            peer = 0
+        # The tools' one version rule: "24.1" is 24, so the SHA384 warning shows
+        # here whenever menu 5 would refuse the key (plain int() made it 0 and skipped it).
+        peer = peer_major(client.api_version)
         for row in eff["ntp_servers"]:
             if isinstance(row, dict) and canonical_ntp_key_type(row.get("keyType")) == "SHA384" and peer and peer < NTP_SHA384_MIN_PEER:
                 print(f"      WARNING: NTP server {clean_for_terminal(str(row.get('hostname')))} uses SHA384, "

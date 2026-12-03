@@ -9,10 +9,12 @@ that every code the toolkit uses is here and in the README table, and the revers
 """
 from typing import Dict, Tuple
 
+from config import APPGATE_ADMIN_PORT
+
 # code -> (title, default next step). Keep in step with the README "Error codes" table.
 CODES: Dict[str, Tuple[str, str]] = {
     "E01": ("No collectives", "Add collectives[].fqdn (and agip) to credentials.json, or enter them when prompted."),
-    "E02": ("Controller login failed", "Check API user/password, admin role, MFA exemption, and port 8443 /admin."),
+    "E02": ("Controller login failed", "Check API user/password, admin role, MFA exemption, and port " + str(APPGATE_ADMIN_PORT) + " /admin."),
     "E03": ("No appliances with SSH", "Activated boxes need a hostname or SSH IP; the API user needs Appliance View."),
     "E04": ("Nothing left after appliance exclude", "Press Enter to keep all, or skip fewer."),
     "E05": ("No Controller left, or a duplicate FQDN", "Press Enter to keep all, or use a different FQDN."),
@@ -37,6 +39,7 @@ CODES: Dict[str, Tuple[str, str]] = {
     "E24": ("Menu C could not open or save credentials.json", "Fix or move aside the file named in the message, or reopen menu C if it changed on disk."),
     "E25": ("No SNMP users", "Add SNMP users in menu C (Global defaults, or the collective's own list)."),
     "E26": ("Stopped by the operator before this box finished", "Check the box (menu 2 for SNMP, menu 5 again for NTP) before the next run."),
+    "E27": ("Could not read the box's current settings for the preview", "The change is not offered for that box. Run the menu again; for SNMP, Add does not need the current file."),
 }
 
 

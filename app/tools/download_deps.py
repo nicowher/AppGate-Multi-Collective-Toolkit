@@ -39,7 +39,7 @@ def main() -> None:
 
 
 def upgrade_main() -> None:
-    """Menu U: reinstall the pinned set into vendor/site. A newer release is not taken."""
+    """Menu U: install the pinned set into vendor/site.new; the next start swaps it in. A newer release is not taken."""
     # print("DEBUG deps: reinstall pinned vendor set")
     if DEBUG:
         print(f"      DEBUG deps: reinstall the pinned set {VENDOR_PACKAGES} into vendor/site", file=sys.stderr)
@@ -52,7 +52,8 @@ def upgrade_main() -> None:
             "Menu U needs network. On air-gap use menu D wheels instead.",
         )
         sys.exit(1)
-    print("Pinned vendor set reinstalled into vendor/site.", file=sys.stderr)
+    # Not "reinstalled": the new set is staged and replaces vendor/site at the next start.
+    print("Pinned vendor set installed into vendor/site.new. Restart the toolkit to switch to it.", file=sys.stderr)
 
 
 if __name__ == "__main__":

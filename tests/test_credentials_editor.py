@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "app"))
 import config  # noqa: E402
 from tools import credentials_editor as ce  # noqa: E402
 from tools.credentials import ask as ask_mod  # noqa: E402
-from tools.credentials import document as doc_mod  # noqa: E402
+from core import credfile as doc_mod  # noqa: E402  (backup helpers live in core.credfile)
 from tools.credentials import rules as rules_mod  # noqa: E402
 
 

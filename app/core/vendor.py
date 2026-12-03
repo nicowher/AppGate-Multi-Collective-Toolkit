@@ -5,9 +5,11 @@ imports this module first, so vendor/site is on sys.path before any tool imports
 paramiko, requests or pysnmp (an air-gapped box has no other copy).
 """
 import hashlib
+import importlib
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -26,6 +28,10 @@ VENDOR_WHEELS = os.path.join(VENDOR_DIR, "wheels")
 
 
 VENDOR_SITE = os.path.join(VENDOR_DIR, "site")
+# Menu U installs here; the next start swaps it in for vendor/site (see upgrade_vendor_packages).
+VENDOR_STAGING = VENDOR_SITE + ".new"
+# Written last into the staging folder, only after pip succeeded.
+_STAGING_DONE = ".menu-u-complete"
 
 
 VENDOR_REQUIREMENTS = os.path.join(VENDOR_DIR, "requirements.txt")
@@ -90,10 +96,18 @@ def _extract_wheel(wheel_path: str, dest: str) -> None:
         zf.extractall(root)
 
 
+def _dir_has_entries(path: str) -> bool:
+    """True when the folder holds anything. The scan is closed at once: an open
+    handle on Windows can block menu U from replacing the vendor folder."""
+    with os.scandir(path) as entries:
+        return any(entries)
+
+
 def ensure_vendor_site() -> None:
     """Put unpacked wheels on sys.path before imports. An empty site extracts a wheel only after its hash matches the pin."""
+    _swap_staged_site()
     if os.path.isdir(VENDOR_WHEELS) and (
-        not os.path.isdir(VENDOR_SITE) or not any(os.scandir(VENDOR_SITE))
+        not os.path.isdir(VENDOR_SITE) or not _dir_has_entries(VENDOR_SITE)
     ):
         os.makedirs(VENDOR_SITE, exist_ok=True)
         pins = _pinned_wheels()
@@ -119,8 +133,8 @@ def vendor_has_wheels() -> bool:
     )
 
 
-def _pip_pinned(extra: list, timeout: int) -> None:
-    """Install only the saved hashes, into vendor/site, not the system interpreter."""
+def _pip_pinned(extra: list, timeout: int, target: str = "") -> None:
+    """Install only the saved hashes, into vendor/site (or target), not the system interpreter."""
     subprocess.run(
         [
             sys.executable,
@@ -132,7 +146,7 @@ def _pip_pinned(extra: list, timeout: int) -> None:
             "-r",
             VENDOR_REQUIREMENTS,
             "--target",
-            VENDOR_SITE,
+            target or VENDOR_SITE,
             *extra,
         ],
         check=True,
@@ -195,11 +209,89 @@ def download_vendor_wheels() -> None:
     print(f"Unpacked wheels into {VENDOR_SITE}", file=sys.stderr)
 
 
-def upgrade_vendor_packages() -> None:
-    """Reinstall the pinned set into vendor/site. A newer PyPI release is refused."""
-    print("Reinstalling the pinned vendor set into vendor/site ...", file=sys.stderr)
-    os.makedirs(VENDOR_SITE, exist_ok=True)
-    _pip_pinned([], PIP_UPGRADE_TIMEOUT)
+def pin_mismatches() -> list:
+    """Pinned packages whose loaded version differs from vendor/requirements.txt, as "name loaded X, pinned Y".
+
+    vendor/site comes after Python's own packages on sys.path on purpose (a
+    git clone may use the interpreter's set), so a copy installed in Python
+    wins and the hash-pinned set is bypassed with no word. Start-up uses this
+    to say so. Empty when nothing is pinned, nothing differs, or a package is
+    not installed at all (a missing package has its own E15 path).
+    """
+    from importlib import metadata
+
+    pins = {}
+    try:
+        with open(VENDOR_REQUIREMENTS, encoding="utf-8") as fh:
+            for line in fh:
+                m = re.match(r"^\s*([A-Za-z0-9_.-]+)==([^\s\;]+)", line)
+                if m:
+                    pins[m.group(1)] = m.group(2)
+    except OSError:
+        return []
+    out = []
+    for name, pinned in sorted(pins.items()):
+        try:
+            loaded = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            continue
+        if loaded != pinned:
+            out.append(f"{name} loaded {loaded}, pinned {pinned}")
+    # print(f"DEBUG deps: pin mismatches={out}")
+    return out
+
+
+def upgrade_vendor_packages() -> str:
+    """Menu U: install the pinned set into a fresh vendor/site.new. Returns that folder.
+
+    Installing over vendor/site did nothing: pip --target skips every package
+    folder that already exists (it only warns), so menu U said "reinstalled"
+    and left a damaged or stale vendor/site as it was. Replacing it in place
+    cannot work either while the toolkit runs, because Windows keeps its loaded
+    .pyd files open. So the set goes into an empty staging folder, marked
+    complete only when pip succeeds, and ensure_vendor_site swaps it in at the
+    next start, before any vendored package is imported. A newer PyPI release
+    is still refused (hashes).
+    """
+    print("Installing the pinned vendor set into vendor/site.new ...", file=sys.stderr)
+    shutil.rmtree(VENDOR_STAGING, ignore_errors=True)
+    os.makedirs(VENDOR_STAGING, exist_ok=True)
+    try:
+        _pip_pinned([], PIP_UPGRADE_TIMEOUT, target=VENDOR_STAGING)
+    except BaseException:
+        shutil.rmtree(VENDOR_STAGING, ignore_errors=True)
+        raise
+    with open(os.path.join(VENDOR_STAGING, _STAGING_DONE), "w", encoding="utf-8") as fh:
+        fh.write("complete\n")
+    return VENDOR_STAGING
+
+
+def _swap_staged_site() -> None:
+    """At start-up: replace vendor/site with a complete vendor/site.new from menu U.
+
+    Runs before anything is imported from vendor/site, so no file in it is
+    open. An incomplete staging folder (pip failed or was stopped) is left
+    alone and never used. A failed swap keeps the current vendor/site.
+    """
+    if not os.path.isfile(os.path.join(VENDOR_STAGING, _STAGING_DONE)):
+        return
+    old = VENDOR_SITE + ".old"
+    try:
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.isdir(VENDOR_SITE):
+            os.replace(VENDOR_SITE, old)
+        os.replace(VENDOR_STAGING, VENDOR_SITE)
+        os.remove(os.path.join(VENDOR_SITE, _STAGING_DONE))
+        importlib.invalidate_caches()
+        print("      Using the vendor set installed by menu U.", file=sys.stderr)
+    except OSError as exc:
+        # print(f"DEBUG deps: swap failed {type(exc).__name__}")
+        if not os.path.isdir(VENDOR_SITE) and os.path.isdir(old):
+            os.replace(old, VENDOR_SITE)
+        print(f"      Could not switch to the vendor set from menu U ({exc}); keeping the current one.",
+              file=sys.stderr)
+        return
+    shutil.rmtree(old, ignore_errors=True)
 
 
 def ensure_package(package: str, import_name: str) -> None:
@@ -209,7 +301,7 @@ def ensure_package(package: str, import_name: str) -> None:
     if importlib.util.find_spec(import_name) is not None:
         return
     print(f"Missing required package: {package}", file=sys.stderr)
-    site_ok = os.path.isdir(VENDOR_SITE) and any(os.scandir(VENDOR_SITE))
+    site_ok = os.path.isdir(VENDOR_SITE) and _dir_has_entries(VENDOR_SITE)
     if site_ok:
         print_error(
             "E15",

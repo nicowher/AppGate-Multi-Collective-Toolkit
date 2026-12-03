@@ -38,7 +38,9 @@ class WalkStopTests(unittest.TestCase):
             v._set_walk_error(error)
             return False
 
+        # Example names do not resolve, and the walk now skips a name that does not; make it resolve.
         with mock.patch.object(v, "_cached_detect", lambda: ("pysnmp", None)), \
+                mock.patch.object(sv, "lookup_addresses", lambda name, timeout: ["192.0.2.9"]), \
                 mock.patch.object(v, "_validate_snmp_walk_pysnmp", fake_pysnmp), \
                 mock.patch.object(sv.time, "sleep", lambda *_: None), \
                 mock.patch("sys.stderr", io.StringIO()):

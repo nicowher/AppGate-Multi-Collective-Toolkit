@@ -10,7 +10,7 @@ host keys without a password (all boxes at once, addresses in order within a
 box), and keeps it in memory for the session. The host-key store itself
 (certs/known_hosts, lookups, saves) is ssh.hostkeys.
 """
-from core.utils import cnsa_strict, resolve_with_timeout
+from core.utils import cnsa_strict, lookup_addresses
 from core.batch import run_target_batch
 from core.checks import is_ip
 from core.vendor import ensure_package
@@ -25,6 +25,7 @@ import base64
 import hashlib
 import logging
 import threading
+import time
 import shlex
 from contextlib import contextmanager
 import socket
@@ -134,6 +135,8 @@ from config import (
     SSH_STRICT_HOST_KEY,
     SSH_PRIME_TIMEOUT,
     SSH_TIMEOUT,
+    SSHBRUTE_WARN_AT,
+    SSHBRUTE_WINDOW_SEC,
     YES_ANSWERS,
 )
 from .hostkeys import (
@@ -190,14 +193,12 @@ def _ssh_display_name(addrs: Sequence[str]) -> str:
 
 
 def _resolved_list(host: str) -> List[str]:
-    """DEBUG: the addresses a name resolves to, so a stale DNS record is visible (empty when it fails)."""
-    infos = resolve_with_timeout(host, SSH_PORT, SSH_PRIME_TIMEOUT, socktype=socket.SOCK_STREAM) or []
-    out: List[str] = []
-    for info in infos:
-        addr = str(info[4][0])
-        if addr not in out:
-            out.append(addr)
-    return out
+    """DEBUG: the addresses a name resolves to, so a stale DNS record is visible (empty when it fails).
+
+    Same lookup (and cache) as _resolved_addrs: it used to be a second copy
+    that asked DNS again.
+    """
+    return _resolved_addrs(host) or []
 
 
 # DEBUG: SSH connections per address this run (logins and host-key reads), because
@@ -206,11 +207,66 @@ _CONN_COUNTS: dict = {}
 _CONN_LOCK = threading.Lock()
 
 
+# Session-wide: when each SSH connection to an address was opened. Unlike the
+# per-run DEBUG counts above, this is not cleared between runs, because
+# SSHBRUTE on the box counts across runs too.
+_CONN_TIMES: dict = {}
+
+
 def _count_conn(addr: str, kind: str) -> None:
-    """Add one connection of kind ("login" or "key read") for addr."""
+    """Add one connection of kind ("login" or "key read") for addr, to the run's counts and the session's times."""
+    now = time.monotonic()
+    key = (addr or "?").lower()
     with _CONN_LOCK:
-        per = _CONN_COUNTS.setdefault((addr or "?").lower(), {})
+        per = _CONN_COUNTS.setdefault(key, {})
         per[kind] = per.get(kind, 0) + 1
+        times = [t for t in _CONN_TIMES.get(key, []) if now - t < 2 * SSHBRUTE_WINDOW_SEC]
+        times.append(now)
+        _CONN_TIMES[key] = times
+
+
+def _recent_times(addrs) -> list:
+    """Opening times, oldest first, of this session's connections to any of addrs within SSHBRUTE_WINDOW_SEC."""
+    now = time.monotonic()
+    with _CONN_LOCK:
+        found = [t for a in {str(x or "").lower() for x in addrs if x}
+                 for t in _CONN_TIMES.get(a, []) if now - t < SSHBRUTE_WINDOW_SEC]
+    return sorted(found)
+
+
+def _box_addresses(target) -> list:
+    """Every address the toolkit may have used for this box (its endpoints and the session pin)."""
+    addrs = list(target.ssh_endpoints()) if hasattr(target, "ssh_endpoints") else [str(target)]
+    pinned = target.session_ssh_host() if hasattr(target, "session_ssh_host") else ""
+    return addrs + ([pinned] if pinned else [])
+
+
+def recent_connections(target) -> int:
+    """This session's SSH connections to the box within SSHBRUTE_WINDOW_SEC."""
+    return len(_recent_times(_box_addresses(target)))
+
+
+def seconds_until_quiet(target) -> float:
+    """Seconds until the box is under SSHBRUTE_WARN_AT recent connections again (0 when it already is)."""
+    times = _recent_times(_box_addresses(target))
+    if len(times) < SSHBRUTE_WARN_AT:
+        return 0.0
+    oldest_that_matters = times[len(times) - SSHBRUTE_WARN_AT]
+    return max(0.0, SSHBRUTE_WINDOW_SEC - (time.monotonic() - oldest_that_matters))
+
+
+def sshbrute_hint(target) -> str:
+    """A plain hint when this session's own connections probably tripped SSHBRUTE on the box, else "".
+
+    Every address timing out used to say "check SSHBRUTE or a firewall from the
+    appliance console", although the box had just accepted logins from this
+    session; the cause was the toolkit itself.
+    """
+    n = recent_connections(target)
+    if not n:
+        return ""
+    return (f"probably SSHBRUTE from this session's own SSH connections ({n} in the last "
+            f"{int(SSHBRUTE_WINDOW_SEC)} s); wait about {int(SSHBRUTE_WINDOW_SEC)} s, then retry")
 
 
 def _debug_conn_report() -> None:
@@ -303,18 +359,8 @@ def _resolved_addrs(host: str) -> Optional[List[str]]:
         return None
     if _addr_is_ip(name):
         return [name.split("%", 1)[0].lower()]
-    answer = resolve_with_timeout(name, SSH_PORT, SSH_PRIME_TIMEOUT, socktype=socket.SOCK_STREAM)
-    if answer is None:
-        return None
-    out: List[str] = []
-    for info in answer:
-        try:
-            ip = str(info[4][0]).split("%", 1)[0].lower()
-        except (IndexError, TypeError):
-            continue
-        if ip not in out:
-            out.append(ip)
-    return out
+    # Shared, cached lookup (core.utils): the probe, the walk and the SNMP walk reuse one answer.
+    return lookup_addresses(name, SSH_PRIME_TIMEOUT)
 
 
 _ssh_progress_active = False
@@ -433,6 +479,28 @@ def _pool_put(key, client) -> bool:
         except Exception:  # noqa: BLE001
             pass
     return True
+
+
+class SshCommandError(RuntimeError):
+    """A command on the box failed (exit other than 0 or 1) when the caller asked for checking. Not an OSError on purpose."""
+
+
+class SshCommandTimeout(SshCommandError):
+    """A command on the box did not finish within its wait. Its output is not data, so nothing may treat it as success."""
+
+
+def _command_label(command: str) -> str:
+    """The first words of a command for an error line: without "sudo -S", capped, never stdin (where the password goes)."""
+    text = " ".join(str(command or "").split())
+    for prefix in ("sudo -S ", "sudo -n "):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    return text[:60] + ("..." if len(text) > 60 else "")
+
+
+def _strip_sudo_prompt(text: str) -> str:
+    """stderr without sudo's "[sudo] password for ..." prompt line, which says nothing about the failure."""
+    return " ".join(ln.strip() for ln in (text or "").splitlines() if ln.strip() and not ln.startswith("[sudo]"))
 
 
 class SSHSession:
@@ -927,7 +995,17 @@ class SSHSession:
         check: bool = True,
         timeout: Optional[int] = None,
     ) -> str:
-        """Exit 1 is not a failure: some appliance helpers use it for a skipped step. Timeout is a sentinel so an empty read is not success."""
+        """Run one command and return its output. Exit 1 is not a failure: some appliance helpers use it for a skipped step.
+
+        A command that does not finish within the wait raises
+        SshCommandTimeout, and with check=True an exit other than 0 or 1
+        raises SshCommandError. Before, a timeout came back as the text
+        "timeout", which every caller had to recognise: one that did not
+        (a cz-customization restart, the menu C test login) reported success,
+        and a failed exit was only printed. Neither is an OSError, so the
+        session is not mistaken for one that dropped, and the address walk
+        does not run the step again on another address.
+        """
         wait = SSH_TIMEOUT if timeout is None else timeout
         stdin, stdout, stderr = client.exec_command(command, timeout=wait)
         stdout.channel.settimeout(wait)
@@ -940,15 +1018,17 @@ class SSHSession:
             err_output = stderr.read().decode("utf-8", errors="replace")
             exit_status = _exit_status(stdout, wait)
         except (socket.timeout, TimeoutError, OSError) as exc:
-            print(f"      SSH command timed out or failed ({type(exc).__name__}): {exc}", file=sys.stderr)
-            return "timeout"
+            # print(f"DEBUG ssh: command stalled ({type(exc).__name__}) after {wait} s")
+            raise SshCommandTimeout(
+                f"SSH command did not finish within {wait} s ({_command_label(command)})"
+            ) from exc
         finally:
             _close_channel(stdout)
         if check and exit_status not in (0, 1):
-            print(
-                f"      SSH command failed (exit {exit_status}): "
-                f"{err_output.strip()[:SSH_LOG_PREVIEW]}",
-                file=sys.stderr,
+            # Only the command's first words and its stderr; the password goes on stdin, never here.
+            raise SshCommandError(
+                f"SSH command failed with exit {exit_status} ({_command_label(command)}): "
+                f"{_strip_sudo_prompt(err_output)[:SSH_LOG_PREVIEW]}"
             )
         # if DEBUG:
         #     print(f"DEBUG ssh: cmd={command!r} rc={exit_status} out={output[:80]!r}", file=sys.stderr)

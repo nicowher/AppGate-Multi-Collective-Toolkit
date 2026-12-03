@@ -180,6 +180,9 @@ def _write_converted_pem(source: str, pem: str) -> str:
     _reject_loose(folder, directory=True)
     name = os.path.basename(source) + ".pem"
     dest = os.path.join(folder, name)
+    # Registered for the exit cleanup before anything can raise: a failed
+    # permission check below used to leave the converted file in certs/.converted.
+    _converted_pems.append(dest)
     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, pem.encode("ascii"))
@@ -188,7 +191,6 @@ def _write_converted_pem(source: str, pem: str) -> str:
     if os.name == "posix":
         os.chmod(dest, 0o600)
     _reject_loose(dest)
-    _converted_pems.append(dest)
     return dest
 
 
