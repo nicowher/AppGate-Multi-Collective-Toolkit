@@ -219,19 +219,10 @@ def _pick_paths(body: Dict[str, Any], paths: tuple) -> Dict[str, Any]:
     return out
 
 
-# snmpd.conf directives whose arguments are secrets (v1/v2c communities and
-# the community-to-user mappings); only the directive word is kept.
-_SNMP_SECRET_DIRECTIVES = ("rocommunity", "rocommunity6", "rwcommunity", "rwcommunity6",
-                           "com2sec", "com2sec6", "com2secunix", "authcommunity")
-
-
 def _snmpd_backup_line(line: str) -> str:
-    """One snmpd.conf line safe for disk: createUser keys and community strings hidden, the rest as is."""
+    """One snmpd.conf line safe for disk: createUser keys and community strings hidden (core.snmp_model.redact_line)."""
     from core.snmp_model import redact_line  # core.snmp_model does not import this module; kept local anyway
 
-    words = line.strip().split()
-    if words and words[0].lower() in _SNMP_SECRET_DIRECTIVES:
-        return f"{words[0]} (community hidden)"
     return redact_line(line)
 
 

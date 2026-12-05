@@ -512,8 +512,8 @@ def prompt_exclusions(
     as N.hostname.
 
     skipped_count: boxes set aside for their health (listed as S1, S2, ...).
-    With any, an answer made only of S tokens (S1, +S1, S1,S3) runs just those
-    boxes, and a selection that leaves no healthy box asks whether to run only
+    With any, S tokens (S1, +S1) name skipped boxes, alone (S1,S3 runs just
+    those) or beside rows (+1,+S1), and a selection that leaves no healthy box asks whether to run only
     skipped boxes. Before, a box skipped for health could be run only together
     with a healthy one, so repairing the one box a change had just broken also
     touched another box. The S tokens go back to the caller in skipped_pick["raw"].
@@ -589,12 +589,22 @@ def prompt_exclusions(
             # really named "q" is still chosen as "-1.q" or "+1.q".
             print("      Cancelled.")
             raise SystemExit(0)
-        if skipped_count and re.fullmatch(r"\+?s\d+(\s*,\s*\+?s\d+)*", raw, re.IGNORECASE):
-            # Only skipped boxes: no healthy row is run; the caller confirms each S box.
-            # print(f"DEBUG select: only skipped boxes {raw!r}")
-            if skipped_pick is not None:
-                skipped_pick["raw"] = raw.replace("+", "")
-            return []
+        # S tokens (S1, +S1) pick skipped boxes and may sit beside rows (+1,+S1).
+        # They go to the caller, which confirms each S box; the rest is a normal
+        # row selection. Before, a mixed answer said "No appliance matches: +S1".
+        s_raw = ""
+        if skipped_count:
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            s_parts = [p for p in parts if re.fullmatch(r"\+?s\d+", p, re.IGNORECASE)]
+            if s_parts:
+                s_raw = ",".join(p.lstrip("+") for p in s_parts)
+                raw = ",".join(p for p in parts if p not in s_parts)
+                # print(f"DEBUG select: skipped boxes {s_raw!r}, rows {raw!r}")
+                if not raw:
+                    # Only skipped boxes: no healthy row is run.
+                    if skipped_pick is not None:
+                        skipped_pick["raw"] = s_raw
+                    return []
         try:
             kept_idx, unmatched, only = select_rows(raw, row_keys)
         except ValueError as exc:
@@ -617,12 +627,19 @@ def prompt_exclusions(
                 )
             print("      Nothing was selected. Enter the list again.", file=sys.stderr)
             continue
+        if not kept_idx and s_raw:
+            # Every healthy row skipped, skipped boxes named: run just those.
+            if skipped_pick is not None:
+                skipped_pick["raw"] = s_raw
+            return []
         if not kept_idx:
             if skipped_count and prompt_yes("      That leaves no healthy appliance. Run only skipped boxes (S1 ...)? [y/N]: "):
                 return []
             print("      That leaves no appliance to run. Enter the list again.", file=sys.stderr)
             continue
         break
+    if s_raw and skipped_pick is not None:
+        skipped_pick["raw"] = s_raw
     # print(f"DEBUG select: kept={len(kept_idx)} of {len(targets)} only={only}")
     for i, t in enumerate(targets):
         if only and i in kept_idx:

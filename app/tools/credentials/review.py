@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from core.color import bad, caution, good
 from core.utils import clean_for_terminal
 from core.ntp_model import canonical_ntp_key_type
+from core.snmp_model import redact_line
 from core.overrides import split_global
 from tools.credentials.rules import SECRET_KEYS
 
@@ -224,8 +225,9 @@ def _snmp_extra_changes(before: Any, after: Any) -> List[str]:
     """Extra snmpd.conf lines added or removed."""
     a = [str(x) for x in before] if isinstance(before, list) else []
     b = [str(x) for x in after] if isinstance(after, list) else []
-    return ([f"added {clean_for_terminal(x)[:80]}" for x in b if x not in a]
-            + [f"removed {clean_for_terminal(x)[:80]}" for x in a if x not in b])
+    # Compared in full, shown with community strings hidden (redact_line).
+    return ([f"added {clean_for_terminal(redact_line(x))[:80]}" for x in b if x not in a]
+            + [f"removed {clean_for_terminal(redact_line(x))[:80]}" for x in a if x not in b])
 
 
 _SECTIONED = ("collectives", "ntp_servers", "allowed_sources", "snmp_users", "snmp_system", "snmp_extra_lines")

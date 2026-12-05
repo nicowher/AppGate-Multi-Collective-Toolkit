@@ -202,7 +202,7 @@ def _find_ssh_address(target, probe: Optional[dict] = None) -> bool:
     print(f"      {target.label()}: {target.code} {target.error}", file=sys.stderr)
     if missed and all("timed out" in m for m in missed):
         hint = sshbrute_hint(target)
-        # Right after this session's own connections the cause is almost
+        # Right after this computer's own connections the cause is almost
         # always SSHBRUTE; only otherwise is the firewall or console the lead.
         print(
             f"      {target.label()}: every address timed out; "

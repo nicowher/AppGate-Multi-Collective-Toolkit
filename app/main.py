@@ -22,7 +22,7 @@ if os.path.isdir(_VENDOR_SITE):
 # Pack script drops this file into the GitHub zip only (gitignored). Hides D/U.
 IS_RELEASE = os.path.isfile(os.path.join(_APP_DIR, "vendor", "RELEASE"))
 
-from config import ACAS_MODES, CTRL_C_REPEAT_SEC, DEBUG, MENU_CHOICE_ALIASES, NO_ANSWERS
+from config import ACAS_MODES, CTRL_C_REPEAT_SEC, DEBUG, MENU_CHOICE_ALIASES
 from core.utils import HaltError, OperatorStop, prompt_yes
 # Loaded here so its input() (which drops typed-ahead keys) covers the main menu
 # and the Ctrl+C question too, not only prompts after a tool has been opened.
@@ -507,12 +507,13 @@ def _offer_setup(choice: str) -> str:
     if os.path.isfile(path):
         return choice
     try:
-        answer = input(f"      No {CREDENTIALS_FILENAME} yet. Set one up now in menu C? [Y/n]: ").strip().lower()
+        # prompt_yes asks again on a typo; before, any answer but n/no opened menu C.
+        setup = prompt_yes(f"      No {CREDENTIALS_FILENAME} yet. Set one up now in menu C? [Y/n]: ", default_yes=True)
     except KeyboardInterrupt:
         print()
         return choice
-    # print(f"DEBUG cli: offer setup answer={answer!r}")
-    return choice if answer in NO_ANSWERS else "c"
+    # print(f"DEBUG cli: offer setup answer={setup!r}")
+    return "c" if setup else choice
 
 
 def _startup_setup() -> bool:

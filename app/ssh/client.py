@@ -271,7 +271,7 @@ def _count_conn(addr: str, kind: str) -> None:
 
 
 def _recent_times(addrs) -> list:
-    """Opening times, oldest first, of this session's connections to any of addrs within SSHBRUTE_WINDOW_SEC."""
+    """Opening times, oldest first, of this computer's connections to any of addrs within SSHBRUTE_WINDOW_SEC (earlier sessions included, from the saved file)."""
     now = time.time()
     with _CONN_LOCK:
         found = [t for a in {str(x or "").lower() for x in addrs if x}
@@ -301,7 +301,7 @@ def seconds_until_quiet(target) -> float:
 
 
 def sshbrute_hint(target) -> str:
-    """A plain hint when this session's own connections probably tripped SSHBRUTE on the box, else "".
+    """A plain hint when this computer's own connections (earlier sessions included) probably tripped SSHBRUTE on the box, else "".
 
     Every address timing out used to say "check SSHBRUTE or a firewall from the
     appliance console", although the box had just accepted logins from this

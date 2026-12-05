@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import config  # read at call time so LAB_MODE / CNSA_STRICT are current
 from core.color import bad, caution, dim
 from core.overrides import GLOBAL_ROW_TEXT, is_marker, split_global
+from core.snmp_model import redact_line
 from core.utils import clean_for_terminal, prompt_yes
 from tools.credentials.ask import _ask, _cancellable, _pick, ask_secret, ask_value
 from tools.credentials.rules import _lab, field_error, field_hint
@@ -271,7 +272,8 @@ class SnmpPages:
             if not own:
                 print("      (none)")
             for n, line in enumerate(own, 1):
-                print(f"  {n:>2}) {GLOBAL_ROW_TEXT if is_marker(line) else clean_for_terminal(str(line))[:90]}")
+                # Community strings hidden, as in the backup (the edit form still shows the value).
+                print(f"  {n:>2}) {GLOBAL_ROW_TEXT if is_marker(line) else clean_for_terminal(redact_line(str(line)))[:90]}")
             print("   A) Add   E) Edit   D) Delete   " + ("G) Global on/off   " if collective else "") + "B) Back")
             print(self.NAV_LINE)
             keys = ["a", "e", "d", "b", "v", "s", "q"] + (list(self.GLOBAL_KEYS) if collective else [])

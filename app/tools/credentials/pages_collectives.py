@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.color import dim
 from core.fileperm import FilePermError
+from core.snmp_model import redact_line
 from core.overrides import has_global_slot, split_global
 from core.utils import clean_for_terminal, confirm_typed_word, print_error
 from tools.credentials.ask import _ask, _pick
@@ -253,7 +254,8 @@ class CollectivePages:
         extra, where = self._merged_list(col, "snmp_extra_lines")
         print(f"   {'SNMP extra lines':<30} {len(extra)} line(s)  {dim(where)}")
         for line, tag in extra:
-            print(f"      {clean_for_terminal(str(line))[:90]}  {dim(tag)}")
+            # Community strings and createUser keys hidden (redact_line), as in the backup.
+            print(f"      {clean_for_terminal(redact_line(str(line)))[:90]}  {dim(tag)}")
         _ask("      Enter to go back: ")
 
     @staticmethod

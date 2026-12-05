@@ -1770,6 +1770,49 @@ class EleventhBatchTests(unittest.TestCase):
         self.assertNotIn("Invalid choice", out.getvalue())
         self.assertGreaterEqual(len(drained), 3)  # before the menu and before each prompt
 
+    def test_s_tokens_mix_with_rows(self) -> None:
+        from core import inventory
+        from core.inventory import Target
+
+        rows = [Target(appliance_id="a1", hostname="a1"), Target(appliance_id="a2", hostname="a2")]
+        for answer, kept, pick in (("+1,+S1", ["a1"], "S1"), ("-1,S2", ["a2"], "S2"),
+                                   ("-1-2,+S1", [], "S1"), ("+S1,s2", [], "S1,s2")):
+            got = {}
+            with mock.patch("builtins.input", lambda p="", a=answer: a), mock.patch("sys.stdout", io.StringIO()), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                picked = inventory.prompt_exclusions(rows, skipped_count=2, skipped_pick=got)
+            self.assertEqual([t.appliance_id for t in picked], kept, answer)
+            self.assertEqual(got.get("raw"), pick, answer)
+
+    def test_redact_line_hides_communities(self) -> None:
+        from core.snmp_model import redact_line
+
+        self.assertEqual(redact_line("rocommunity s3cret 192.0.2.0/24"), "rocommunity (community hidden)")
+        self.assertEqual(redact_line("  com2sec net default pub"), "com2sec (community hidden)")
+        self.assertEqual(redact_line("createUser SW SHA-512 -l 0xaa"), "createUser SW (keys hidden)")
+        self.assertEqual(redact_line("sysLocation lab"), "sysLocation lab")
+
+    def test_typed_yes_shares_the_word_loop(self) -> None:
+        from core import utils
+
+        out = io.StringIO()
+        with mock.patch("builtins.input", lambda p="": "n"), mock.patch("sys.stdout", out):
+            self.assertFalse(utils.confirm_typed_yes("? "))
+        self.assertEqual(out.getvalue(), "")  # callers print their own cancel line
+        with mock.patch("builtins.input", lambda p="": "q"), mock.patch("sys.stdout", out):
+            self.assertFalse(utils.confirm_typed_word("? ", "delete"))
+        self.assertIn("Not done.", out.getvalue())
+
+    def test_remaining_prompts_reask(self) -> None:
+        from core import prompts
+
+        answers = iter(["x", "2"])
+        err = io.StringIO()
+        with mock.patch("builtins.input", lambda p="": next(answers)), mock.patch("sys.stderr", err), \
+                mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(prompts._prompt_cred_scope(2), "per")
+        self.assertIn("Choose 1, 2, 3 or Q.", err.getvalue())
+
     def test_sshbrute_defaults_match_box_rule(self) -> None:
         import config as cfg
 

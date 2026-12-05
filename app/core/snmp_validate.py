@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
-from core.utils import clean_for_terminal, is_yes, lookup_addresses, print_error
+from core.utils import clean_for_terminal, lookup_addresses, print_error, prompt_yes
 from core.checks import is_ip
 from core.vendor import install_from_vendor
 from config import (
@@ -453,10 +453,8 @@ class SNMPValidator:
         native_ok = False
         try:
             if system in ("Linux", "Darwin"):
-                answer = input(
-                    "      Install Net-SNMP via the system package manager? [Y/n]: "
-                ).strip().lower()
-                if is_yes(answer, default_yes=True):
+                # prompt_yes asks again on a typo instead of reading it as No.
+                if prompt_yes("      Install Net-SNMP via the system package manager? [Y/n]: ", default_yes=True):
                     print("      Attempting to install Net-SNMP...", file=sys.stderr)
                     if system == "Linux":
                         native_ok = self._install_snmpwalk_linux()

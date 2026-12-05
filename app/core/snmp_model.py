@@ -528,11 +528,24 @@ def view_lines(user: SnmpUser, oids: Sequence[str]) -> List[str]:
     return [f"view {user.view} included .{oid}" for oid in oids]
 
 
+# snmpd.conf directives whose arguments are secrets (v1/v2c communities and the
+# community-to-user mappings); only the directive word is shown.
+SNMP_SECRET_DIRECTIVES = frozenset({"rocommunity", "rocommunity6", "rwcommunity", "rwcommunity6",
+                                    "com2sec", "com2sec6", "com2secunix", "authcommunity"})
+
+
 def redact_line(line: str) -> str:
-    """A line safe to print: a createUser line loses its keys (they are localized keys, still secrets)."""
+    """A line safe to print or keep on disk: createUser keys and community strings hidden, the rest as is.
+
+    The one rule for every place that shows an snmpd.conf line (menu C, the
+    Replace preview, the Replace backup). Menu C used to print community lines
+    whole while the backup already hid them.
+    """
     directive, words = _directive(line)
     if directive == "createuser":
         return f"createUser {words[1] if len(words) > 1 else '?'} (keys hidden)"
+    if directive in SNMP_SECRET_DIRECTIVES:
+        return f"{line.strip().split()[0]} (community hidden)"
     return line.strip()
 
 

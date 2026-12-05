@@ -30,6 +30,7 @@ from core.ntp_model import NTP_KEY_NO_MAX, ntp_key_error, ntp_key_no_ok, parse_n
 from core.utils import (
     REPO_ROOT,
     halt,
+    prompt_choice,
     prompt_until_valid,
     prompt_yes,
     prompt_yes_answer,
@@ -522,11 +523,10 @@ def _prompt_cred_scope(count: int) -> str:
     print("  1) Global (same for every collective)")
     print("  2) Per collective")
     print("  3) Global, then override selected collectives")
-    choice = ""
-    while choice not in ("1", "2", "3"):
-        choice = input("Select 1, 2, 3, or Q: ").strip().lower()
-        if choice in ("q", "quit"):
-            _cancel_before_login()
+    # Shared choice prompt: a typo says "Choose 1, 2, 3 or Q." instead of a silent re-ask.
+    choice = prompt_choice("Select 1, 2, 3, or Q: ", ("1", "2", "3", "q"))
+    if choice == "q":
+        _cancel_before_login()
     return {"1": "global", "2": "per", "3": "override"}[choice]
 
 

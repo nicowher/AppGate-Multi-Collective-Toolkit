@@ -528,36 +528,35 @@ def confirm_typed_yes(prompt: str) -> bool:
     Any other answer (lowercase yes, a typo) asks again and says why. Before,
     it cancelled the whole run, so one typo threw away the login, selection
     and preview. Still fails closed: nothing but YES applies. A control
-    character cancels, as at prompt_yes; Ctrl+C is left to the caller.
+    character cancels, as at prompt_yes; Ctrl+C is left to the caller. The
+    callers print their own cancel line, so none is printed here.
     """
-    while True:
-        raw = input(prompt).strip()
-        if raw == "YES":
-            return True
-        if raw.lower() in CANCEL_ANSWERS:
-            return False
-        if has_control_chars(raw):
-            return False
-        # print(f"DEBUG confirm: re-ask, answer length={len(raw)}")
-        print("      Type YES in capitals to go ahead, or N to cancel.", file=sys.stderr)
+    return confirm_typed_word(prompt, "YES", cancel_note="")
 
 
-def confirm_typed_word(prompt: str, word: str) -> bool:
+def confirm_typed_word(prompt: str, word: str, *, cancel_note: str = "Not done.") -> bool:
     """True only when the operator types word exactly; Q, N or Enter cancels; anything else asks again.
 
-    Menu C's "Type delete" used to give up on the first typo ("Not deleted")
-    and go back to the page, unlike every y/N question, which asks again. A
-    control character cancels, as at prompt_yes.
+    The one loop behind every typed-word confirm (YES in menus 1, 5, 6 and S,
+    delete in menu C), so a new cancel word or control-character rule applies
+    to all of them. Menu C's "Type delete" used to give up on the first typo;
+    two copies of this loop had drifted apart in wording and cancel output.
+    A control character cancels, as at prompt_yes.
     """
+    if word.isupper():
+        reask = f"      Type {word} in capitals to go ahead, or N to cancel."
+    else:
+        reask = f"      That was not '{word}'. Type {word} to go ahead, or Q to cancel."
     while True:
         raw = input(prompt).strip()
         if raw == word:
             return True
         if raw.lower() in CANCEL_ANSWERS or has_control_chars(raw):
-            print("      Not done.")
+            if cancel_note:
+                print(f"      {cancel_note}")
             return False
         # print(f"DEBUG confirm word: re-ask, answer length={len(raw)}")
-        print(f"      That was not '{word}'. Type {word} to go ahead, or Q to cancel.", file=sys.stderr)
+        print(reask, file=sys.stderr)
 
 
 def prompt_choice(prompt: str, choices: Sequence[str]) -> str:
