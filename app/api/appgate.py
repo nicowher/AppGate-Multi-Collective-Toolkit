@@ -1,7 +1,8 @@
 """AppGate admin API: login, list appliances, snmpd.conf PUT.
 
-Inventory *shape* (Target, health, exclude) lives in ``core/inventory.py``.
-This file only talks HTTP.
+Inventory *shape* (Target, health, exclude) lives in ``core/inventory.py``; the
+appliance-list calls are the ``api/inventory.py`` mixin, and the TLS session is
+``api/tls.py``. This file only talks HTTP.
 
 One AppGateClient per collective (own bearer token) so a token from site A
 is never sent to site B (403 / wrong collective).
@@ -13,7 +14,7 @@ is never sent to site B (403 / wrong collective).
    2  list_targets() — Controller inventory is source of truth; status endpoint
       is 6.3+ /appliances/status (not removed /stats/appliances).
    3  ensure_engine_id_type3() — type-3 MAC engine IDs are stable for ESXi USM.
-   6  delete_snmp_user / update_snmp_config — full appliance PUT because
+   6  push_snmp_config (every user, view, system and extra line) — full appliance PUT because
       cz-configd owns /etc/snmp/snmpd.conf; SSH edits get overwritten.
 
 Why no exactEngineID: cz-configd has truncated type-3 IDs and broken localization.
@@ -23,7 +24,8 @@ top-level keys are preserved on PUT (DEBUG lists them). Portal PUT may 422
 if the API user lacks Client Profile View (`portal.profiles[]`). Any other
 field diff refuses the PUT and dumps GET/PUT when DEBUG.
 """
-from core.utils import cnsa_strict, ensure_package
+from core.utils import cnsa_strict
+from core.vendor import ensure_package
 
 try:
     import requests
@@ -33,12 +35,12 @@ except ImportError:
 
 from config import (
     API_TIMEOUT,
-    APPLIANCE_SKIP_STATUS,
     APPGATE_ADMIN_PORT,
     APPGATE_ADMIN_PREFIX,
     APPGATE_API_VERSION,
     API_AUTH_FAIL_CODES,
     API_ERROR_BODY_PREVIEW,
+    APPLIANCE_GET_REUSE_SEC,
     APPLIANCE_PUT_REUSE_SEC,
     DEBUG_BODY_PREVIEW,
     APPGATE_PROVIDER,
@@ -47,13 +49,13 @@ from config import (
     APPLIANCE_LIST_MAX,
     APPLIANCE_LIST_PAGE,
     STATUS_RIGHT_MIN_PEER,
-    APPLIANCE_STATUS_PATH,
     insecure_api_enabled,
 )
 import copy
 import ipaddress
 import atexit
 import json
+import os
 import re
 import socket
 import ssl
@@ -61,24 +63,19 @@ import time
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.ca_pin import CaPinError, require_ca_file
-from core.inventory import (
-    Target,
-    appliance_admin_ip,
-    appliance_functions,
-    appliance_health,
-    appliance_hosts,
-    appliance_ssh_host,
-    is_selectable,
-    status_self_ips,
-)
-from core.utils import clean_for_terminal, is_ip, peer_major, print_error, redact_preview
+from core.ca_pin import CaPinError, ca_candidates, require_ca_file
+from core.utils import peer_major, print_error
+from core.reports import redact_preview
+from core.docpath import doc_path_get, doc_path_keys, doc_path_set, is_missing
 
 
 from .allow_sources import AllowSourcesMixin
+from .common import _range_total, _strip_controls, _strip_display
 from .errors import AppliancePutError
+from .inventory import InventoryMixin
 from .ntp import NtpMixin
 from .snmp import SnmpMixin
+from .tls import _cnsa_context_for, _cnsa_tls_refused, _disable_tls_verify, _http
 
 def _privilege_name(value: Any) -> str:
     """A privilege type or target name for comparing: no spaces, underscores or case.
@@ -89,168 +86,10 @@ def _privilege_name(value: Any) -> str:
     return str(value or "").replace(" ", "").replace("_", "").lower()
 
 
-def _strip_controls(text: str) -> str:
-    """A Controller error must not rewrite the operator terminal. Multi-line text keeps its line breaks."""
-    return clean_for_terminal(text, keep_newlines=True)
-
-
 # Peer version per Controller address, for this process only (see _use_controller_api_version).
 _PEER_VERSION_SEEN: Dict[str, str] = {}
-# Controllers (agip, lowercased) whose no-range status retry returned no live
-# status this session; the retry is skipped for them on later menu runs.
-_STATUS_RETRY_USELESS: set = set()
 # Identity-provider names per Controller address, for this process only.
 _PROVIDERS_SEEN: Dict[str, list] = {}
-
-_CNSA_TLS_CIPHERS = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
-_cnsa_session = None
-
-
-_cnsa_contexts: Dict[Any, ssl.SSLContext] = {}
-
-
-def _cnsa_context_for(verify: Any) -> ssl.SSLContext:
-    """One CNSA context per CA file, so each Controller trusts only its own CA.
-
-    urllib3 loads the verify file into the context it is given. A single shared
-    context would collect every Controller's CA, and collective 1's CA would then
-    be trusted for collective 2. The pool key includes the context, so each CA
-    also gets its own connection pool.
-    """
-    key = verify if isinstance(verify, str) else bool(verify)
-    ctx = _cnsa_contexts.get(key)
-    if ctx is None:
-        ctx = _cnsa_context(verify_off=(key is False))
-        if isinstance(verify, str):
-            ctx.load_verify_locations(cafile=verify)
-        _cnsa_contexts[key] = ctx
-        # print(f"DEBUG cnsa: TLS context for {('CA file' if isinstance(verify, str) else verify)!r}")
-    return ctx
-
-
-def _cnsa_context(verify_off: bool = False) -> ssl.SSLContext:
-    """TLS 1.2 with ECDHE AES-256-GCM-SHA384 on P-384 only.
-
-    TLS 1.3 is turned off because Python cannot limit its cipher list, and
-    OpenSSL would also offer AES-128-GCM and ChaCha20 there. PROTOCOL_TLS_CLIENT
-    loads no system CAs: the hand-placed Controller CA is still the only trust.
-    """
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-    # SECLEVEL=3 makes OpenSSL refuse an RSA server key under 3072 bits. A P-256
-    # server certificate still passes this check; the cipher and curve are P-384.
-    ctx.set_ciphers(_CNSA_TLS_CIPHERS + ":@SECLEVEL=3")
-    ctx.set_ecdh_curve("secp384r1")
-    # Same certificate checks as the normal (urllib3) path, so strict is never laxer.
-    ctx.verify_flags |= getattr(ssl, "VERIFY_X509_STRICT", 0) | getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
-    if verify_off:
-        # Only reached with verify=False, which _verify() returns only for INSECURE_API.
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    return ctx
-
-
-class _CnsaAdapter(requests.adapters.HTTPAdapter):
-    """Every HTTPS connection in this session uses the CNSA context for its own CA file."""
-
-    def build_connection_pool_key_attributes(self, request, verify, cert=None):
-        """Give each request the context for its own CA file, so the pool key (and the trust) differ per Controller."""
-        host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)
-        pool_kwargs["ssl_context"] = _cnsa_context_for(verify)
-        return host_params, pool_kwargs
-
-
-def _cnsa_tls_refused(exc: BaseException) -> bool:
-    """True when CNSA_STRICT is on and the failure is a handshake mismatch, not a trust problem."""
-    text = str(exc).lower()
-    return cnsa_strict() and any(
-        word in text for word in ("handshake failure", "no shared cipher", "unsupported protocol",
-                                  "wrong version number", "no ciphers available", "sslv3 alert",
-                                  "key too small", "ca md too weak")
-    )
-
-
-class _DebugHttp:
-    """DEBUG wrapper: one line per Controller request (method, path, status, time).
-
-    Only the URL path is printed: never the query values, body, headers or
-    token. Used for every call so a failed step shows exactly which request it
-    sent and what came back.
-    """
-
-    def __init__(self, inner) -> None:
-        """inner is the requests module or the CNSA session."""
-        self._inner = inner
-
-    def _call(self, method: str, url: str, **kwargs):
-        """Time one request and print its line, also when it raises."""
-        from urllib.parse import urlsplit
-
-        path = urlsplit(url).path
-        started = time.monotonic()
-        try:
-            response = getattr(self._inner, method)(url, **kwargs)
-        except Exception as exc:
-            ms = (time.monotonic() - started) * 1000
-            print(f"      DEBUG api {method.upper()} {path} -> {type(exc).__name__} ({ms:.0f} ms)", file=sys.stderr)
-            raise
-        ms = (time.monotonic() - started) * 1000
-        print(f"      DEBUG api {method.upper()} {path} -> {response.status_code} ({ms:.0f} ms)", file=sys.stderr)
-        return response
-
-    def get(self, url, **kwargs):
-        """GET through the wrapper."""
-        return self._call("get", url, **kwargs)
-
-    def post(self, url, **kwargs):
-        """POST through the wrapper."""
-        return self._call("post", url, **kwargs)
-
-    def put(self, url, **kwargs):
-        """PUT through the wrapper."""
-        return self._call("put", url, **kwargs)
-
-    def delete(self, url, **kwargs):
-        """DELETE through the wrapper."""
-        return self._call("delete", url, **kwargs)
-
-
-def _http():
-    """requests itself, or a CNSA-only session when CNSA_STRICT is on. Read per call so menu S applies at once.
-
-    With DEBUG, the choice is wrapped so every request prints one line.
-    """
-    import config as _config
-
-    inner = _http_inner()
-    return _DebugHttp(inner) if getattr(_config, "DEBUG", False) else inner
-
-
-def _http_inner():
-    """The plain transport: requests, or the CNSA-only session."""
-    global _cnsa_session
-    # A config.py from before this setting gets the strict default too.
-    if not cnsa_strict():
-        return requests
-    if _cnsa_session is None:
-        session = requests.Session()
-        session.trust_env = False  # no proxy or CA bundle from the environment
-        session.mount("https://", _CnsaAdapter())
-        _cnsa_session = session
-        # print("DEBUG cnsa: TLS session created")
-    return _cnsa_session
-
-
-def _strip_display(text: str) -> str:
-    """A one-line name for the table, result lines and reports: no control, escape or format characters."""
-    return clean_for_terminal(text).strip()
-
-
-def _disable_tls_verify() -> None:
-    """INSECURE_API only. Hides urllib3 noise when verify is off."""
-    from requests.packages.urllib3.exceptions import InsecureRequestWarning
-    requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 
 if insecure_api_enabled():
@@ -258,39 +97,53 @@ if insecure_api_enabled():
 
 
 def _copy_saved_path(src: Dict[str, Any], dest: Dict[str, Any], path: str) -> None:
-    """Copy one saved slice onto the fresh GET. A missing saved field is removed."""
-    parts = path.split(".")
-    cur_s: Any = src
-    cur_d: Any = dest
-    for part in parts[:-1]:
-        nxt = cur_s.get(part) if isinstance(cur_s, dict) else None
-        if not isinstance(nxt, dict):
-            return
-        if not isinstance(cur_d.get(part), dict):
-            cur_d[part] = {}
-        cur_s = nxt
-        cur_d = cur_d[part]
-    leaf = parts[-1]
-    if isinstance(cur_s, dict) and leaf in cur_s:
-        cur_d[leaf] = copy.deepcopy(cur_s[leaf])
-    elif isinstance(cur_d, dict):
-        cur_d.pop(leaf, None)
+    """Copy one saved slice onto the fresh GET. A field the saved copy did not have is removed.
 
-
-def _range_total(body_range: str) -> Optional[int]:
-    """The total count from a collection's JSON range ("0-49/123" -> 123), or None when absent or not a number.
-
-    One parser for both paging paths (the first appliance page and the paging
-    loop), so a change to how pages are counted is made once.
+    A saved key may itself contain a dot (snmpServer.snmpd.conf), so the path
+    is resolved with core.docpath, the same rule the backup writer uses.
+    Splitting at every dot once missed snmpd.conf: nothing was copied and the
+    rollback still said "rolled back". Afterwards the field is read back, and a
+    value that does not match the saved copy raises, so a rollback that did
+    not restore the field is reported as failed, never as done.
     """
-    text = str(body_range or "")
-    if "/" not in text:
-        return None
-    try:
-        return int(text.rsplit("/", 1)[-1])
-    except ValueError:
-        # print(f"DEBUG paging: unreadable range total {text[:40]!r}")
-        return None
+    keys = doc_path_keys(src, path)
+    if keys is not None:
+        doc_path_set(dest, keys, doc_path_get(src, path))
+    else:
+        # The field was not there before the change: take it out again.
+        dest_keys = doc_path_keys(dest, path)
+        if dest_keys is not None:
+            parent = dest
+            for key in dest_keys[:-1]:
+                parent = parent[key]
+            parent.pop(dest_keys[-1], None)
+    before = doc_path_get(src, path)
+    after = doc_path_get(dest, path)
+    # print(f"DEBUG rollback: {path} restored={before == after or (is_missing(before) and is_missing(after))}")
+    if not ((is_missing(before) and is_missing(after)) or (not is_missing(after) and before == after)):
+        raise AppliancePutError(f"rollback could not restore {path}; the box keeps the changed value")
+
+
+def _network_reason(exc: BaseException) -> str:
+    """A plain reason for a Controller address that did not answer, instead of urllib3's text.
+
+    The raw text (connection pool, object addresses, retry wording) read like a
+    crash and pointed nowhere; it is kept for DEBUG only.
+    """
+    text = repr(exc)
+    if "NameResolution" in text or "getaddrinfo" in text or "Name or service not known" in text:
+        return "name does not resolve"
+    if isinstance(exc, requests.exceptions.ConnectTimeout) or "ConnectTimeout" in text or "timed out" in text:
+        return f"no answer on port {APPGATE_ADMIN_PORT} in {API_TIMEOUT} s"
+    if "refused" in text.lower():
+        return f"connection refused on port {APPGATE_ADMIN_PORT}"
+    return f"could not connect ({type(exc).__name__})"
+
+
+def _is_connect_failure(exc: BaseException) -> bool:
+    """True when nothing answered (DNS, connect timeout, refused): later calls to that address would only wait again."""
+    return isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout)) and not \
+        isinstance(exc, requests.exceptions.SSLError)
 
 
 def _cert_name_mismatch(exc: Any) -> bool:
@@ -302,28 +155,6 @@ def _cert_name_mismatch(exc: Any) -> bool:
     """
     text = str(exc).lower()
     return "hostname mismatch" in text or "doesn't match" in text or "not valid for" in text
-
-
-def _status_lacks_details(items: Any) -> bool:
-    """True when a status reply has rows but none carries a details object.
-
-    A v25 Controller has returned status "n/a" with no stats for every box. That
-    reply has no health, so one documented retry (no range parameter) is worth
-    one call, and the operator is told if it stays that way. An empty list is not
-    "lacking": there is nothing to improve.
-    """
-    rows = [i for i in (items or []) if isinstance(i, dict)]
-    return bool(rows) and not any(isinstance(i.get("details"), dict) for i in rows)
-
-
-def _merge_self_ips(nic_ips: List[str], status: Dict[str, Any]) -> List[str]:
-    """Status addresses are not always on the NIC list. Exclude-self misses them if they are dropped."""
-    out: List[str] = []
-    for ip in list(nic_ips) + status_self_ips(status):
-        text = str(ip or "").strip()
-        if text and text not in out:
-            out.append(text)
-    return out
 
 
 # Top-level keys we already know. Unknown GET keys are still PUT unchanged;
@@ -392,7 +223,7 @@ def _log_unknown_appliance_keys(appliance: Dict[str, Any], where: str) -> None:
 
 def _redact_appliance_for_debug(obj: Any) -> Any:
     """Same secret list as replace backups. DEBUG dumps must not keep keys or tokens."""
-    from core.utils import redact_for_backup
+    from core.reports import redact_for_backup
 
     return redact_for_backup(obj)
 
@@ -437,7 +268,7 @@ def _path_allowed(item: str, allowed: tuple) -> bool:
     return False
 
 
-class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
+class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
     """One Controller session. Each collective gets its own client so a bearer token is never sent to another collective's Controller."""
     def __init__(
         self,
@@ -451,6 +282,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         self.fqdn = (fqdn or "").strip()
         self.fallback_ip = (fallback_ip or "").strip()
         self.endpoints = [h for h in (self.fqdn, self.fallback_ip) if h]
+        # Set by a call that found nothing answering (see _identity_provider_names); login reads it.
+        self._unreachable: Optional[BaseException] = None
         if not self.endpoints:
             raise ValueError("Controller FQDN or IP is required")
         self.agip = self.endpoints[0]
@@ -536,7 +369,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         # print(f"DEBUG version text: names={names!r}")
         return str(max(names)) if names else ""
 
-    def _use_controller_api_version(self) -> None:
+    def _use_controller_api_version(self) -> Optional[BaseException]:
         """GET /admin/version has no auth. A version already learned this session is reused.
 
         AppGate documents application/json for this endpoint, so it is tried first,
@@ -549,7 +382,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         if cached:
             # print(f"DEBUG version: reuse {cached} for {self.agip}")
             self._set_peer_version(cached, note=" (learned earlier this session)")
-            return
+            return None
         accepts = (
             "application/json",
             self.headers.get("Accept") or "application/json",
@@ -570,10 +403,14 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     allow_redirects=False,
                 )
             except requests.exceptions.RequestException as exc:
-                # A certificate that does not name this host gets a short reason, not the urllib3 chain.
-                last = "the certificate does not list this name" if _cert_name_mismatch(exc) else str(exc)
                 if DEBUG:
                     print(f"      DEBUG version GET failed accept={accept!r} err={exc}", file=sys.stderr)
+                if _is_connect_failure(exc):
+                    # Nothing answered: another Accept header cannot help. This used to
+                    # wait API_TIMEOUT three times here, then twice more in login.
+                    return exc
+                # A certificate that does not name this host gets a short reason, not the urllib3 chain.
+                last = "the certificate does not list this name" if _cert_name_mismatch(exc) else type(exc).__name__
                 continue
             full_body = response.text or ""
             body = full_body[:LOGIN_BODY_PREVIEW]
@@ -589,7 +426,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             named = self._version_in_text(full_body)
             if named:
                 self._set_peer_version(named)
-                return
+                return None
             if response.status_code != 200:
                 last = f"HTTP {response.status_code} body={body!r}"
                 continue
@@ -601,9 +438,10 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             version = self._peer_from_payload(payload)
             if version:
                 self._set_peer_version(version)
-                return
+                return None
             last = f"no peerVersion keys={sorted(payload) if isinstance(payload, dict) else type(payload).__name__}"
         print(f"      API version probe failed ({last}); login stays on v{self.api_version}", file=sys.stderr)
+        return None
 
     def _peer_major(self) -> int:
         """This Controller's peer version (core.utils.peer_major). A non-numeric value stays on the v24 login body."""
@@ -629,6 +467,11 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         except requests.exceptions.RequestException as exc:
             if DEBUG:
                 print(f"      DEBUG providers: {exc}", file=sys.stderr)
+            if _is_connect_failure(exc):
+                # Nothing answered. When the version was learned earlier this
+                # session (no probe ran), this is the first call to the address;
+                # login reads this and moves on instead of waiting again.
+                self._unreachable = exc
             return []
         if DEBUG:
             print(
@@ -693,6 +536,13 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         # even when the FQDN answered but its certificate did not name it.
         fqdn_failure = ""
         pinned = ""
+        # Addresses skipped only because their CA file is missing. They are
+        # reported once, as one E06 naming every file looked for: before, each
+        # address printed its own E06 and the caller added "LOGIN FAILED: Could
+        # not reach" (E02), although nothing was contacted.
+        no_ca: List[str] = []
+        # Plain "<address> (<reason>)" for each address that did not answer.
+        failures: List[str] = []
         for host in self.endpoints:
             self._set_endpoint(host)
             if not insecure_api_enabled():
@@ -703,13 +553,24 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     if pinned and not exc.fatal:
                         self._ca_bundle = pinned
                     else:
-                        print_error("E06", str(exc))
                         last_connect_error = exc
                         if exc.fatal:
                             break
+                        no_ca.append(host)
                         continue
-            self._use_controller_api_version()
+            unreachable = self._use_controller_api_version()
+            if unreachable is not None:
+                last_connect_error = unreachable
+                failures.append(f"{host} ({_network_reason(unreachable)})")
+                self._say_unreachable(host, unreachable)
+                continue
+            self._unreachable = None
             names = self._identity_provider_names()
+            if self._unreachable is not None:
+                last_connect_error = self._unreachable
+                failures.append(f"{host} ({_network_reason(self._unreachable)})")
+                self._say_unreachable(host, self._unreachable)
+                continue
             provider_name = self._match_provider(provider or self.provider, names)
             if DEBUG and names and provider_name not in names:
                 print(
@@ -772,10 +633,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                 continue
             except (requests.ConnectionError, requests.Timeout, OSError) as exc:
                 last_connect_error = exc
-                print(
-                    f"      Cannot reach {host} ({type(exc).__name__}); trying fallback...",
-                    file=sys.stderr,
-                )
+                failures.append(f"{host} ({_network_reason(exc)})")
+                self._say_unreachable(host, exc)
                 continue
             named = self._version_in_text(response.text or "")
             if (
@@ -803,10 +662,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     continue
                 except (requests.ConnectionError, requests.Timeout, OSError) as exc:
                     last_connect_error = exc
-                    print(
-                        f"      Cannot reach {host} on the retry ({type(exc).__name__}); trying fallback...",
-                        file=sys.stderr,
-                    )
+                    failures.append(f"{host} ({_network_reason(exc)}, on the retry)")
+                    self._say_unreachable(host, exc)
                     continue
                 if DEBUG:
                     # print(f"DEBUG login retry status={response.status_code}")
@@ -818,10 +675,9 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             if response.status_code != 200:
                 if response.status_code in API_AUTH_FAIL_CODES:
                     self._handle_login_error(response, username, provider_name)
-                print(
-                    f"      {host} returned HTTP {response.status_code}; trying fallback...",
-                    file=sys.stderr,
-                )
+                later = self.endpoints[self.endpoints.index(host) + 1:] if host in self.endpoints else []
+                print(f"      {host} returned HTTP {response.status_code}" + (f"; trying {later[0]}" if later else ""),
+                      file=sys.stderr)
                 last_connect_error = RuntimeError(f"HTTP {response.status_code} from {host}")
                 continue
             # print(f"DEBUG login: host={host!r} status={response.status_code}")
@@ -860,9 +716,31 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             if DEBUG:
                 self._debug_tls(host, tls_info)
             return token
+        if isinstance(last_connect_error, CaPinError):
+            if last_connect_error.fatal or not no_ca:
+                raise last_connect_error
+            files = ", ".join(os.path.basename(ca_candidates(h)[0]) for h in no_ca)
+            # print(f"DEBUG login: no CA file for {no_ca}")
+            raise CaPinError(
+                f"No CA file for {' or '.join(no_ca)}; nothing was contacted and no password was sent. "
+                f"Copy the Controller's AppGate .cer into {os.path.dirname(ca_candidates(no_ca[0])[0])} as {files} "
+                "(one is enough)"
+            )
+        if failures:
+            # Each address once, with its reason; the FQDN was repeated before
+            # ("Could not reach Controller X: X: name does not resolve").
+            raise RuntimeError(f"Could not reach the Controller at any address: {', '.join(failures)}")
         raise RuntimeError(
             f"Could not reach Controller {self.fqdn or self.fallback_ip}: {last_connect_error}"
         )
+
+    def _say_unreachable(self, host: str, exc: BaseException) -> None:
+        """One plain line per address that did not answer; "trying <next>" only when another address is left."""
+        later = self.endpoints[self.endpoints.index(host) + 1:] if host in self.endpoints else []
+        tail = f"; trying {later[0]}" if later else ""
+        print(f"      {host}: {_network_reason(exc)}{tail}", file=sys.stderr)
+        if DEBUG:
+            print(f"      DEBUG {host}: {exc}", file=sys.stderr)
 
     def _peer_tls(self, host: str) -> Dict[str, Any]:
         """One extra TLS handshake to read what the Controller negotiates and its certificate key.
@@ -962,50 +840,41 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                   file=sys.stderr)
 
     def _handle_login_error(self, response: requests.Response, _username: str, provider: str) -> None:
-        """Provide actionable guidance for common 401/403 responses."""
+        """Raise one plain reason for a refused login (401/403); the caller prints it once as E02.
+
+        It used to print its own "ERROR: ..." block plus three generic tips
+        (two of them about providerName and the id field, which do not apply to
+        a wrong password), and the caller then printed two more E02 blocks.
+        The Controller's text is redacted and cleaned of control characters.
+        """
         try:
             body = response.json()
             msg = _strip_controls(redact_preview(str(body.get("message", response.text)), LOGIN_BODY_PREVIEW))
             err_id = body.get("id", "")
             failure = body.get("failureType", "")
-        except (ValueError, TypeError, requests.JSONDecodeError):
+        except (ValueError, TypeError, AttributeError, requests.JSONDecodeError):
             msg = _strip_controls(redact_preview(response.text or f"HTTP {response.status_code}", LOGIN_BODY_PREVIEW))
             err_id = ""
             failure = ""
-
-        if response.status_code == 401:
-            if "MFA" in msg or failure == "MfaRequired" or "twoFactor" in msg.lower():
-                print(
-                    "ERROR: Admin MFA is enabled. Either disable MFA for this API user in AppGate, "
-                    "or use a SAML/OIDC provider that supports token-based login.",
-                    file=sys.stderr,
-                )
-            elif "unauthorized" in err_id or "Invalid username or password" in msg:
-                print(
-                    "ERROR: Invalid username or password. Verify the credentials and try again.",
-                    file=sys.stderr,
-                )
+        code = response.status_code
+        if DEBUG:
+            # The id field and provider only matter for a few replies; shown for tracing, not as advice.
+            print(f"      DEBUG login refused: HTTP {code} id={err_id!r} failure={failure!r} provider={provider!r} "
+                  f"id_field={self._login_id_field}", file=sys.stderr)
+        if code == 401:
+            if "MFA" in msg or failure == "MfaRequired" or "twofactor" in msg.lower():
+                reason = "Admin MFA is on for this API user; exempt it, or use a provider with token login"
+            elif "unauthorized" in str(err_id) or "Invalid username or password" in msg:
+                reason = f"the API user name or password is wrong (provider {provider})"
             else:
-                print(f"ERROR: Login failed (HTTP 401): {msg}", file=sys.stderr)
-            print(
-                "\nTroubleshooting tips:\n"
-                "  - Confirm the account has API access and is exempt from Admin MFA\n"
-                "  - Verify providerName is correct (common values: 'local', 'saml', 'oidc')\n"
-                "  - Ensure machineId (peer 24) or deviceId (peer 25) is accepted\n",
-                file=sys.stderr,
+                reason = msg
+            raise RuntimeError(f"API login refused (HTTP 401): {reason}")
+        if code == 403:
+            raise RuntimeError(
+                f"API login refused (HTTP 403) for {_username}: {msg}. The account signed in but is denied "
+                "admin access; check its Admin Role"
             )
-        elif response.status_code == 403:
-            print(
-                f"ERROR: HTTP 403 from API v{self.api_version} as {_username} "
-                f"({self._login_id_field}): {msg}\n"
-                "Accept matched this Controller. This is not the v24 header rejection. "
-                "The account authenticated far enough to be denied admin rights.",
-                file=sys.stderr,
-            )
-        else:
-            print(f"ERROR: Login failed (HTTP {response.status_code}): {msg}", file=sys.stderr)
-
-        raise RuntimeError(f"Login failed (HTTP {response.status_code})")
+        raise RuntimeError(f"Login failed (HTTP {code}): {msg}")
 
     # Rights the tools need (README "API Admin Role"): label, collection probed by a
     # one-item read-only GET. Edit Appliance has no safe probe; it is read from
@@ -1053,6 +922,7 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                     # The Controller's reason (redacted, short) so a 4xx can be explained.
                     reason = _strip_controls(redact_preview(getattr(response, "text", "") or "", DEBUG_BODY_PREVIEW))
                     print(f"      DEBUG rights: GET {path} -> {code} {reason!r}", file=sys.stderr)
+        self._client_profile_if_no_portal(out)
         privs = getattr(self, "login_privileges", None)
         needs_status = self._peer_major() >= STATUS_RIGHT_MIN_PEER
         if privs is None:
@@ -1074,6 +944,31 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             out.append({"right": "Check Status Appliance", "ok": True,
                         "note": f"not needed on this v{self.api_version} Controller"})
         return out
+
+    def _client_profile_if_no_portal(self, rights: List[Dict[str, Any]]) -> None:
+        """A missing View Client Profile is "not needed" when no appliance in this collective is a portal.
+
+        The right is used only by a portal's PUT (portal.profiles[]). Before,
+        the menu C test login failed the API on a collective with no portal,
+        a false failure. If the appliance list cannot be read the right stays
+        missing (fail closed: the operator checks the Admin Role).
+        """
+        entry = next((r for r in rights if r["right"] == "View Client Profile"), None)
+        if entry is None or entry["ok"] is not False:
+            return
+        try:
+            appliances = self._paged_get("/appliances")
+        except Exception:  # noqa: BLE001 - keep the right as missing
+            return
+        from core.inventory import appliance_functions
+
+        portals = [a for a in appliances if isinstance(a, dict) and "portal" in appliance_functions(a)]
+        # print(f"DEBUG rights: client profile 403, portals={len(portals)} of {len(appliances)}")
+        if not portals:
+            entry["ok"] = True
+            entry["note"] = "not needed (no portal in this collective)"
+        else:
+            entry["note"] = f"missing (HTTP 403); needed by {len(portals)} portal(s)"
 
     def extra_privileges(self) -> List[str]:
         """Change rights in the login reply that the tools never use, as "Type on Target" lines.
@@ -1160,9 +1055,16 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                 chunk = payload.get("data")
                 body_range = str(payload.get("range") or "")
             else:
-                chunk = []
+                chunk = None
             if not isinstance(chunk, list):
-                chunk = []
+                # A reply with no list in it is not "no appliances": reading it
+                # as empty made a broken Controller reply look like an empty
+                # collective, so nothing was selected and nothing was said.
+                # print(f"DEBUG paged_get: {path} unexpected {type(payload).__name__}")
+                raise RuntimeError(
+                    f"GET {path} returned an unexpected reply (a JSON {type(payload).__name__} "
+                    "with no list of items); check the Controller version and the API user's View rights"
+                )
             # print(f"DEBUG paged_get: path={path} start={start} n={len(chunk)}")
             if not chunk:
                 break
@@ -1186,243 +1088,6 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
                 break
         return items
 
-    def get_appliances(self) -> list:
-        """Every appliance this token can view. Paginate if JSON range says so."""
-        response = _http().get(
-            f"{self.base_url}/appliances",
-            headers=self.headers,
-            verify=self._verify(),
-            timeout=API_TIMEOUT,
-            allow_redirects=False,
-        )
-        response.raise_for_status()
-        try:
-            payload = response.json()
-        except ValueError:
-            raise RuntimeError("GET /appliances returned non-JSON")
-        if isinstance(payload, list):
-            return payload
-        if not isinstance(payload, dict):
-            return []
-        chunk = payload.get("data")
-        if not isinstance(chunk, list):
-            chunk = []
-        total = _range_total(payload.get("range"))
-        if total is not None and total > len(chunk):
-            # print(f"DEBUG appliances: first page n={len(chunk)} total={total}")
-            return self._paged_get("/appliances", start=len(chunk), seed=chunk)
-        return chunk
-
-    def get_appliance_status(self) -> Dict[str, Dict[str, Any]]:
-        """6.3+ replacement for GET /stats/appliances → GET /appliances/status."""
-        # A failed status read must not look like n/a and stay selectable.
-        # print(f"DEBUG step2: GET {APPLIANCE_STATUS_PATH} host={self.agip}")
-        if DEBUG:
-            print(f"      DEBUG step2: GET {APPLIANCE_STATUS_PATH} on {self.agip}", file=sys.stderr)
-        # AppGate's spec allows only the vendor Accept here (application/json is for
-        # /admin/version only, and these Controllers refuse it), so no other
-        # Accept is tried.
-        items = self._paged_get(APPLIANCE_STATUS_PATH)
-        retried = False
-        ctrl = (self.agip or "").lower()
-        if _status_lacks_details(items) and ctrl not in _STATUS_RETRY_USELESS:
-            # A v25 Controller has answered with status "n/a" and no live stats
-            # (no cpu, no details) for every box. The spec says a plain GET makes
-            # the Controller query each active appliance, so ask once more with
-            # no range parameter, exactly as documented. If that is no better,
-            # the first reply is kept and the operator is told below.
-            # print(f"DEBUG step2: status rows lack details; one retry with no range on {self.agip}")
-            retried = True
-            try:
-                retry = self._paged_get(APPLIANCE_STATUS_PATH, ranged=False)
-            except (requests.exceptions.RequestException, RuntimeError) as exc:
-                retry = None
-                if DEBUG:
-                    resp = getattr(exc, "response", None)
-                    code = getattr(resp, "status_code", "-")
-                    body = _strip_controls(redact_preview(getattr(resp, "text", "") or "", DEBUG_BODY_PREVIEW))
-                    print(f"      DEBUG step2: status retry failed: {type(exc).__name__} HTTP {code} body={body!r}", file=sys.stderr)
-            if retry and not _status_lacks_details(retry):
-                items = retry
-            else:
-                # The status call queries every appliance and can be slow, so a
-                # retry that gave nothing better is not repeated this session.
-                _STATUS_RETRY_USELESS.add(ctrl)
-        if DEBUG:
-            # Field names and status words only, never other values.
-            rows = [i for i in items if isinstance(i, dict)]
-            first = rows[0] if rows else {}
-            details = first.get("details") if isinstance(first.get("details"), dict) else {}
-            print(
-                f"      DEBUG step2: peer v{self.api_version} status items={len(items)} retried={retried} "
-                f"has cpu={'cpu' in first} has details={bool(details)} "
-                f"status values={sorted({str(r.get('status')) for r in rows})[:6]} "
-                f"details keys={sorted(details)[:20]}",
-                file=sys.stderr,
-            )
-        if _status_lacks_details(items):
-            # Not a toolkit failure: the Controller itself returned no live status.
-            # Say so once, because the health column and APPLIANCE_SKIP_STATUS
-            # depend on it and an operator would otherwise trust the blank column.
-            # On 7.0 (v25) the usual cause is the API user's role lacking Check
-            # Status on Appliance: the Controller then answers "n/a" for every box
-            # instead of refusing. When the login reply shows that right is
-            # missing, name it; otherwise keep the general hint.
-            privs = getattr(self, "login_privileges", None)
-            lacks_status_right = (
-                self._peer_major() >= STATUS_RIGHT_MIN_PEER
-                and privs is not None
-                and self._privilege_entry(privs, "Check Status Appliance", ("checkstatus",))["ok"] is False
-            )
-            # print(f"DEBUG step2: n/a status; lacks Check Status right={lacks_status_right}")
-            if lacks_status_right:
-                hint = (f"The API user's admin role on this v{self.api_version} Controller has no Check Status "
-                        "on Appliance; add it to get health, CPU and roles.")
-            else:
-                hint = "Check the appliance status in this Controller's Admin UI."
-            print(
-                f"      Note: {self.agip} returned no live status for its appliances (status n/a, no stats). "
-                "Health shows a dash and offline boxes cannot be skipped for this collective. " + hint,
-                file=sys.stderr,
-            )
-        out: Dict[str, Dict[str, Any]] = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            # API may key by id, applianceId, or nest under appliance.
-            aid = (
-                item.get("id")
-                or item.get("applianceId")
-                or item.get("appliance_id")
-            )
-            if not aid and isinstance(item.get("appliance"), dict):
-                aid = item["appliance"].get("id")
-            if aid:
-                out[str(aid)] = item
-        return out
-
-    def list_targets(
-        self,
-        collective: int = 1,
-        fallback_ip: str = "",
-        collective_fqdn: str = "",
-        skipped_out: Optional[List[Target]] = None,
-    ) -> List[Target]:
-        """Activated appliances this token can view, tagged with *collective* index.
-
-        A box the health check sets aside (APPLIANCE_SKIP_STATUS) goes to
-        skipped_out with its skip_reason, when the caller passes that list; it
-        was simply dropped before, so a Controller at "warning" vanished from
-        every table and menu 4 could not tell its collective was incomplete.
-        """
-        raw = self.get_appliances()
-        status_by_id = self.get_appliance_status()
-        print(
-            f"      [{collective}] {self.fqdn or self.agip}: {len(raw)} appliance(s)",
-            file=sys.stderr,
-        )
-        targets: List[Target] = []
-        for appliance in raw:
-            if not isinstance(appliance, dict):
-                print("      skip one appliance: the Controller returned a non-object entry", file=sys.stderr)
-                continue
-            try:
-                target = self._appliance_target(
-                    appliance, status_by_id, collective, collective_fqdn, fallback_ip
-                )
-            except (AttributeError, TypeError, ValueError, KeyError) as exc:
-                # One odd appliance must not drop every box of this Controller.
-                label = _strip_controls(str(appliance.get("name") or appliance.get("id") or "?"))
-                # print(f"DEBUG list_targets: skip {label!r} {type(exc).__name__}: {exc}")
-                print(
-                    f"      skip {label}: unexpected appliance data from the Controller ({type(exc).__name__})",
-                    file=sys.stderr,
-                )
-                continue
-            if target is None:
-                continue
-            if target.skip_reason:
-                if skipped_out is not None:
-                    skipped_out.append(target)
-                else:
-                    print(f"      skip {target.hostname}: {target.skip_reason}", file=sys.stderr)
-                continue
-            targets.append(target)
-        if DEBUG:
-            # Per-collective summary for comparing a v24 and a v25 Controller in one run.
-            print(
-                f"      DEBUG collective {collective}: peer v{self.api_version} login id={self._login_id_field} "
-                f"appliances={len(raw)} selectable={len(targets)} "
-                f"health={sorted({t.health for t in targets})}",
-                file=sys.stderr,
-            )
-        return targets
-
-    def _appliance_target(
-        self,
-        appliance: Dict[str, Any],
-        status_by_id: Dict[str, Dict[str, Any]],
-        collective: int,
-        collective_fqdn: str,
-        fallback_ip: str,
-    ) -> Optional[Target]:
-        """One appliance row to a Target, or None when it is skipped (not activated, unhealthy, no address).
-
-        A field of an unexpected type raises, and list_targets skips only this box.
-        """
-        # The name is printed in the table, every result line and the reports, so
-        # control and bidi characters from the Controller are removed here once.
-        name = _strip_display(str(appliance.get("name") or appliance.get("id") or "?")) or "?"
-        aid = appliance.get("id") or ""
-        if not aid:
-            return None
-        if appliance.get("activated") is False:
-            print(
-                f"      skip {name}: not activated",
-                file=sys.stderr,
-            )
-            return None
-        health = appliance_health(appliance, status_by_id.get(aid, {}))
-        if DEBUG:
-            item = status_by_id.get(aid, {})
-            det = item.get("details") if isinstance(item.get("details"), dict) else {}
-            where = [f"{k}" for k in ("status", "state") if isinstance(item.get(k), str) and item.get(k)]
-            where += [f"details.{k}" for k in ("status", "state") if isinstance(det.get(k), str) and det.get(k)]
-            # Which fields carried a health string for this box (the value is the health shown).
-            print(
-                f"      DEBUG health v{self.api_version} {name}: {health!r} from fields {where or ['none']}"
-                f"{'' if item else ' (no status item for this id)'}",
-                file=sys.stderr,
-            )
-        # An unhealthy box is built in full and marked, not dropped: the caller
-        # shows it as skipped and may include it after a confirm.
-        skip_reason = "" if is_selectable(health, APPLIANCE_SKIP_STATUS) else f"not healthy ({health})"
-        ssh_fqdn, ssh_ips = appliance_hosts(appliance)
-        # Admin hostname first, then admin IP. The other NIC IPs stay in ssh_ips as fallbacks.
-        ssh_host = appliance_ssh_host(appliance)
-        admin_ip = appliance_admin_ip(appliance)
-        ssh_ip = admin_ip or (ssh_host if is_ip(ssh_host) else (ssh_ips[0] if ssh_ips else ""))
-        if ssh_host and not is_ip(ssh_host):
-            ssh_fqdn = ssh_host
-        # print(f"DEBUG list_targets: {name} admin={ssh_fqdn!r} admin_ip={admin_ip!r} ips={ssh_ips!r}")
-        if not ssh_fqdn and not ssh_ip:
-            print(f"      skip {name}: no FQDN or IP for SSH", file=sys.stderr)
-            return None
-        return Target(
-            appliance_id=aid,
-            hostname=name,
-            ssh_fqdn=ssh_fqdn,
-            ssh_ip=ssh_ip,
-            ssh_ips=ssh_ips,
-            collective=collective,
-            collective_fqdn=collective_fqdn or self.fqdn,
-            collective_ip=fallback_ip or self.fallback_ip,
-            functions=appliance_functions(appliance),
-            health=health,
-            self_ips=_merge_self_ips(ssh_ips, status_by_id.get(aid, {})),
-            skip_reason=skip_reason,
-        )
-
     def _get_appliance(self, appliance_id: Optional[str] = None, *, fresh: bool = False) -> Dict[str, Any]:
         """GET one appliance and remember its ETag or version. The later PUT sends it as If-Match so a parallel edit is not overwritten.
 
@@ -1434,13 +1099,13 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         aid = appliance_id
         if not aid:
             raise RuntimeError("Appliance ID is not set.")
-        cached = None if fresh else self._take_put_reply(str(aid))
+        cached = None if fresh else (self._take_put_reply(str(aid)) or self._take_get_reply(str(aid)))
         if cached is not None:
             payload, token = cached
             self._appliance_match[str(aid)] = token
             # print(f"DEBUG appliance {aid}: reusing the PUT reply instead of a GET")
             if DEBUG:
-                print(f"      DEBUG api GET /admin/appliances/{aid} skipped (reused this run's PUT reply)", file=sys.stderr)
+                print(f"      DEBUG api GET /admin/appliances/{aid} skipped (reused a recent PUT or GET reply)", file=sys.stderr)
             return payload
         response = _http().get(
             f"{self.base_url}/appliances/{aid}",
@@ -1455,7 +1120,36 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
             raise RuntimeError(f"GET appliance {aid} returned non-object JSON")
         self._remember_match(aid, response, payload)
         _log_unknown_appliance_keys(payload, f"GET /appliances/{aid}")
+        self._keep_get_reply(str(aid), payload)
         return payload
+
+    def _keep_get_reply(self, aid: str, payload: Dict[str, Any]) -> None:
+        """Keep this GET for the next _get_appliance of the same box (APPLIANCE_GET_REUSE_SEC; off at 0).
+
+        The preview GETs every box, then the live step GETs it again only to
+        get the same document. Reuse is once, only with a version token (the
+        PUT's If-Match then still names what the preview saw, so the Controller
+        can refuse a stale write), and any PUT drops it (_put_appliance_body).
+        """
+        if APPLIANCE_GET_REUSE_SEC <= 0:
+            return
+        token = self._appliance_match.get(aid, "")
+        if not token:
+            return
+        if not hasattr(self, "_get_replies"):
+            self._get_replies = {}
+        self._get_replies[aid] = (time.monotonic(), copy.deepcopy(payload), token)
+
+    def _take_get_reply(self, aid: str):
+        """(appliance, If-Match token) from a recent GET of this appliance, used once; or None."""
+        entry = (getattr(self, "_get_replies", None) or {}).pop(aid, None)
+        if not entry or APPLIANCE_GET_REUSE_SEC <= 0:
+            return None
+        saved_at, payload, token = entry
+        if time.monotonic() - saved_at > APPLIANCE_GET_REUSE_SEC:
+            return None
+        # print(f"DEBUG appliance {aid}: reusing the earlier GET")
+        return copy.deepcopy(payload), token
 
     def _take_put_reply(self, aid: str):
         """(appliance, If-Match token) from a recent PUT reply of this appliance, used once; or None."""
@@ -1579,6 +1273,8 @@ class AppGateClient(SnmpMixin, NtpMixin, AllowSourcesMixin):
         aid = body.get("id")
         if not aid:
             raise AppliancePutError(f"Refusing {what} PUT; appliance id missing")
+        # A GET kept for reuse no longer matches the box once a PUT is sent.
+        (getattr(self, "_get_replies", None) or {}).pop(str(aid), None)
         token = self._appliance_match.get(str(aid), "")
         if not token:
             raise AppliancePutError(

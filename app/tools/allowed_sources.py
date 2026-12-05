@@ -1,9 +1,8 @@
 """Allowed sources tool (menu 6).
 
-  1/4  API login
-  2/4  inventory / exclude
-  3/4  add vs replace
-  4/4  GET/PUT existing allowSources arrays (no SSH)
+  1/3  API login
+  2/3  inventory / exclude, then the Add / Replace question (not a step of its own)
+  3/3  GET/PUT existing allowSources arrays (no SSH)
 
 JSON is per appliance type, then slot (ssh, spa, admin, https, ping, snmp).
 Each slot is address/netmask/nic. Multi-function boxes merge per slot.
@@ -26,7 +25,6 @@ if _APP_DIR not in sys.path:
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from api.appgate import AppliancePutError
 from config import (
     ALLOW_SOURCES_LOCKOUT_HTTPS,
     ALLOW_SOURCES_LOCKOUT_SSH,
@@ -38,7 +36,6 @@ from config import (
     DEBUG,
     SSH_PRIME_TIMEOUT,
     WRITE_RUN_REPORT,
-    YES_ANSWERS,
     warn_insecure_transport,
 )
 from core.color import caution
@@ -66,15 +63,14 @@ from core.run import (
 )
 from core.utils import (
     run_tool,
-    begin_replaced_run,
-    format_scoped_ip,
-    normalize_allow_source,
+    confirm_typed_yes,
     halt,
     load_credentials,
     prompt_yes,
     resolve_with_timeout,
-    write_json_report,
 )
+from core.checks import allow_source_key, format_scoped_ip, normalize_allow_source
+from core.reports import begin_replaced_run, write_json_report
 
 
 def _human_allow_error(exc: Exception) -> str:
@@ -111,13 +107,13 @@ def _normalize_source(entry: Any) -> Dict[str, Any]:
 
 
 def _source_key(entry: Dict[str, Any]) -> Tuple[str, int, str]:
-    """Dedupe key: address, prefix length, nic (empty = Any). The same shape as the API mixin's key.
+    """Dedupe key: address, prefix length, nic (empty = Any), normalized exactly as the PUT does.
 
-    Prefix 0 stays 0 (0.0.0.0/0 and ::/0 are valid rows); "netmask or -1"
-    used to turn it into -1, which only matched because both sides did it.
+    It used to compare the raw values, so the preview could call a row new
+    that the PUT then found already there (or the reverse). Prefix 0 stays 0
+    (0.0.0.0/0 and ::/0 are valid rows).
     """
-    raw = entry.get("netmask")
-    return (entry.get("address") or "", int(raw) if raw is not None and raw != "" else -1, entry.get("nic") or "")
+    return allow_source_key(entry)
 
 
 def _is_host_route(address: str, netmask: int) -> bool:
@@ -181,15 +177,24 @@ def _desired_slots(target: Target, col: dict) -> Dict[str, List[Dict[str, Any]]]
         return {}
     lower = {str(k).replace(" ", "").lower(): v for k, v in src.items()}
     by_slot: Dict[str, List[Dict[str, Any]]] = {}
+    # A misspelled slot, or a block or slot of the wrong JSON type, used to be
+    # skipped with no word and the rest of the plan applied, so the operator
+    # thought a slot was set that was never sent. Each now fails this box
+    # (ValueError, caught by _plan_one) and names the type, slot and reason.
     for fn in ("all", *target.functions):
         block = src.get(fn) or lower.get(str(fn).lower()) or {}
         if not isinstance(block, dict):
-            continue
+            raise ValueError(f"allowed_sources.{fn} is a JSON {type(block).__name__}, not an object of slots")
         for slot, rows in block.items():
             name = str(slot).strip().lower()
             if name not in ALLOW_SOURCES_SLOT_PARENT:
-                continue
-            # print(f"DEBUG allow: slot={name!r} rows={len(rows) if isinstance(rows, list) else 'bad'}")
+                raise ValueError(
+                    f"allowed_sources.{fn}.{str(slot)[:40]} is not a slot name "
+                    f"(use one of: {', '.join(sorted(ALLOW_SOURCES_SLOT_PARENT))})"
+                )
+            if not isinstance(rows, list):
+                raise ValueError(f"allowed_sources.{fn}.{name} is a JSON {type(rows).__name__}, not a list of rows")
+            # print(f"DEBUG allow: slot={name!r} rows={len(rows)}")
             _merge_entries(by_slot.setdefault(name, []), rows)
     return by_slot
 
@@ -205,6 +210,12 @@ def _slots_to_parents(
             continue
         _merge_entries(by_parent.setdefault(parent, []), rows)
     return by_parent
+
+
+def _fmt_key(key: tuple) -> str:
+    """One row key (address, prefix, nic) as the plan shows rows: 192.0.2.10/32 on eth0."""
+    address, prefix, nic = key
+    return f"{address}/{prefix}" + (f" on {nic}" if nic else "")
 
 
 def _fmt(entries: List[Dict[str, Any]]) -> str:
@@ -350,6 +361,7 @@ def _print_plan(
     mode: str,
     desired: Dict[str, List[Dict[str, Any]]],
     adds: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    current: Optional[Dict[str, set]] = None,
 ) -> None:
     """Dry-run: GUI slot names. DEBUG dumps the raw parent dict separately.
 
@@ -357,10 +369,33 @@ def _print_plan(
     gains. The slot then shows "+ rows" and how many planned rows are already
     there, or "already set"; before, every planned row read as "would add"
     even when the slot held it. Without adds the planned rows are shown.
+
+    current (Replace, when the box's slots were read): each slot's rows today,
+    by key. The slot then shows "- removed", "+ added" and "= kept"; before,
+    only the resulting rows were shown, so a removal (the change that can lock
+    people out) could only be found by comparing with the Current lines.
     """
     print(f"      {label}: would {mode}")
     width = max(len(_parent_label(p)) for p in desired) if desired else 3
+    pad = " " * (width + 2)
     for parent, rows in desired.items():
+        if current is not None and parent in current:
+            have = current[parent]
+            want = {_source_key(e) for e in rows}
+            removed = [k for k in sorted(have - want, key=str)]
+            added = [e for e in rows if _source_key(e) not in have]
+            kept = [e for e in rows if _source_key(e) in have]
+            name = f"{_parent_label(parent):<{width}}"
+            parts = []
+            if removed:
+                parts.append(caution("- " + ", ".join(_fmt_key(k) for k in removed), stream=sys.stdout))
+            if added:
+                parts.append("+ " + _fmt(added))
+            if kept:
+                parts.append("= " + _fmt(kept) + "  (kept)")
+            for n, part in enumerate(parts or ["no change"]):
+                print(f"            {name if n == 0 else pad[:-2]}  {part}")
+            continue
         if adds is None or parent not in adds:
             print(f"            {_parent_label(parent):<{width}}  {_fmt(rows)}")
             continue
@@ -612,6 +647,11 @@ def _confirm_wide_prefixes(plans: Dict[str, Dict[str, List[Dict[str, Any]]]]) ->
     return prompt_yes("      Apply them anyway? [y/N]: ")
 
 
+# Replace: each box's slot keys as the preview read them, so the final
+# "Replace plan (all changes)" can show removals too. Filled by _preview.
+_REPLACE_CURRENT: Dict[str, Dict[str, set]] = {}
+
+
 def _confirm_replace(
     selected: List[Target],
     plans: Dict[str, Dict[str, List[Dict[str, Any]]]],
@@ -621,13 +661,12 @@ def _confirm_replace(
     for target in selected:
         desired = plans.get(_plan_key(target))
         if desired:
-            _print_plan(target.label(), "replace", desired)
-    first = input("\n      Proceed with replace? [y/N]: ").strip().lower()
-    if first not in YES_ANSWERS:
+            _print_plan(target.label(), "replace", desired, current=_REPLACE_CURRENT.get(_plan_key(target)))
+    if not prompt_yes("\n      Proceed with replace? [y/N]: "):
         print("      Cancelled.")
         raise SystemExit(0)
-    second = input("      Type YES to confirm replace: ").strip()
-    if second != "YES":
+    # A wrong answer asks again (core.utils.confirm_typed_yes); only N, Q or Enter cancels.
+    if not confirm_typed_yes("      Type YES to confirm replace (N cancels): "):
         print("      Cancelled.")
         raise SystemExit(0)
 
@@ -670,7 +709,7 @@ def _confirm_narrowing(
             print(f"        {target.label()}  {_parent_label(parent)}: {_fmt(rows)}", file=sys.stderr)
     if not prompt_yes("\n      Limit these slots? [y/N]: "):
         return False
-    return input("      Type YES to confirm: ").strip() == "YES"
+    return confirm_typed_yes("      Type YES to confirm (N cancels): ")
 
 
 def _plan_all(selected: List[Target], collectives: list) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
@@ -689,7 +728,10 @@ def _plan_all(selected: List[Target], collectives: list) -> Dict[str, Dict[str, 
         if target.status == STATUS_FAILED:
             continue
         if not desired:
-            _fail(target, "no allowed_sources left after slot merge / exclude-self")
+            # Said in terms the operator can act on; "slot merge / exclude-self" was internal wording.
+            _fail(target, f"no allowed-source rows apply to this box (types all and {', '.join(target.functions) or '-'}"
+                          f"; this computer's own /32 rows are left out). Check collective {target.collective}'s "
+                          "allowed_sources in menu C")
             continue
         plans[_plan_key(target)] = desired
     return plans
@@ -704,8 +746,14 @@ def _preview(
     overwrite: bool,
     narrowing: Optional[Dict[str, List[str]]] = None,
     adds: Optional[Dict[str, Dict[str, List[Dict[str, Any]]]]] = None,
+    fresh: Optional[Dict[str, Dict[str, List[Dict[str, Any]]]]] = None,
 ) -> None:
     """Step 4 preview: build each box's plan once (into plans), then show it or "already set"; nothing sent.
+
+    fresh (both modes, when the slots were read): the planned rows each box
+    does not have yet, so the Replace confirm asks about a wide row only when
+    it is new. A box whose slots could not be read gets no entry, and the
+    confirm then asks about every wide row (fail closed).
 
     The plans are built after the banner, so their "excluded self" and bad-row
     lines print under step 4; the confirm and the live run reuse them.
@@ -717,12 +765,15 @@ def _preview(
     a Replace. When the slots cannot be read, every planned slot is recorded
     (fail closed: the stricter confirm runs).
     """
-    step_banner("[4/4]", "Update allowed sources via the Controller API", boxes(len(selected)))
+    step_banner("[3/3]", "Update allowed sources via the Controller API", boxes(len(selected)))
     plans.update(_plan_all(selected, collectives))
     if narrowing is None:
         narrowing = {}
     if adds is None:
         adds = {}
+    if fresh is None:
+        fresh = {}
+    _REPLACE_CURRENT.clear()
     mode = "replace" if overwrite else "add"
     for target in selected:
         key = _plan_key(target)
@@ -744,6 +795,11 @@ def _preview(
             open_now = [p for p in desired if p in slots and slots[p]["empty"]]
         if open_now:
             narrowing[key] = open_now
+        if slots is not None:
+            fresh[key] = {
+                p: [e for e in desired[p] if p not in slots or _source_key(e) not in slots[p]["keys"]]
+                for p in desired
+            }
         box_adds = None
         if slots is not None and not overwrite:
             # The rows each existing slot really gains (a slot the box lacks is not written).
@@ -752,16 +808,32 @@ def _preview(
                 for p in desired if p in slots
             }
             adds[key] = box_adds
-        if slots is not None and not overwrite:
+        if slots is not None:
             present = [p for p in desired if p in slots]
-            if present and all(
-                {_source_key(e) for e in desired[p]} <= slots[p]["keys"] for p in present
-            ):
+            if overwrite:
+                # Replace changes nothing when every slot it writes already holds
+                # exactly the planned rows (order aside, no extra or unreadable
+                # row). It used to go through y, typed YES and a PUT anyway.
+                same = present and all(
+                    {_source_key(e) for e in desired[p]} == slots[p]["keys"]
+                    and slots[p].get("rows", -1) == len(slots[p]["keys"])
+                    for p in present
+                )
+            else:
+                same = present and all(
+                    {_source_key(e) for e in desired[p]} <= slots[p]["keys"] for p in present
+                )
+            # print(f"DEBUG allow: {target.label()} already set={bool(same)} mode={mode}")
+            if same:
                 target.status = STATUS_UNCHANGED
                 print_result(target, "already set")
                 narrowing.pop(key, None)
                 continue
-        _print_plan(target.label(), mode, desired, box_adds)
+        box_current = None
+        if overwrite and slots is not None:
+            box_current = {p: set(slots[p]["keys"]) for p in desired if p in slots}
+            _REPLACE_CURRENT[key] = box_current
+        _print_plan(target.label(), mode, desired, box_adds, current=box_current)
         for parent in open_now:
             print(caution(f"            {_parent_label(parent)}: open to ANY address now -> after this, only the rows above",
                           stream=sys.stdout))
@@ -787,7 +859,7 @@ def _apply_live(
     """
     narrowing = narrowing or {}
     adds = adds or {}
-    step_banner("[4/4]", "Update allowed sources via the Controller API", boxes(len(confirmed)))
+    step_banner("[3/3]", "Update allowed sources via the Controller API", boxes(len(confirmed)))
     if overwrite and plans:
         begin_replaced_run()
     done = []
@@ -810,17 +882,17 @@ def _apply_live(
             )
             target.status = STATUS_OK
             done.append((target, client))
-            print_result(target, _counts_line(counts, adds.get(_plan_key(target)), overwrite=overwrite))
+            line = _counts_line(counts, adds.get(_plan_key(target)), overwrite=overwrite)
+            # Kept as the report's detail: the report is the run record, and it
+            # used to say nothing about which slots a run changed.
+            target.detail = line
+            print_result(target, line)
             if DEBUG:
                 print(
                     f"      DEBUG allow: {target.label()} counts={counts!r} desired={desired!r}",
                     file=sys.stderr,
                 )
-        except AppliancePutError as exc:
-            _fail(target, str(exc))
-            rollback_prior(done)
-            break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a guard refusal (AppliancePutError) or any other error stops the same way
             _fail(target, str(exc))
             rollback_prior(done)
             break
@@ -879,14 +951,16 @@ def main() -> None:
             missing.append(col.get("fqdn") or col.get("agip") or str(col.get("index")))
     if missing:
         halt("E19", "Allowed sources are missing for: " + ", ".join(missing))
-    clients = login_collectives(collectives, step="[1/4]")
-    selected = select_appliances(clients, step="[2/4]")
+    clients = login_collectives(collectives, step="[1/3]")
+    selected = select_appliances(clients, step="[2/3]")
     overwrite = _prompt_merge_mode(clients, selected)
     plans: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}  # filled by the preview
     # Planned slots that are open to any address today, per box (filled by the preview).
     narrowing: Dict[str, List[str]] = {}
     # Add mode: the rows each box's slots really gain (filled by the preview).
     adds: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+    # Both modes: the planned rows not on each box yet (filled by the preview).
+    fresh: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
 
     def _confirm(waiting) -> bool:
         """Menu 6's own confirm, then the wide-prefix question.
@@ -909,14 +983,18 @@ def main() -> None:
                 print("      Cancelled. Nothing was changed.")
                 return False
         else:
-            answer = input(
-                f"\n      Apply these allowed-source changes to {boxes(len(waiting))} now? [y/N]: "
-            ).strip().lower()
-            if answer not in YES_ANSWERS:
+            if not prompt_yes(f"\n      Apply these allowed-source changes to {boxes(len(waiting))} now? [y/N]: "):
                 return False
         # Ask about wide rows only where they are really being added: a /0
-        # already in a slot was listed again on every Add.
-        wide_from = mine if overwrite else {k: adds.get(k, v) for k, v in mine.items()}
+        # already in a slot was listed again on every Add, and on every Replace
+        # (a third question about rows already there teaches a reflex y).
+        if overwrite:
+            wide_from = {k: fresh.get(k, v) for k, v in mine.items()}
+            kept = [w for w in _wide_rows(mine) if w not in _wide_rows(wide_from)]
+            if kept:
+                print("\n      Wide rows already on the box (kept, not asked about): " + ", ".join(kept), file=sys.stderr)
+        else:
+            wide_from = {k: adds.get(k, v) for k, v in mine.items()}
         if not _confirm_wide_prefixes(wide_from):
             print("      Cancelled. Nothing was changed.")
             return False
@@ -925,7 +1003,7 @@ def main() -> None:
     preview_then_apply(
         selected,
         preview=lambda: _preview(selected, clients, collectives, plans, overwrite=overwrite, narrowing=narrowing,
-                                 adds=adds),
+                                 adds=adds, fresh=fresh),
         apply=lambda go: _apply_live(go, clients, plans, overwrite=overwrite, narrowing=narrowing, adds=adds),
         report=lambda dry, at: _emit_report(collectives, selected, overwrite=overwrite, dry_run=dry, started_at=at),
         prompt="",

@@ -16,7 +16,7 @@ if _APP_DIR not in sys.path:
 
 import config
 from config import YES_ANSWERS
-from core.utils import print_error
+from core.utils import confirm_typed_yes, display_path, print_error, prompt_yes
 
 CONFIG_PATH = os.path.join(_APP_DIR, "config.py")
 
@@ -31,6 +31,7 @@ EDITABLE = (
     ("ALLOW_SOURCES_LOCKOUT_SSH", bool, "abort replace if this host fails new SSH rules"),
     ("ALLOW_SOURCES_LOCKOUT_HTTPS", bool, "abort replace if this host fails Admin/SPA HTTPS rules"),
     ("WRITE_RUN_REPORT", bool, "write reports/*.json"),
+    ("REPORT_KEEP", int, "reports kept per type, oldest deleted (0 = keep all)"),
     ("SSH_TIMEOUT", int, "SSH command timeout (seconds)"),
     ("SSH_PRIME_TIMEOUT", int, "per-address host-key read and DNS wait (skip dead NICs)"),
     ("SSH_AUTH_TIMEOUT", int, "SSH connect/auth timeout (seconds)"),
@@ -94,12 +95,31 @@ def _parse_bool(raw: str, current: bool) -> bool:
     raise ValueError("Enter y/n, true/false, or 1/0")
 
 
+def _int_range_hint(name: str) -> str:
+    """The allowed range for a number setting, as _parse_int checks it, for the "Enter a whole number" message."""
+    if "CONCURRENCY" in name:
+        return " (1-8)"
+    if name == "SSH_PORT":
+        return " (1-65535)"
+    if "TIMEOUT" in name or name.endswith("_WAIT"):
+        return " (1-600)"
+    if "ATTEMPTS" in name or "RETRIES" in name:
+        return " (1-10)"
+    if "DELAY" in name:
+        return " (0-300)"
+    return " (0 or more)"
+
+
 def _parse_int(raw: str, current: int, name: str = "") -> int:
     """Enter keeps the current value. Ranges stop a value that would hang or break a run, such as a 0 timeout or a huge concurrency."""
     s = raw.strip()
     if not s:
         return current
-    n = int(s, 10)
+    try:
+        n = int(s, 10)
+    except ValueError:
+        # Python's own text ("invalid literal for int()...") meant nothing to an operator.
+        raise ValueError("Enter a whole number" + _int_range_hint(name)) from None
     if n < 0:
         raise ValueError("Must be >= 0")
     if "CONCURRENCY" in name:
@@ -157,28 +177,27 @@ def main() -> bool:
             return False
         if raw in ("s", "save"):
             if values.get("INSECURE_API") and not config.INSECURE_API:
-                first = input(
-                    "      INSECURE_API=True skips the Controller CA. Continue? [y/N]: "
-                ).strip().lower()
-                second = input("      Type YES to skip Controller certificate checks: ").strip()
-                if first not in YES_ANSWERS or second != "YES":
+                first_ok = prompt_yes("      INSECURE_API=True skips the Controller CA. Continue? [y/N]: ")
+                # YES is asked only after y (it used to be asked after N too). A wrong
+                # answer asks again (core.utils.confirm_typed_yes); N, Q or Enter cancels.
+                if not first_ok or not confirm_typed_yes(
+                    "      Type YES to skip Controller certificate checks (N cancels): "
+                ):
                     print("      Save cancelled.")
                     continue
             if not values.get("CNSA_STRICT", True) and getattr(config, "CNSA_STRICT", True):
                 # Same kind of downgrade as LAB_MODE and INSECURE_API, so it gets a yes too.
-                confirm = input(
+                if not prompt_yes(
                     "      CNSA_STRICT=False relaxes TLS and SSH for every Controller and box "
                     "(SHA-256 MACs, P-256, AES-128 and TLS 1.3 become possible). Continue? [y/N]: "
-                ).strip().lower()
-                if confirm not in YES_ANSWERS:
+                ):
                     print("      Save cancelled.")
                     continue
             if values.get("LAB_MODE") and not config.LAB_MODE:
-                confirm = input(
+                if not prompt_yes(
                     "      LAB_MODE=True disables SSH host-key checks and STIG floors. "
                     "It does not skip the Controller CA. Continue? [y/N]: "
-                ).strip().lower()
-                if confirm not in YES_ANSWERS:
+                ):
                     print("      Save cancelled.")
                     continue
             with open(CONFIG_PATH, encoding="utf-8") as fh:
@@ -209,7 +228,7 @@ def main() -> bool:
                     pass
                 raise
             # print(f"DEBUG settings: wrote {CONFIG_PATH}")
-            print(f"      Saved {CONFIG_PATH}")
+            print(f"      Saved {display_path(CONFIG_PATH)}")
             # main.py restarts the toolkit (through the launcher) so every module reads the new values.
             return True
         try:

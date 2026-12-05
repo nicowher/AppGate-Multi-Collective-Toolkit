@@ -15,7 +15,9 @@ from config import (
     NTP_VERSION_MIN_PEER,
     NTP_WEAK_KEY_TYPES,
 )
-from core.utils import canonical_ntp_key_type, cnsa_strict, ntp_key_error, write_replaced_snapshot
+from core.utils import cnsa_strict
+from core.reports import write_replaced_snapshot
+from core.ntp_model import canonical_ntp_key_type, ntp_key_error
 
 
 class NtpMixin:
@@ -81,21 +83,15 @@ class NtpMixin:
                 return legacy
         return []
 
-    def peek_ntp(self, appliance_id: str) -> List[str]:
-        """Hostnames currently on the appliance (no keys)."""
-        appliance = self._get_appliance(appliance_id)
-        raw = appliance.get("ntp")
-        servers = self._ntp_list_from_appliance(appliance)
-        if DEBUG:
-            print(
-                f"      DEBUG ntp GET: type={type(raw).__name__} n={len(servers)}",
-                file=sys.stderr,
-            )
-        return [h for h in (self._ntp_hostname(x) for x in servers) if h]
-
     def peek_ntp_state(self, appliance_id: str) -> List[Dict[str, Any]]:
-        """Hostname plus key slot, not the key. Dry run must see a key change."""
+        """Hostname plus key slot, not the key, in the appliance's order.
+
+        Menu 5 uses it for the Current NTP line, the preview's list of removed
+        servers and key changes, and the Add "already set" check.
+        """
         appliance = self._get_appliance(appliance_id)
+        if DEBUG:
+            print(f"      DEBUG ntp GET: type={type(appliance.get('ntp')).__name__}", file=sys.stderr)
         out = []
         for row in self._ntp_list_from_appliance(appliance):
             if not isinstance(row, dict):

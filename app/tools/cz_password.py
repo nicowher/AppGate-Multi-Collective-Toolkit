@@ -8,7 +8,6 @@ the new hash. credentials.json is updated only when every selected box accepts i
 import json
 import os
 import sys
-import tempfile
 import time
 
 _APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +28,7 @@ from core.run import (
     ssh_failure_reason,
 )
 from config import (
+    CREDENTIALS_BACKUP_KEEP,
     CZ_PASSWORD_VERIFY_DELAY,
     DEBUG,
     SSH_CONCURRENCY,
@@ -44,8 +44,16 @@ from core.prompts import (
     collective_for_target,
     prepare_collectives,
 )
-from core.utils import halt, load_credentials, print_error, read_credentials_text, run_tool, write_json_report
-from ssh.client import iter_primed_targets, run_ssh_batch, ssh_password_for
+from core.utils import (
+    halt,
+    load_credentials,
+    print_error,
+    read_credentials_text,
+    run_tool,
+)
+from core.reports import write_json_report
+from ssh.client import run_ssh_batch, ssh_password_for, sshbrute_hint
+from ssh.prime import iter_primed_targets
 from ssh.password import CzPassword
 
 def _fail(target: Target, message: str) -> None:
@@ -54,6 +62,9 @@ def _fail(target: Target, message: str) -> None:
     human = ssh_failure_reason(message)
     if human:
         pass
+    elif "verify" in low and "sshbrute" in low:
+        human = ("Password was probably set, but the check login was blocked: probably SSHBRUTE from this session's "
+                 "own connections. Wait a few minutes, then run menu 4 again.")
     elif "verify" in low:
         human = "Password may be set, but login with the new password failed. Wait and retry."
     else:
@@ -110,13 +121,18 @@ def _apply_live(confirmed: List[Target], collectives: list) -> None:
                 if ln.startswith("STEP_"):
                     print(f"        {ln}", file=sys.stderr)
         if not ok:
+            # The password change ran and then the check login timed out: right
+            # after this run's own connections that is usually SSHBRUTE, not a
+            # failed change, so say so instead of a bare "wait and retry".
+            hint = sshbrute_hint(target)
             print_error(
                 "E13",
                 f"{target.label()}: login verify FAILED",
                 "cz-config set may have applied; SSH with the new password failed.",
-                "Wait and retry menu 4, or SSH manually with ssh_password_new.",
+                (hint[0].upper() + hint[1:] + ". Menu 4 will then log in with the new password.") if hint
+                else "Wait and retry menu 4, or SSH manually with ssh_password_new.",
             )
-            raise RuntimeError("login verify FAILED")
+            raise RuntimeError("login verify FAILED" + (f"; {hint}" if hint else ""))
         target.status = STATUS_OK
         print_result(target, "password changed; login with it verified")
 
@@ -157,7 +173,8 @@ def _emit_report(
                 **report_target_fields(t, hide_addresses=False),
                 "ssh_fqdn": t.ssh_fqdn,
                 "ssh_ip": t.ssh_ip,
-                "login_ok": t.status == STATUS_OK,
+                # The preview logs in to nothing: null, not false, which read as a failed login.
+                "login_ok": None if dry_run else t.status == STATUS_OK,
             }
             for t in selected
         ],
@@ -202,6 +219,13 @@ def _save_passwords(
         print(f"      Could not update credentials.json: {exc}", file=sys.stderr)
         return
     if not isinstance(data, dict):
+        # The boxes already took the new password, so a silent return left the
+        # old one in the file and the next run failed login with no warning.
+        print(
+            f"      Could not update credentials.json: the file is a JSON {type(data).__name__}, not an object. "
+            "The changed boxes now use the NEW password; record it by hand.",
+            file=sys.stderr,
+        )
         return
     done_ids = {t.appliance_id for t in applied}
     pool = list(inventory) if inventory else list(selected)
@@ -280,30 +304,35 @@ def _save_passwords(
             data["ssh_password_new"] = ""
             changed = True
     if not changed:
-        print(
-            "      credentials.json left unchanged. No collective had every box change, "
-            "or no row matched by FQDN.",
-            file=sys.stderr,
-        )
+        # A partial collective already got its own line above; repeating a
+        # generic one (with a cause that did not apply) only confused the reader.
+        if full:
+            print(
+                "      credentials.json left unchanged. No row matched by FQDN: " + ", ".join(sorted(full)) + ".",
+                file=sys.stderr,
+            )
+        elif not partial:
+            print(
+                "      credentials.json left unchanged. No collective had every box change.",
+                file=sys.stderr,
+            )
         return
-    text = json.dumps(data, indent=2) + "\n"
+    # The shared writer in core/credfile.py (menu C uses it too): the file is
+    # made owner-only and checked before it replaces credentials.json, and the
+    # old copy goes to the backup folder. Copying the old mode kept a group- or
+    # world-readable file that way.
+    from core.credfile import backup_file, write_document
+
     try:
-        mode = os.stat(CREDENTIALS_PATH).st_mode & 0o777
-    except OSError:
-        mode = 0o600
-    tmp = ""
+        backup_file(CREDENTIALS_PATH, keep=CREDENTIALS_BACKUP_KEEP)
+    except (OSError, RuntimeError) as exc:
+        # The write below is atomic, so a missing backup does not risk the file;
+        # recording the password the boxes now use matters more.
+        print(f"      No backup of credentials.json ({type(exc).__name__}); saving anyway.", file=sys.stderr)
     try:
-        fd, tmp = tempfile.mkstemp(prefix="credentials.", suffix=".tmp", dir=os.path.dirname(CREDENTIALS_PATH))
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, CREDENTIALS_PATH)
+        # print(f"DEBUG czpw save: writing {os.path.basename(CREDENTIALS_PATH)}")
+        write_document(CREDENTIALS_PATH, data)
     except Exception as exc:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
         # The boxes already run the new password. Say so, or the operator retries with the old one.
         # Only the error type and OS reason are shown; the file text holds passwords.
         reason = getattr(exc, "strerror", None) or type(exc).__name__

@@ -6,14 +6,15 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from api.appgate import AppGateClient
-from config import SSH_LOG_PREVIEW
+from config import API_LOGIN_CONCURRENCY, APPGATE_ADMIN_PORT, SSH_LOG_PREVIEW
 from core.color import fail as color_fail
 from core.color import ok as color_ok
 from core.inventory import STATUS_FAILED, STATUS_PENDING, STATUS_PREVIEW, Target, mark_label_collisions, prompt_exclusions
-from core.utils import OperatorStop, debug_log, halt, print_error, prompt_yes
+from core.utils import OperatorStop, debug_log, halt, print_error, prompt_choice, prompt_yes
 from core.ui import step_banner
 
 ClientMap = Dict[int, AppGateClient]
@@ -86,7 +87,7 @@ def report_target_fields(target: Target, *, label: bool = True, hide_addresses: 
 
     One place, so a new common field is one edit instead of one per tool. A tool
     adds its own fields to the returned dict. hide_addresses=False is for a
-    report that already lists the box's addresses in their own fields (menus 2
+    report that already lists the box's addresses in their own fields (menus 3
     and 4), where hiding them in the error text would hide nothing.
     """
     out: Dict[str, Any] = {}
@@ -110,7 +111,8 @@ def fail_box(target: Target, human: str, message: str, code: str = "") -> None:
 
     record_failure(target, human, message, code)
     print_result(target, human, ok=False)
-    if getattr(_config, "DEBUG", False):
+    # Skipped when the detail is the Failed line's own text: it only repeated it.
+    if getattr(_config, "DEBUG", False) and (message or "").strip() != (human or "").strip():
         print(f"      Details: {target.code} {message}".rstrip(), file=sys.stderr)
 
 
@@ -136,6 +138,9 @@ def rollback_prior(done: list) -> None:
             client.restore_noted(target.appliance_id)
             target.status = STATUS_FAILED
             target.error = "rolled back after a later appliance failed"
+            # A detail written on success (menu 6's slot counts) would read as current.
+            if target.detail:
+                target.detail = f"rolled back; the change had been: {target.detail}"
             print(f"      {target.label()}: rolled back", file=sys.stderr)
         except Exception as exc:
             target.status = STATUS_FAILED
@@ -146,12 +151,39 @@ def rollback_prior(done: list) -> None:
             )
 
 
+class _LoginJob:
+    """One collective's login for the parallel runner. label() names it without any field of the row.
+
+    The runner prints a job's label (DEBUG timing, "Stopping: waiting for ...");
+    the row itself holds the API password, so it is never the job object.
+    """
+
+    def __init__(self, col: Dict[str, Any]) -> None:
+        self.col = col
+        self.idx = int(col["index"])
+
+    def label(self) -> str:
+        """[index] host, as the login lines show it."""
+        return f"[{self.idx}] {self.col.get('fqdn') or self.col.get('agip') or ''}"
+
+
 def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
-    """POST /admin/login per collective. Fail-soft; halt if none succeed."""
+    """POST /admin/login per collective, up to API_LOGIN_CONCURRENCY at a time. Fail-soft; halt if none succeed.
+
+    Logins used to run one after another, so a Controller that did not answer
+    held up every other one for its full timeout. They now run in parallel
+    through the shared runner, each collective's lines printed together.
+    """
+    from core.batch import run_target_batch
+
     step_banner(step, "Log in to each Controller API", f"{len(collectives)} Controller{'s' if len(collectives) != 1 else ''}")
     clients: ClientMap = {}
-    for col in collectives:
-        idx = int(col["index"])
+    ca_only: List[int] = []  # collectives that stopped only on a CA file (E06)
+    lock = threading.Lock()
+
+    def _login_one(job: _LoginJob) -> None:
+        """One collective: log in, or print why not (E06 / E02). Never raises, so the others go on."""
+        col, idx = job.col, job.idx
         user = col.get("api_username") or col.get("admin_username") or ""
         password = col.get("api_password") or col.get("admin_password") or ""
         host = col.get("fqdn") or col.get("agip") or ""
@@ -162,31 +194,61 @@ def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
                 f"[{idx}] LOGIN FAILED: missing api_username/api_password",
                 "Set api_username and api_password (global or per collective).",
             )
-            continue
+            return
         print(f"      [{idx}] {host} as {user}...")
         client = AppGateClient(col.get("fqdn") or "", fallback_ip=col.get("agip") or "")
         try:
             client.login(user, password)
-            clients[idx] = client
+            with lock:
+                clients[idx] = client
             print(f"      [{idx}] {color_ok('Authenticated')}")
         except Exception as exc:
+            from core.ca_pin import CaPinError
+
+            if isinstance(exc, CaPinError):
+                # A CA problem is E06 only: nothing was contacted, so it is not a
+                # login failure (E02) and not "could not reach".
+                with lock:
+                    ca_only.append(idx)
+                print_error("E06", f"[{idx}] {exc}", "INSECURE_API=True skips the file. LAB_MODE does not.")
+                return
             text = str(exc)
-            if "No CA file" in text or "not a CA" in text or "Could not verify permissions" in text:
+            # Hints follow the cause: a Controller that never answered got the
+            # password hints, and a wrong password got the network ones.
+            if "not a CA" in text or "Could not verify permissions" in text:
                 hints = (
                     "Copy the AppGate .cer to the path in the E06 line. No password was sent.",
                     "INSECURE_API=True skips the file. LAB_MODE does not.",
                 )
+            elif text.startswith("Could not reach"):
+                hints = (
+                    f"From this computer: DNS for the FQDN, routing, and any firewall to port {APPGATE_ADMIN_PORT}. "
+                    "No password was sent to an address that did not answer.",
+                )
+            elif "HTTP 401" in text or "HTTP 403" in text:
+                hints = ("Fix api_username / api_password for this collective in menu C, then run again.",)
             else:
                 hints = (
                     "Check api_username/api_password and MFA exemption.",
-                    "Port 8443 /admin. A bad CA file is E06, not a password error.",
+                    f"Port {APPGATE_ADMIN_PORT} /admin. A bad CA file is E06, not a password error.",
                 )
             print_error("E02", f"[{idx}] LOGIN FAILED: {exc}", *hints)
+
+    def _unexpected(job: _LoginJob, exc: BaseException) -> None:
+        """A bug inside one login must not stop the others; say which collective, never its row."""
+        print_error("E02", f"{job.label()} LOGIN FAILED: {type(exc).__name__}: {exc}")
+
+    jobs = [_LoginJob(col) for col in collectives]
+    # print(f"DEBUG login: {len(jobs)} collective(s), up to {API_LOGIN_CONCURRENCY} at a time")
+    run_target_batch(jobs, _login_one, API_LOGIN_CONCURRENCY, _unexpected)
     if not clients:
+        if ca_only and len(ca_only) == len(collectives):
+            # print("DEBUG login: every collective stopped on its CA file")
+            halt("E06", "No Controller could be used: each one is missing a usable CA file (see above)")
         halt(
             "E02",
             "No Controller accepted login",
-            "If E06 printed a certs\\ path, copy the AppGate .cer there. Otherwise check API creds and port 8443.",
+            "Each Controller's reason and next step are shown above.",
         )
     return clients
 
@@ -232,8 +294,14 @@ def select_appliances(
         inventory_out.extend(inventory)
         inventory_out.extend(skipped)
     if inventory:
-        selected = prompt_exclusions(inventory, after_table=(lambda: _print_skipped(skipped)) if skipped else None)
-        selected += _offer_skipped(skipped, listed=True)
+        pick: Dict[str, str] = {}
+        selected = prompt_exclusions(
+            inventory,
+            after_table=(lambda: _print_skipped(skipped)) if skipped else None,
+            skipped_count=len(skipped),
+            skipped_pick=pick,
+        )
+        selected += _offer_skipped(skipped, listed=True, preset=pick.get("raw", ""))
     else:
         selected = _offer_skipped(skipped)
     if not selected:
@@ -249,10 +317,37 @@ def _print_skipped(skipped: List[Target]) -> None:
     print("\n      Skipped for health (not in this run unless you include them):")
     for n, t in enumerate(skipped, 1):
         host = t.ssh_fqdn or t.ssh_ip or "-"
-        print(f"      S{n:<3} {t.label():<32} {host:<26} {color_health(t.health, stream=sys.stdout)}")
+        note = _recent_change_note(t)
+        print(f"      S{n:<3} {t.label():<32} {host:<26} {color_health(t.health, stream=sys.stdout)}{note}")
 
 
-def _offer_skipped(skipped: List[Target], *, listed: bool = False) -> List[Target]:
+def _recent_change_note(target: Target) -> str:
+    """'  (changed 3 min ago; often a short sync)' for a warning/busy box the Controller changed within HEALTH_RECENT_CHANGE_MIN, else ''.
+
+    Every change makes an appliance show warning or busy for a short while,
+    so a box set aside right after a menu run is usually fine. The note only
+    helps the operator decide whether to include it; the box stays set aside.
+    """
+    from datetime import datetime, timezone
+
+    from config import HEALTH_RECENT_CHANGE_MIN
+
+    if str(target.health or "").lower() not in ("warning", "busy") or not target.updated:
+        return ""
+    try:
+        when = datetime.fromisoformat(target.updated.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    minutes = (datetime.now(timezone.utc) - when).total_seconds() / 60
+    # print(f"DEBUG skipped: {target.label()} changed {minutes:.1f} min ago")
+    if not 0 <= minutes <= HEALTH_RECENT_CHANGE_MIN:
+        return ""
+    return f"  (changed {max(1, round(minutes))} min ago; often a short sync)"
+
+
+def _offer_skipped(skipped: List[Target], *, listed: bool = False, preset: str = "") -> List[Target]:
     """Let the operator include boxes set aside for their health, after a confirm. listed: already printed under the table.
 
     They used to vanish behind one "skip ..." line, so a Controller at
@@ -263,7 +358,8 @@ def _offer_skipped(skipped: List[Target], *, listed: bool = False) -> List[Targe
         return []
     if not listed:
         _print_skipped(skipped)
-    raw = input("      Include skipped boxes? (e.g. S1 or S1,S3; Enter for none): ").strip()
+    # preset: S tokens already typed at the appliance prompt (only skipped boxes); the confirm below still applies.
+    raw = preset or input("      Include skipped boxes? (e.g. S1 or S1,S3; Enter for none): ").strip()
     if not raw:
         return []
     picked: List[Target] = []
@@ -301,6 +397,7 @@ def preview_then_apply(
     before_apply: Optional[Callable[[], None]] = None,
     summary: bool = True,
     dry_run_note: bool = True,
+    preview_word: str = "would change",
 ) -> bool:
     """The run flow every changing menu shares: preview, confirm, then the live run.
 
@@ -326,7 +423,7 @@ def preview_then_apply(
     started_at = datetime.now(timezone.utc).isoformat()
     preview()
     if summary:
-        run_summary(selected, preview=True)
+        run_summary(selected, preview=True, preview_word=preview_word)
     report(True, started_at)
     if getattr(_config, "DRY_RUN", False):
         if dry_run_note:
@@ -338,8 +435,7 @@ def preview_then_apply(
     if confirm is not None:
         go = confirm(waiting)
     else:
-        answer = input(f"\n      {prompt.format(boxes=boxes(len(waiting)))} [y/N]: ").strip().lower()
-        go = answer in _config.YES_ANSWERS
+        go = prompt_yes(f"\n      {prompt.format(boxes=boxes(len(waiting)))} [y/N]: ")
     # print(f"DEBUG flow: confirm={go} n={len(waiting)}")
     if not go:
         return False
@@ -381,9 +477,7 @@ def prompt_add_or_replace(
     print(f"  2) {replace_line}")
     if extra:
         print(f"      {extra}")
-    choice = ""
-    while choice not in ("1", "2", "q"):
-        choice = input("Select 1, 2, or Q: ").strip().lower()
+    choice = prompt_choice("Select 1, 2, or Q: ", ("1", "2", "q"))
     if choice == "q":
         print("      Cancelled.")
         raise SystemExit(0)

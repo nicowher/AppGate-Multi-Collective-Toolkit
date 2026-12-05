@@ -3,8 +3,9 @@
 Lives in ``core/``. Step 0 for SNMP credentials and walk-inventory: turn
 credentials.json into a numbered Controller list. `_require` never exits on
 bad input (re-prompt). `_parse_collectives` prefers collectives[]; old
-single-controller files still work. Duplicate FQDNs warn but still run
-(operator may have copied a row).
+single-controller files still work. A duplicate FQDN halts: two rows with the
+same name would log in twice and the later exclude number would not match
+the row the operator sees.
 
 ``prepare_collectives`` inherits omitted keys from top-level, then prompts
 only for gaps. If every collective already has a field, that field is not
@@ -20,21 +21,21 @@ from config import (
     CREDENTIALS_FILENAME,
     DEBUG,
     LAB_MODE,
-    SNMP_MIN_PASSPHRASE_LEN,
-    SNMP_NAME_RE,
     STIG_PASSWORD_MIN_LEN,
 )
-from getpass import getpass
+from core.typeahead import getpass  # clears typed-ahead keys before the hidden prompt
 
+from core.overrides import split_global
+from core.ntp_model import NTP_KEY_NO_MAX, ntp_key_error, ntp_key_no_ok, parse_ntp_servers, resolve_ntp_servers
 from core.utils import (
     REPO_ROOT,
-    expand_exclude_tokens,
     halt,
-    is_valid_host,
-    ntp_key_error,
+    prompt_choice,
     prompt_until_valid,
     prompt_yes,
+    prompt_yes_answer,
 )
+from core.checks import SELECT_HELP, is_valid_host, select_rows
 
 CREDENTIALS_PATH = os.path.join(REPO_ROOT, CREDENTIALS_FILENAME)
 
@@ -45,11 +46,11 @@ COLLECTIVE_OPTIONAL_STR = (
     "ssh_password_new",
     "api_username",
     "api_password",
-    "snmp_user",
-    "snmp_auth",
-    "snmp_priv",
-    "rouser",
 )
+
+# SNMP settings a collectives[] row may set (core.snmp_model checks them). A row
+# that sets one uses only its own value; otherwise the top-level one applies.
+COLLECTIVE_SNMP_KEYS = ("snmp_users", "snmp_system", "snmp_extra_lines")
 
 
 def _require(
@@ -64,7 +65,7 @@ def _require(
     validator=None,
     validator_msg: str = "Enter IPv4, IPv6, or an FQDN (e.g. host.example.com).",
 ) -> str:
-    """Use credentials.json if valid; otherwise keep asking (never exit)."""
+    """Use credentials.json if valid; otherwise keep asking. Q or quit at a visible prompt cancels the tool."""
     return prompt_until_valid(
         creds,
         field,
@@ -92,17 +93,6 @@ def _optional_str(item: dict, key: str) -> str:
             "Write it as a quoted string.",
         )
     return str(val).strip()
-
-
-def _parse_mibs(value: Any) -> List[str]:
-    """MIB list for walks. A non-list is ignored rather than split into characters."""
-    if not isinstance(value, list):
-        return []
-    bad = [x for x in value if not isinstance(x, (str, int)) or isinstance(x, bool)]
-    if bad:
-        # str(None) is "None", which would be walked as a MIB name.
-        halt("E21", "credentials.json mibs must be a list of names", "Remove null, true/false, and nested values.")
-    return [str(x).strip() for x in value if str(x).strip()]
 
 
 def resolve_field(col: dict, creds: dict, key: str) -> str:
@@ -133,110 +123,44 @@ def stig_password_errors(password: str) -> List[str]:
     return errors
 
 
-def resolve_mibs(col: dict, creds: dict) -> List[str]:
-    """The collective's MIB list wins when it is set; otherwise the top-level list."""
-    local = col.get("mibs")
-    if isinstance(local, list) and local:
-        return _parse_mibs(local)
-    return _parse_mibs(creds.get("mibs"))
-
-
-def _reject_controls(label: str, text: str) -> str:
-    """A newline in an NTP field can become a second chrony line."""
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
-        raise ValueError(f"NTP {label} contains a control character")
-    return text
-
-
-# chrony key IDs are unsigned 32-bit and 0 is not a usable key.
-NTP_KEY_NO_MAX = 4294967295
-
-
-def ntp_key_no_ok(text: str) -> bool:
-    """keyNo must be 1-4294967295. 0, a negative or a huge number would be refused by the Controller after the PUT."""
-    value = (text or "").strip()
-    return value.isascii() and value.isdigit() and 1 <= int(value) <= NTP_KEY_NO_MAX
-
-
-def _parse_ntp_servers(value: Any) -> List[Dict[str, str]]:
-    """A bad row must stop the load with a halt. A traceback hides the row the operator has to fix."""
-    try:
-        return _parse_ntp_servers_checked(value)
-    except ValueError as exc:
-        halt(
-            "E12",
-            str(exc),
-            "Each ntp_servers entry must be a hostname or an object with hostname.",
-        )
-
-
-def _parse_ntp_servers_checked(value: Any) -> List[Dict[str, str]]:
-    """Raise on a bad row or a non-array so the caller can halt. Ignoring an object would look like no servers were set.
-
-    The hostname must be an IP or FQDN and keyNo 1-4294967295. key and keyType
-    must be text (a JSON list or number is refused, not turned into its printed
-    form), and the key settings pass ntp_key_error, so a row the push would refuse
-    stops the load here, before any box is changed.
-    """
-    # print(f"DEBUG ntp key fields: types={[(type(i.get('key')).__name__, type(i.get('keyType')).__name__) for i in value if isinstance(i, dict)] if isinstance(value, list) else []}")
-    # print(f"DEBUG ntp rows: n={len(value) if isinstance(value, list) else type(value).__name__}")
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise ValueError("ntp_servers must be an array")
-    out: List[Dict[str, str]] = []
-    for item in value:
-        if isinstance(item, str):
-            host = _reject_controls("hostname", item.strip())
-            if not host:
-                raise ValueError("NTP row is empty")
-            if not is_valid_host(host):
-                raise ValueError(f"NTP hostname is not an IP or FQDN: {host!r}")
-            out.append({"hostname": host, "keyType": "", "keyNo": "", "key": ""})
-            continue
-        if not isinstance(item, dict):
-            raise ValueError("NTP row must be a hostname or an object")
-        host = _reject_controls("hostname", str(item.get("hostname") or "").strip())
-        if not host:
-            raise ValueError("NTP row is missing hostname")
-        if not is_valid_host(host):
-            raise ValueError(f"NTP hostname is not an IP or FQDN: {host!r}")
-        kn = item.get("keyNo")
-        # print(f"DEBUG ntp keyNo: {host} keyNo={kn!r}")
-        if isinstance(kn, (bool, float, list, dict)):
-            raise ValueError(f"NTP keyNo for {host} must be a whole number or text")
-        key_no = "" if kn is None else _reject_controls("keyNo", str(kn).strip())
-        if key_no and not ntp_key_no_ok(key_no):
-            raise ValueError(f"NTP keyNo for {host} must be 1-{NTP_KEY_NO_MAX}")
-        if key_no:
-            key_no = str(int(key_no))  # 007 is key 7
-        for field in ("keyType", "key"):
-            if item.get(field) is not None and not isinstance(item.get(field), str):
-                raise ValueError(f"NTP {field} for {host} must be text")
-        key_type = _reject_controls("keyType", (item.get("keyType") or "").strip())
-        key = _reject_controls("key", (item.get("key") or "").strip())
-        problem = ntp_key_error(host, key_type, key_no, key)
-        if problem:
-            raise ValueError(problem)
-        out.append({"hostname": host, "keyType": key_type, "keyNo": key_no, "key": key})
-    return out
-
-
 def resolve_allowed_sources(col: dict, creds: dict) -> Dict[str, list]:
-    """An empty row inherits the global map. A missing map stays empty so the tool halts before login."""
+    """The allowed_sources map a collective uses. An empty row inherits the global map; a missing map stays empty so the tool halts before login.
+
+    A collective map with the "global" entry in any slot (core.overrides)
+    starts from the global map: slots it does not name keep the global rows, a
+    slot with "global" gets the global rows plus its own (the same row is not
+    listed twice), and a slot without it replaces only that slot. Without
+    "global" anywhere the collective map replaces the global one, as before.
+    A map with no rows at all inherits the global map, like a missing one.
+    """
+    from core.overrides import allow_row_key, has_global_slot, overlay_allowed
+
     local = col.get("allowed_sources")
-    if isinstance(local, dict) and local:
-        return local
     top = creds.get("allowed_sources")
-    return top if isinstance(top, dict) else {}
+    top = top if isinstance(top, dict) else {}
+    if isinstance(local, dict) and local:
+        if has_global_slot(local):
+            return overlay_allowed(top, local, allow_row_key)
+        if _has_own_rows(local):
+            return local
+        # A map left with no rows (menu C after deleting the last one, e.g.
+        # {"all": {"ssh": []}}) inherits, as menu C says ("No rows here, so the
+        # global map is used"). Treating it as the collective's own map gave
+        # menu 6 nothing to apply and an E08 on every box.
+        # print("DEBUG allow: collective map has no rows; using the global map")
+    return top
 
 
-def resolve_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
-    """The collective's NTP list wins when it is non-empty; otherwise top-level. Both go through the same row checks, and a bad row halts with E12."""
-    local = col.get("ntp_servers")
-    if isinstance(local, list) and local:
-        return _parse_ntp_servers(local)
-    return _parse_ntp_servers(creds.get("ntp_servers"))
+def _has_own_rows(allowed: Dict[str, Any]) -> bool:
+    """True when an allowed_sources map holds at least one row in any type's slot (the "global" entry is not a row)."""
+    from core.overrides import split_global
+
+    for block in allowed.values():
+        if isinstance(block, dict):
+            for rows in block.values():
+                if isinstance(rows, list) and split_global(rows)[1]:
+                    return True
+    return False
 
 
 def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
@@ -251,7 +175,10 @@ def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
     )
     servers = []
     while True:
-        host = input("      hostname: ").strip()
+        host = input("      hostname (Q cancels): ").strip()
+        if host.lower() in ("q", "quit"):
+            # Before login nothing has been sent; Ctrl+C was the only way out.
+            _cancel_before_login()
         if not host:
             if servers:
                 break
@@ -301,12 +228,17 @@ def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:
 
 
 def _row_from_item(item: dict) -> Dict[str, Any]:
-    """Normalize one collectives[] row, or a single-Controller file. Old admin_* keys map to api_* so older files still load."""
+    """Normalize one collectives[] row, or a single-Controller file. Old admin_* keys map to api_* so older files still load.
+
+    Why this is easy to misuse: a missing api_password falls through to the
+    old admin_password key. It used to go through str(), so a JSON true, a
+    decimal or a list became the password text and the prompt never asked. It
+    now goes through _optional_str like every other field; the value is never printed.
+    """
     row: Dict[str, Any] = {
         "fqdn": str(item.get("fqdn") or item.get("hostname") or "").strip(),
         "agip": str(item.get("agip") or "").strip(),
-        "mibs": _parse_mibs(item.get("mibs")),
-        "ntp_servers": _parse_ntp_servers(item.get("ntp_servers")),
+        "ntp_servers": parse_ntp_servers(item.get("ntp_servers")),
         "ssh_host_keys": item.get("ssh_host_keys", item.get("ssh_host_key")),
     }
     for key in COLLECTIVE_OPTIONAL_STR:
@@ -314,10 +246,17 @@ def _row_from_item(item: dict) -> Dict[str, Any]:
     if not row.get("api_username"):
         row["api_username"] = _optional_str(item, "admin_username")
     if not row.get("api_password"):
-        row["api_password"] = str(item.get("admin_password") or "")
+        # print(f"DEBUG row: admin_password type={type(item.get('admin_password')).__name__}")
+        # Same rule as every other row field: true/false or a decimal stops
+        # with E21, a list or object reads as empty (inherit or prompt).
+        row["api_password"] = _optional_str(item, "admin_password")
     src = item.get("allowed_sources")
     if isinstance(src, dict) and src:
         row["allowed_sources"] = src
+    for key in COLLECTIVE_SNMP_KEYS:
+        # Kept as written; core.snmp_model checks them when a tool needs SNMP.
+        if item.get(key) not in (None, "", [], {}):
+            row[key] = item[key]
     return row
 
 
@@ -325,16 +264,25 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
     """Turn credentials into a numbered list of Controllers.
 
     Prefer collectives[]. Required: fqdn (prompted). agip optional but preferred
-    for IP fallback. Extra keys (ssh_*, snmp_*, mibs, ssh_password_new) are
-    kept if present; omitted keys inherit top-level via resolve_field.
+    for IP fallback. Extra keys (ssh_*, ssh_password_new, snmp_users,
+    snmp_system, snmp_extra_lines) are kept if present; omitted keys inherit
+    top-level via resolve_field (SNMP: core.snmp_model.resolve_snmp).
     allowed_sources on a collective row is copied (was dropped, which caused E19).
     """
     raw = creds.get("collectives")
     rows: List[Dict[str, Any]] = []
     if isinstance(raw, list) and raw:
-        for item in raw:
+        for pos, item in enumerate(raw, 1):
             if not isinstance(item, dict):
-                continue
+                # Skipping it shifted every later Controller's number, so menu C
+                # (which counts every entry) and the tools disagreed and an
+                # exclude number could skip the wrong Controller.
+                # print(f"DEBUG collectives: entry {pos} is {type(item).__name__}")
+                halt(
+                    "E21",
+                    f"credentials.json collectives entry {pos} is a JSON {type(item).__name__}, not an object",
+                    "Each entry must be an object such as {\"fqdn\": \"ctrl.example.com\"}. Fix or remove that entry.",
+                )
             rows.append(_row_from_item(item))
     else:
         rows.append(_row_from_item(creds))
@@ -387,13 +335,15 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
             "agip": agip,
             "api_username": user,
             "api_password": password,
-            "mibs": list(row.get("mibs") or []),
             "ntp_servers": list(row.get("ntp_servers") or []),
         }
         for key in COLLECTIVE_OPTIONAL_STR:
             entry[key] = _optional_str(row, key)
         if isinstance(row.get("allowed_sources"), dict) and row["allowed_sources"]:
             entry["allowed_sources"] = row["allowed_sources"]
+        for snmp_key in COLLECTIVE_SNMP_KEYS:
+            if snmp_key in row:
+                entry[snmp_key] = row[snmp_key]
         host_keys = row.get("ssh_host_keys")
         if host_keys is None:
             host_keys = row.get("ssh_host_key") or creds.get("ssh_host_keys") or creds.get("ssh_host_key")
@@ -419,17 +369,18 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
                 print(f"        {col['index']}) {col['fqdn']}{extra}")
             out = _exclude_collectives(out)
             if not out:
+                # Guard only: the prompt already refuses an answer that keeps nothing.
                 halt(
                     "E05",
                     "Nothing left after excluding collectives",
-                    "Press Enter to keep all Controllers, or exclude fewer numbers/FQDNs.",
+                    "Press Enter to keep all Controllers, or skip fewer numbers/FQDNs.",
                 )
-            more_yes = prompt_yes(
-                "      Add another Controller besides those in the file? [y/N]: "
+            more_yes = _ask_add_another(
+                "      Add another Controller besides those in the file? [y/N/Q]: "
             )
             first_ask = False
         else:
-            more_yes = prompt_yes("      Add another Controller? [y/N]: ")
+            more_yes = _ask_add_another("      Add another Controller? [y/N/Q]: ")
         if not more_yes:
             break
         used = set()
@@ -441,15 +392,61 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
         nxt = max(used or {0}) + 1
         while nxt in used:
             nxt += 1
-        _add(nxt, _row_from_item({}))
+        fqdn = _ask_added_fqdn(nxt)
+        if not fqdn:
+            # Enter dropped this Controller; ask "Add another" again.
+            continue
+        row = _row_from_item({})
+        row["fqdn"] = fqdn
+        _add(nxt, row)
     return out
 
 
-def _exclude_collectives(cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Same idea as appliance exclude: Enter keeps all. Tokens: index, range, FQDN/IP.
+def _cancel_before_login() -> None:
+    """Q at a prompt before login: nothing has been done yet, so stop the tool quietly (same as the collectives prompt)."""
+    print("      Cancelled.")
+    raise SystemExit(0)
 
-    A comma part that matches no collective is listed and the question is asked
-    again, so a typo cannot leave a Controller in the run unnoticed.
+
+def _ask_add_another(prompt: str) -> bool:
+    """y adds a Controller, Enter or N goes on, Q cancels the run.
+
+    prompt_yes alone reads q as No, so an operator who typed q to stop got a
+    login and a run instead.
+    """
+    raw = input(prompt)
+    if raw.strip().lower() in ("q", "quit"):
+        _cancel_before_login()
+    # Control characters still cancel through prompt_yes's own rule.
+    return prompt_yes_answer(raw)
+
+
+def _ask_added_fqdn(i: int) -> str:
+    """FQDN of a Controller added at the prompt. Enter drops it (""), Q cancels the run.
+
+    The shared field prompt only repeats until a valid host is typed, which
+    left Ctrl+C as the only way out of a Controller added by mistake.
+    """
+    while True:
+        raw = input(f"Collective {i} Controller FQDN (Enter skips; Q cancels): ").strip()
+        if not raw:
+            print("      Not added.")
+            return ""
+        if raw.lower() in ("q", "quit"):
+            _cancel_before_login()
+        if is_valid_host(raw):
+            # print(f"DEBUG collectives: added controller index={i}")
+            return raw
+        print("      Enter the Controller admin FQDN (e.g. ctrl-a.example.com).", file=sys.stderr)
+
+
+def _exclude_collectives(cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Which collectives run: Enter keeps all, -1,3 skips, +2 runs only those (core.checks.select_rows).
+
+    The same rules as the appliance prompt. A comma part that matches no
+    collective is listed and the question is asked again, so a typo cannot
+    leave a Controller in the run unnoticed; an answer that keeps none is
+    asked again too.
     """
     if len(cols) < 2:
         return cols
@@ -464,39 +461,35 @@ def _exclude_collectives(cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         keys.discard("")
         return keys
 
-    all_keys = set().union(*(_keys(c) for c in cols))
+    keys = [_keys(c) for c in cols]
+    print(f"      {SELECT_HELP} Numbers, ranges, FQDN or IP.")
     while True:
-        raw = input(
-            "      Exclude collectives (e.g. 1,3 or 1-3 or FQDN; Enter for all; Q cancels): "
-        ).strip()
+        raw = input("      Collectives (Enter for all; Q cancels): ").strip()
         if not raw:
             return cols
         if raw.lower() in ("q", "quit"):
             # Ctrl+C was the only way out; Q now cancels like the other prompts (nothing done yet).
             print("      Cancelled.")
             raise SystemExit(0)
-        # print(f"DEBUG collectives: exclude raw={raw!r}")
+        # print(f"DEBUG collectives: select raw={raw!r}")
         try:
-            tokens = expand_exclude_tokens(raw)
+            kept_idx, unmatched, only = select_rows(raw, keys)
         except ValueError as exc:
             print(f"      {exc}", file=sys.stderr)
             continue
-        if not tokens:
-            print("      Nothing to exclude was entered. Press Enter to keep all, or list collectives.", file=sys.stderr)
+        if unmatched:
+            print(f"      No collective matches: {', '.join(unmatched)}. Enter the list again.", file=sys.stderr)
             continue
-        unmatched = [
-            part.strip() for part in raw.split(",")
-            if part.strip() and not (expand_exclude_tokens(part) & all_keys)
-        ]
-        if not unmatched:
-            break
-        print(f"      No collective matches: {', '.join(unmatched)}. Enter the list again.", file=sys.stderr)
-    kept: List[Dict[str, Any]] = []
-    for col in cols:
-        if tokens & _keys(col):
+        if not kept_idx:
+            print("      That leaves no collective to run. Enter the list again.", file=sys.stderr)
+            continue
+        break
+    kept = [cols[i] for i in kept_idx]
+    for i, col in enumerate(cols):
+        if only and i in kept_idx:
+            print(f"      Running collective {col.get('index')} {col.get('fqdn')}", flush=True)
+        elif not only and i not in kept_idx:
             print(f"      Excluding collective {col.get('index')} {col.get('fqdn')}", flush=True)
-            continue
-        kept.append(col)
     return kept
 
 
@@ -530,9 +523,10 @@ def _prompt_cred_scope(count: int) -> str:
     print("  1) Global (same for every collective)")
     print("  2) Per collective")
     print("  3) Global, then override selected collectives")
-    choice = ""
-    while choice not in ("1", "2", "3"):
-        choice = input("Select 1, 2, or 3: ").strip()
+    # Shared choice prompt: a typo says "Choose 1, 2, 3 or Q." instead of a silent re-ask.
+    choice = prompt_choice("Select 1, 2, 3, or Q: ", ("1", "2", "3", "q"))
+    if choice == "q":
+        _cancel_before_login()
     return {"1": "global", "2": "per", "3": "override"}[choice]
 
 
@@ -565,12 +559,15 @@ def _field_filled(bucket: dict, key: str, *, min_len: int = 0) -> bool:
 
 
 def _secret_keys(*, need_ssh: bool, need_snmp: bool, need_new_password: bool) -> List[str]:
-    """Secret fields this tool needs, so a tool never prompts for secrets it does not use."""
+    """Secret fields this tool prompts for, so a tool never asks for secrets it does not use.
+
+    SNMP users are not prompted: a list of users with their own passphrases
+    and views is set in menu C. need_snmp only makes prepare_collectives load
+    and check them (require_snmp_settings).
+    """
     keys: List[str] = []
     if need_ssh:
         keys.extend(("ssh_username", "ssh_password"))
-    if need_snmp:
-        keys.extend(("snmp_user", "snmp_auth", "snmp_priv"))
     if need_new_password:
         keys.append("ssh_password_new")
     return keys
@@ -582,12 +579,6 @@ def _col_secrets_ready(
     """Ready means the prompt can be skipped. Priv is required with auth so a missing passphrase is asked here, not at hash time."""
     if need_ssh and not (
         _field_filled(col, "ssh_username") and _field_filled(col, "ssh_password")
-    ):
-        return False
-    if need_snmp and not (
-        _field_filled(col, "snmp_user")
-        and _field_filled(col, "snmp_auth", min_len=SNMP_MIN_PASSPHRASE_LEN)
-        and _field_filled(col, "snmp_priv", min_len=SNMP_MIN_PASSPHRASE_LEN)
     ):
         return False
     if need_new_password:
@@ -612,12 +603,7 @@ def _global_skip_keys(
     for key in _secret_keys(
         need_ssh=need_ssh, need_snmp=need_snmp, need_new_password=need_new_password
     ):
-        min_len = SNMP_MIN_PASSPHRASE_LEN if key in ("snmp_auth", "snmp_priv") else 0
-        if key == "snmp_priv":
-            if all(_field_filled(c, "snmp_priv", min_len=min_len) for c in collectives):
-                skip.add(key)
-            continue
-        if all(_field_filled(c, key, min_len=min_len) for c in collectives):
+        if all(_field_filled(c, key) for c in collectives):
             skip.add(key)
     return skip
 
@@ -641,35 +627,6 @@ def _fill_secret_fields(
         if "ssh_password" not in skip:
             bucket["ssh_password"] = _require(
                 bucket, "ssh_password", f"{label} SSH Password", sensitive=True
-            )
-    if need_snmp:
-        if "snmp_user" not in skip:
-            bucket["snmp_user"] = _require(
-                bucket,
-                "snmp_user",
-                f"{label} SNMP User",
-                pattern=SNMP_NAME_RE,
-                pattern_msg="Use 1-32 letters, digits, underscore, dot, or hyphen.",
-            )
-        if "snmp_auth" not in skip:
-            bucket["snmp_auth"] = _require(
-                bucket,
-                "snmp_auth",
-                f"{label} SNMP Auth",
-                sensitive=True,
-                min_len=SNMP_MIN_PASSPHRASE_LEN,
-                validator=snmp_secret_ok,
-                validator_msg="No spaces or control characters in an SNMP passphrase.",
-            )
-        if "snmp_priv" not in skip:
-            bucket["snmp_priv"] = _require(
-                bucket,
-                "snmp_priv",
-                f"{label} SNMP Priv",
-                sensitive=True,
-                min_len=SNMP_MIN_PASSPHRASE_LEN,
-                validator=snmp_secret_ok,
-                validator_msg="No spaces or control characters in an SNMP passphrase.",
             )
     if need_new_password and "ssh_password_new" not in skip:
         bucket["ssh_password_new"] = _require_new_password(bucket, label)
@@ -706,20 +663,6 @@ def _clear_secret_fields(
         col[key] = ""
 
 
-def promote_shared_fields(creds: dict, keys: tuple) -> None:
-    """If top-level is empty and every collective has the key, copy the first."""
-    raw = creds.get("collectives")
-    rows = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
-    if not rows:
-        return
-    for key in keys:
-        if str(creds.get(key) or "").strip():
-            continue
-        vals = [_optional_str(r, key) for r in rows]
-        if vals and all(vals):
-            creds[key] = vals[0]
-
-
 def prepare_collectives(
     creds: dict,
     collectives: List[Dict[str, Any]],
@@ -742,37 +685,48 @@ def prepare_collectives(
         need_new_password=need_new_password,
     )
     if need_snmp:
-        require_snmp_settings(out)
+        require_snmp_settings(creds, out)
     return out
 
 
-def snmp_secret_ok(value: str) -> bool:
-    """A passphrase goes into the walk's snmp.conf as one token. A space cuts it short; CR or LF adds a directive."""
-    return bool(value) and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+def snmp_config(col: Dict[str, Any]) -> Any:
+    """A collective's loaded SNMP configuration (core.snmp_model.SnmpConfig), set by require_snmp_settings; empty when not loaded.
+
+    One accessor for menu 1 and menu 2, so both read the same object the
+    loader checked.
+    """
+    from core.snmp_model import SnmpConfig
+
+    return col.get("snmp") or SnmpConfig()
 
 
-def snmp_setting_errors(col: Dict[str, Any]) -> List[str]:
-    """Problems with one collective's SNMP user and passphrases. Names fields only, never the values."""
-    label = f"collective {col.get('index', '?')} ({col.get('fqdn') or 'no FQDN'})"
-    errors = []
-    user = str(col.get("snmp_user") or "")
-    if user and not re.fullmatch(SNMP_NAME_RE, user):
-        errors.append(
-            f"{label}: snmp_user must be 1-32 letters, digits, underscore, dot, or hyphen (USM limit)."
-        )
-    for key in ("snmp_auth", "snmp_priv"):
-        value = str(col.get(key) or "")
-        if value and not snmp_secret_ok(value):
-            errors.append(f"{label}: {key} contains a space or a control character.")
-    return errors
+def require_snmp_settings(creds: dict, collectives: List[Dict[str, Any]]) -> None:
+    """Load each collective's SNMP users, system info and extra lines into col["snmp"]; stop before login on a problem.
 
+    E21 lists every bad value (field names only, never a passphrase). A
+    collective with no SNMP users stops with E25: menu 1 and menu 2 have
+    nothing to push or walk with, and a Replace would delete every user.
+    """
+    from core.snmp_model import resolve_snmp
 
-def require_snmp_settings(collectives: List[Dict[str, Any]]) -> None:
-    """Stop before login when any collective's SNMP settings would fail on the box or in the walk."""
-    errors = [msg for col in collectives for msg in snmp_setting_errors(col)]
-    # print(f"DEBUG snmp settings: errors={len(errors)}")
+    errors: List[str] = []
+    missing: List[str] = []
+    for col in collectives:
+        label = f"collective {col.get('index', '?')} ({col.get('fqdn') or 'no FQDN'})"
+        try:
+            cfg = resolve_snmp(col, creds)
+        except ValueError as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        if not cfg.users:
+            missing.append(label)
+        col["snmp"] = cfg
+    # print(f"DEBUG snmp settings: errors={len(errors)} missing={len(missing)}")
     if errors:
         halt("E21", "SNMP settings in credentials.json cannot be used", *errors)
+    if missing:
+        halt("E25", "No SNMP users for " + ", ".join(missing),
+             "Add SNMP users in menu C (Global defaults or the collective).")
 
 
 def _prepare_collectives(
@@ -802,16 +756,10 @@ def _prepare_collectives(
         for key in COLLECTIVE_OPTIONAL_STR:
             if not (col.get(key) or "").strip():
                 inherited = resolve_field(col, creds, key)
-                if (
-                    key in ("snmp_auth", "snmp_priv")
-                    and inherited
-                    and len(inherited) < SNMP_MIN_PASSPHRASE_LEN
-                ):
-                    inherited = ""
                 col[key] = inherited
-        if not col.get("mibs"):
-            col["mibs"] = resolve_mibs(col, creds)
-        if not col.get("ntp_servers"):
+        # Empty inherits the global list; a list with the "global" entry is
+        # merged now, so no tool after this sees the bare "global" text.
+        if not col.get("ntp_servers") or split_global(col["ntp_servers"])[0]:
             col["ntp_servers"] = resolve_ntp_servers(col, creds)
 
     flags = {
@@ -857,11 +805,26 @@ def _prepare_collectives(
         _copy_secret_fields(creds, col, skip=skip, **flags)
 
     if scope == "override":
-        raw = input(
-            "      Re-enter secrets for which collectives? "
-            "(e.g. 1,3,4; Enter = all keep global): "
-        ).strip()
-        tokens = {part.strip().lower() for part in raw.split(",") if part.strip()}
+        known = set()
+        for col in collectives:
+            known.add(str(col.get("index") or "").lower())
+            known.add((col.get("fqdn") or "").lower())
+        known.discard("")
+        while True:
+            raw = input(
+                "      Re-enter secrets for which collectives? "
+                "(e.g. 1,3,4; Enter = all keep global; Q cancels): "
+            ).strip()
+            if raw.lower() in ("q", "quit"):
+                # Q was read as a collective name and asked again; nothing is done yet.
+                _cancel_before_login()
+            tokens = {part.strip().lower() for part in raw.split(",") if part.strip()}
+            # A token that names no collective was silently ignored, so a typo meant
+            # nobody got new secrets. Ask again and name it.
+            unknown = sorted(tokens - known)
+            if not unknown:
+                break
+            print(f"      No collective {', '.join(unknown)}. Use a number or FQDN from the list.", file=sys.stderr)
         for col in collectives:
             keys = {
                 str(col.get("index") or "").lower(),
@@ -871,7 +834,7 @@ def _prepare_collectives(
                 continue
             print(
                 f"      Collective {col.get('index')} {col.get('fqdn')}: "
-                "re-enter SSH/SNMP (others keep global).",
+                "re-enter its secrets (others keep global).",
                 flush=True,
             )
             _clear_secret_fields(col, **flags)

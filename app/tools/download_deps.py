@@ -15,12 +15,8 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from config import DEBUG, VENDOR_PACKAGES
-from core.utils import (
-    VENDOR_DIR,
-    download_vendor_wheels,
-    print_error,
-    upgrade_vendor_packages,
-)
+from core.utils import print_error
+from core.vendor import VENDOR_DIR, download_vendor_wheels, upgrade_vendor_packages
 
 
 def main() -> None:
@@ -43,10 +39,10 @@ def main() -> None:
 
 
 def upgrade_main() -> None:
-    """Menu U: reinstall the pinned set into vendor/site. A newer release is not taken."""
+    """Menu U: install the pinned set into vendor/site.new; the next start swaps it in. A newer release is not taken."""
     # print("DEBUG deps: reinstall pinned vendor set")
     if DEBUG:
-        print(f"      DEBUG deps: pip install --upgrade {VENDOR_PACKAGES}", file=sys.stderr)
+        print(f"      DEBUG deps: reinstall the pinned set {VENDOR_PACKAGES} into vendor/site", file=sys.stderr)
     try:
         upgrade_vendor_packages()
     except Exception as exc:
@@ -56,7 +52,8 @@ def upgrade_main() -> None:
             "Menu U needs network. On air-gap use menu D wheels instead.",
         )
         sys.exit(1)
-    print("Pinned vendor set reinstalled into vendor/site.", file=sys.stderr)
+    # Not "reinstalled": the new set is staged and replaces vendor/site at the next start.
+    print("Pinned vendor set installed into vendor/site.new. Restart the toolkit to switch to it.", file=sys.stderr)
 
 
 if __name__ == "__main__":

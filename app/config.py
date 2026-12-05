@@ -8,17 +8,22 @@ import warnings
 # Why SHA-512 + AES-256: SHA-512 is the strongest hash this SNMPv3 path and
 # current SolarWinds can both do. Privacy stays AES-256 CFB (not GCM).
 # CNSA 2.0 also wants AES-GCM, which this appliance SNMP stack does not offer.
-# All three paths must use the same trio or walks fail with digest errors:
-#   1. createUser line (api/appgate.py)
+# These are the defaults for an SNMP user that sets no auth_protocol / priv_protocol
+# of its own (credentials.json snmp_users). One table, core/snmp_model.py, gives
+# every path its spelling, so createUser, RFC 3414 localization and the walk
+# client always agree for each user:
+#   1. createUser line (api/snmp.py)
 #   2. RFC 3414 localization (core/snmp_hashgen.py)
 #   3. walk client (core/snmp_validate.py / tools/snmp_walk.py)
 #
 # If you still see "Wrong SNMP PDU digest" after a password change, it is
 # usually stale usmUser in /var/lib/snmp (step 7), not these algorithm names.
-# Older appliances that only do SHA-1/AES-128 need a coordinated change of
-# all three values below (not recommended for regulated environments).
+# A monitoring system that needs other algorithms (another org's SolarWinds) gets
+# them on its own user: auth_protocol / priv_protocol in that snmp_users entry
+# (MD5, SHA-1 and DES only with LAB_MODE on). RFC 3414 localization uses the
+# hash that belongs to SNMP_AUTH_PROTOCOL (core/snmp_model.py), so there is no
+# separate hash setting to keep in step.
 # ============================================================================
-SNMP_HASH_ALGO = "sha512"
 SNMP_AUTH_PROTOCOL = "SHA512"
 SNMP_PRIV_PROTOCOL = "AES256"
 # CNSA 2.0 / DISA: do not localize with MD5 or SHA-1.
@@ -32,49 +37,6 @@ SNMP_MIN_PASSPHRASE_LEN = SNMP_MIN_PASSPHRASE_LEN_LAB
 RFC3414_KDF_LEN = 1048576
 # DISA: do not leave SNMPv1/v2c community strings in the pushed config.
 STRIP_V1V2_COMMUNITIES = True
-
-# ============================================================================
-# pysnmp Protocol Objects
-# ============================================================================
-# Lazy-imported to avoid hard failures on systems without pysnmp installed.
-# Falls back to raw OID tuples if the import fails.
-# ============================================================================
-def get_auth_protocol():
-    """Walk auth object for SNMP_HASH_ALGO. createUser and localization use the same setting."""
-    table = {
-        "sha256": ("usmHMAC192SHA256AuthProtocol", (1, 3, 6, 1, 6, 3, 10, 1, 1, 5)),
-        "sha384": ("usmHMAC256SHA384AuthProtocol", (1, 3, 6, 1, 6, 3, 10, 1, 1, 6)),
-        "sha512": ("usmHMAC384SHA512AuthProtocol", (1, 3, 6, 1, 6, 3, 10, 1, 1, 7)),
-    }
-    name, oid = table.get(SNMP_HASH_ALGO, table["sha512"])
-    for mod in ("pysnmp.hlapi.v3arch.asyncio", "pysnmp.hlapi"):
-        try:
-            module = __import__(mod, fromlist=[name])
-        except ImportError:
-            continue
-        obj = getattr(module, name, None)
-        if obj is not None:
-            return obj
-    return oid
-
-def get_priv_protocol():
-    """Walk privacy object for SNMP_PRIV_PROTOCOL. Same token as createUser."""
-    table = {
-        "AES": ("usmAesCfb128Protocol", (1, 3, 6, 1, 6, 3, 10, 1, 2, 4)),
-        "AES128": ("usmAesCfb128Protocol", (1, 3, 6, 1, 6, 3, 10, 1, 2, 4)),
-        "AES192": ("usmAesCfb192Protocol", (1, 3, 6, 1, 4, 1, 9, 12, 6, 1, 101)),
-        "AES256": ("usmAesCfb256Protocol", (1, 3, 6, 1, 4, 1, 9, 12, 6, 1, 102)),
-    }
-    name, oid = table.get(SNMP_PRIV_PROTOCOL, table["AES256"])
-    for mod in ("pysnmp.hlapi.v3arch.asyncio", "pysnmp.hlapi"):
-        try:
-            module = __import__(mod, fromlist=[name])
-        except ImportError:
-            continue
-        obj = getattr(module, name, None)
-        if obj is not None:
-            return obj
-    return oid
 
 def silence_third_party_warnings() -> None:
     """Hide pysnmp/cryptography CFB noise unless DEBUG is on.
@@ -128,18 +90,23 @@ SSH_KNOWN_HOSTS_MODE = 0o600
 SSH_CONCURRENCY = 5
 # Stay under the appliance SSHBRUTE hit count (10 / 300s) so a wrong password fails before lockout.
 SSH_AUTH_FAIL_CAP = 8
-# Parallel SNMP walks (menu 3 inventory + credentials step 8). One validator per worker.
+# Parallel SNMP walks (menu 2 inventory + menu 1 step 8). One validator per worker.
 WALK_CONCURRENCY = 5
 # Lab troubleshooting: full JSON dump to the console at end of run (no passwords/tokens).
 # DISA: keep False in production so engine IDs / inventory stay off the console.
 DEBUG = False
 # Write timestamped reports/*.json; console dump only if DEBUG is on.
 WRITE_RUN_REPORT = True
+# How many reports of each type (and pre-change folders under reports/replaced)
+# to keep; the oldest are deleted when a new one is written. 0 keeps every one.
+# Reports hold site data (hostnames, addresses, pre-change configs), so they
+# should not pile up on the operator's PC.
+REPORT_KEEP = 50
 # Unix mode for new report files (owner read/write only). Windows ignores most bits.
 REPORT_FILE_MODE = 0o600
 # When True: preview still runs, Apply is not offered. False: preview, then Apply.
 DRY_RUN = False
-# When True: menu 1 live push skips step 8 walk. Menu 3 is unchanged.
+# When True: menu 1 live push skips step 8 walk. Menu 2 is unchanged.
 SKIP_CREDENTIAL_WALK = False
 # API only. Does not change SSH host keys or STIG checks. Default off.
 # True: do not require certs/<host>.pem and do not verify the Controller cert.
@@ -182,6 +149,12 @@ API_ERROR_BODY_PREVIEW = 500
 # a stale If-Match with 409 or 412; the AppGate API does not document it. Then a
 # short value such as 30 is reasonable.
 APPLIANCE_PUT_REUSE_SEC = 0
+# Seconds the preview's GET of an appliance may stand in for the live step's
+# GET of the same appliance (once, and only when it carries a version or ETag
+# for If-Match). It saves one Controller round trip per box after the preview.
+# Same caveat as APPLIANCE_PUT_REUSE_SEC: off (0) until a live test shows the
+# Controller refuses a PUT whose If-Match is stale (409 or 412).
+APPLIANCE_GET_REUSE_SEC = 0
 # DEBUG-only reply snippets (version probe, status retry): short, and redacted first.
 DEBUG_BODY_PREVIEW = 160
 SSH_LOG_PREVIEW = 300
@@ -200,25 +173,27 @@ ENGINE_ID_MAX_OCTETS = 32
 # Accepted answers for yes/no prompts (Add another Controller, Walk another IP).
 YES_ANSWERS = ("y", "yes")
 NO_ANSWERS = ("n", "no")
-# CLI menu first-arg aliases → 1 SNMP | 2 acas | 3 walk | 4 cz-password | 5 ntp | 6 allow-sources | c settings | d deps | u pip-upgrade | q quit
+# CLI menu first-arg aliases → 1 SNMP | 2 walk | 3 acas | 4 cz-password | 5 ntp | 6 allow-sources | c credentials | s settings | d deps | u pip-upgrade | q quit
 MENU_CHOICE_ALIASES = {
     "1": "1",
     "configure": "1",
-    "credential": "1",
-    "credentials": "1",
+    # "credential(s)" names menu C (Credentials), not menu 1; menu 1 is "snmp".
+    "snmp": "1",
+    "snmp-config": "1",
     "snmp-credential": "1",
     "snmp-credentials": "1",
     "main": "1",
+    # Menu 2 is the SNMP walk (next to SNMP configuration); menu 3 is ACAS scan prep.
     "2": "2",
-    "acas": "2",
-    "harden": "2",
-    "unharden": "2",
-    "reharden": "2",
-    "deharden": "2",
+    "walk": "2",
+    "snmp-walk": "2",
+    "snmpwalk": "2",
     "3": "3",
-    "walk": "3",
-    "snmp-walk": "3",
-    "snmpwalk": "3",
+    "acas": "3",
+    "harden": "3",
+    "unharden": "3",
+    "reharden": "3",
+    "deharden": "3",
     "4": "4",
     "password": "4",
     "passwd": "4",
@@ -233,6 +208,8 @@ MENU_CHOICE_ALIASES = {
     "allow-sources": "6",
     # C = credentials (menu C, credentials.json), S = settings (menu S, config.py).
     "c": "c",
+    "credential": "c",
+    "credentials": "c",
     "creds": "c",
     "setup": "c",
     "setup-credentials": "c",
@@ -262,6 +239,10 @@ APPLIANCE_SKIP_STATUS = (
     "inactive",
     "warning",
 )
+# Minutes after an appliance change in which a "warning" or "busy" health is noted as
+# probably the short sync every change causes (the box is still set aside; the note
+# only helps decide whether to include it).
+HEALTH_RECENT_CHANGE_MIN = 10
 # Safe for snmpd.conf lines and remote sed (DISA: no metacharacters).
 # 1-32 characters: USM user names are 1-32 octets (RFC 3414); snmpd refuses longer ones.
 SNMP_NAME_RE = r"^[A-Za-z0-9_.-]{1,32}$"
@@ -346,11 +327,31 @@ API_AUTH_FAIL_CODES = (401, 403)
 # Timeouts (seconds)
 # ============================================================================
 # WAN-safe: 8s covers satellite/DoD RTT; 3s prime skips dead NICs.
+# A Ctrl+C this soon after the one before it is taken as the same key press
+# (key repeat, or Windows delivering it twice) and ignored while the menu
+# waits for a box still being changed in the background.
+CTRL_C_REPEAT_SEC = 1.0
 SSH_TIMEOUT = 8
 SSH_AUTH_TIMEOUT = 8
 # Address search only: how long one unauthenticated host-key read may wait
 # before the next address is tried (skip dead overlay IPs quickly).
 SSH_PRIME_TIMEOUT = 3
+# Seconds the first SSH address (the admin name) gets before the next one (the
+# admin IP) is probed too. A healthy box answers well within it, so it still
+# costs one connection; a dead name no longer costs the full SSH_PRIME_TIMEOUT.
+SSH_PROBE_HEAD_START = 1.0
+# SSHBRUTE on a hardened box blocks an address after a few SSH connections in
+# a short time (a lab box locked out after about six in two minutes). The
+# toolkit counts its own connections per box for the whole session: before a
+# run it warns about a box with SSHBRUTE_WARN_AT or more in the last
+# SSHBRUTE_WINDOW_SEC seconds and offers to wait, and a timeout right after
+# such connections is named as probably SSHBRUTE. Set them to the box's rule.
+# The appliance rule seen in the lab (sudo iptables -S SSHBRUTE) is 10 new
+# connections in 300 s, then DROP; warning at 7 leaves room for one more run
+# (a run makes 1-3 connections). A shorter window forgot connections the box
+# still counted, so spaced runs reached the limit with no warning.
+SSHBRUTE_WINDOW_SEC = 300
+SSHBRUTE_WARN_AT = 7
 # cz-configd restart (ACAS harden) can outlast a normal SSH command.
 ACAS_SSH_TIMEOUT = 60
 # Harden restarts cz-configd in the background and exits, so the service is
@@ -372,6 +373,9 @@ ACAS_SUDOERS_MARK_BEGIN = "# BEGIN ACAS-SCAN"
 ACAS_SUDOERS_MARK_END = "# END ACAS-SCAN"
 ACAS_MODES = ("unharden", "deharden", "harden", "reharden")
 API_TIMEOUT = 12
+# Controllers logged in to at the same time in step 1. One that does not answer
+# then holds up only itself, not every other collective.
+API_LOGIN_CONCURRENCY = 4
 SNMPWALK_TIMEOUT = 8
 SNMPWALK_DETECT_TIMEOUT = 1
 SNMPWALK_HELP_TIMEOUT = 3
@@ -422,7 +426,6 @@ def insecure_api_enabled() -> bool:
 
 LAB_MODE = False
 SSH_STRICT_HOST_KEY = not LAB_MODE
-PRINT_ESXI_KEYS = LAB_MODE
 SNMP_MIN_PASSPHRASE_LEN = (
     SNMP_MIN_PASSPHRASE_LEN_LAB if LAB_MODE else SNMP_MIN_PASSPHRASE_LEN_STIG
 )
@@ -437,6 +440,11 @@ NTP_VERIFY_DELAY = 3
 # passed since the restart. One check after a fixed wait made the result a race.
 NTP_VERIFY_TIMEOUT = 30
 NTP_VERIFY_INTERVAL = 3
+# Tries in a row on which chrony answers "503 No such source" for a server
+# before the verify stops waiting for it: chrony has no source to sync with,
+# so more time cannot help. 2, not 1, because chrony may still be resolving a
+# name right after the restart.
+NTP_NO_SOURCE_TRIES = 2
 # The appliance customization appends the keyed NTP line to chrony's config
 # only when the key is already on the box when cz-customization runs. Menu 5
 # pulls the configuration from the Controller first, restarts the

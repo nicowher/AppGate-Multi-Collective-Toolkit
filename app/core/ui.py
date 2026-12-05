@@ -11,6 +11,7 @@ from typing import Iterable
 
 from config import SUMMARY_WIDTH
 from core.color import dim, fail, heading
+from core.typeahead import flush_typeahead
 from core.inventory import STATUS_FAILED, STATUS_OK, STATUS_PREVIEW, STATUS_UNCHANGED
 
 
@@ -22,13 +23,16 @@ _builtin_input = builtins.input
 
 
 def input(prompt: object = "") -> str:  # noqa: A001 - named input so main's Ctrl+C check sees a prompt frame
-    """input() that counts how long it waited, so DEBUG step times show the toolkit's own work.
+    """input() that drops typed-ahead keys first and counts how long it waited.
 
-    Installed as builtins.input when this module loads. The name stays "input"
-    because main._in_stdin_wait looks for that frame name to tell a Ctrl+C at a
-    prompt from one during work.
+    Keys pressed while a step ran would otherwise answer this prompt before the
+    operator sees it (see core.typeahead). The wait is counted so DEBUG step
+    times show the toolkit's own work. Installed as builtins.input when this
+    module loads. The name stays "input" because main._in_stdin_wait looks for
+    that frame name to tell a Ctrl+C at a prompt from one during work.
     """
     global _prompt_wait
+    flush_typeahead()
     started = time.monotonic()
     try:
         return _builtin_input(prompt)
@@ -90,12 +94,13 @@ def _count_color(part: str) -> str:
         return bad(part, stream=sys.stdout)
     if part.endswith(" not reached"):
         return caution(part, stream=sys.stdout)
-    if part.endswith(" would change"):
+    if part.endswith(" would change") or " to run" in part:
         return note(part, stream=sys.stdout)
     return part
 
 
-def run_summary(targets: Iterable, *, preview: bool, list_failed: bool = True) -> None:
+def run_summary(targets: Iterable, *, preview: bool, list_failed: bool = True,
+                preview_word: str = "would change") -> None:
     """End of a menu run: one counts line, then one line per failed box with its code.
 
     Before, the operator scrolled back through every step to find what failed.
@@ -109,7 +114,10 @@ def run_summary(targets: Iterable, *, preview: bool, list_failed: bool = True) -
         count[t.status] = count.get(t.status, 0) + 1
     if preview:
         parts = [
-            f"{count.get(STATUS_PREVIEW, 0)} would change",
+            # preview_word: menu 3 cannot read a box before it runs, so its
+            # boxes are "to run", not "would change" (an already hardened box
+            # was counted as a change that then did not happen).
+            f"{count.get(STATUS_PREVIEW, 0)} {preview_word}",
             f"{count.get(STATUS_UNCHANGED, 0)} already set",
             f"{count.get(STATUS_FAILED, 0)} failed",
         ]

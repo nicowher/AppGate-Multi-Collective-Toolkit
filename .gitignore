@@ -4,6 +4,8 @@ __pycache__/
 *.pyc
 app/vendor/wheels/
 app/vendor/site/
+app/vendor/site.new/
+app/vendor/site.old/
 app/vendor/RELEASE
 app/vendor/*.zip
 reports/*.json
@@ -16,3 +18,6 @@ AGENTS.md
 # Local editor and Kilo app settings, not part of the toolkit.
 .vscode/
 kilo.json
+
+# Hand-written user guide draft (kept local until it is finished)
+AppGate Multi-Collective Toolkit User Guide.docx

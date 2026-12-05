@@ -3,56 +3,24 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from config import (
     SNMP_PUT_ALLOWED,
     ENGINE_ID_TYPE,
-    SNMP_AUTH_PROTOCOL,
     SNMP_NAME_RE,
-    SNMP_PRIV_PROTOCOL,
     STRIP_V1V2_COMMUNITIES,
 )
-from core.utils import write_replaced_snapshot
+from core.snmp_model import SnmpConfig, build_snmpd_conf, redact_line
+from core.reports import write_replaced_snapshot
 
 from .errors import AppliancePutError
 
 _HASH_RE = re.compile(r"^[0-9a-fA-F]+$")
-_ROUSER_RE = re.compile(r"^rouser\s+[A-Za-z0-9_.-]+\s+priv$")
 
 
 class SnmpMixin:
     """Menu 1 snmpd.conf edits. cz-configd owns that file, so every change is a full appliance PUT, not an SSH edit."""
-    @staticmethod
-    def _snmpd_lines_without_user(appliance: Dict[str, Any], user: str) -> list:
-        """Return snmpd.conf lines with this user's entries and engine-ID pins removed."""
-        existing_conf = appliance.get("snmpServer", {}).get("snmpd.conf", "")
-        lines = existing_conf.splitlines() if existing_conf else []
-        drop = (
-            rf"^createUser\s+{re.escape(user)}\b",
-            rf"^rouser\s+{re.escape(user)}\b",
-            rf"^rwuser\s+{re.escape(user)}\b",
-            rf"^deleteUser\s+{re.escape(user)}\b",
-            *SnmpMixin._engine_pin_patterns(),
-            *SnmpMixin._community_patterns(),
-        )
-        return [line for line in lines if not SnmpMixin._line_dropped(line, drop)]
-
-    @staticmethod
-    def _snmpd_lines_without_all_users(appliance: Dict[str, Any]) -> list:
-        """Replace mode: drop every USM user line. rwuser is write access and must not survive."""
-        existing_conf = appliance.get("snmpServer", {}).get("snmpd.conf", "")
-        lines = existing_conf.splitlines() if existing_conf else []
-        drop = (
-            r"^createUser\s+",
-            r"^rouser\s+",
-            r"^rwuser\s+",
-            r"^deleteUser\s+",
-            *SnmpMixin._engine_pin_patterns(),
-            *SnmpMixin._community_patterns(),
-        )
-        return [line for line in lines if not SnmpMixin._line_dropped(line, drop)]
-
     @staticmethod
     def _line_dropped(line: str, patterns: tuple) -> bool:
         """Net-SNMP skips leading space. A column-0 match would leave that directive active."""
@@ -83,112 +51,148 @@ class SnmpMixin:
         )
 
     @staticmethod
+    def _snmpd_conf(appliance: Dict[str, Any]) -> str:
+        """The appliance's snmpd.conf text, or "" when snmpServer is missing, null or not an object.
+
+        A GET can return "snmpServer": null on a box with no SNMP set up;
+        .get("snmpServer", {}) then gave None and the next .get raised.
+        """
+        snmp = appliance.get("snmpServer")
+        # print(f"DEBUG snmp: snmpServer type={type(snmp).__name__}")
+        return str(snmp.get("snmpd.conf") or "") if isinstance(snmp, dict) else ""
+
+    @staticmethod
     def _snmpd_lines_without_engine_pins(appliance: Dict[str, Any]) -> list:
         """Current snmpd.conf minus engine pins (and v1/v2c lines when STRIP_V1V2_COMMUNITIES is on), so step 3 leaves exactly one engineIDType line."""
-        existing_conf = appliance.get("snmpServer", {}).get("snmpd.conf", "")
+        existing_conf = SnmpMixin._snmpd_conf(appliance)
         lines = existing_conf.splitlines() if existing_conf else []
         drop = SnmpMixin._engine_pin_patterns() + SnmpMixin._community_patterns()
         return [line for line in lines if not SnmpMixin._line_dropped(line, drop)]
 
-    def ensure_engine_id_type3(self, appliance_id: Optional[str] = None) -> None:
-        """Pin engineIDType via API before SSH reads oldEngineID."""
-        appliance = self._get_appliance(appliance_id)
-        lines = self._snmpd_lines_without_engine_pins(appliance)
-        lines.append(f"engineIDType {ENGINE_ID_TYPE}")
-        self._put_snmpd_conf(appliance, "\n".join(lines), enabled=True)
-
     @staticmethod
-    def _require_snmp_line(user: str, auth_hash: str = "", priv_hash: str = "", rouser_line: str = "") -> None:
-        """A newline in these fields becomes another snmpd.conf directive.
+    def _engine_type_pinned(appliance: Dict[str, Any]) -> bool:
+        """True when the step 3 PUT would change nothing that matters: SNMP is on and the only engine pin is engineIDType 3.
 
-        Each field is checked on its own. Joining them with a newline first and
-        then looking for one refused every push.
-
-        The user name has no length check. USM names are 1-32 octets (RFC 3414),
-        so a longer name passes here and is only refused by snmpd on the box.
+        Also False while a v1/v2c line is still there with STRIP_V1V2_COMMUNITIES
+        on, because the pin PUT is what strips it before step 4.
         """
-        # print(f"DEBUG snmp token: user_len={len(user or '')} rouser={bool(rouser_line)}")
-        for label, value in (
-            ("user", user),
-            ("auth hash", auth_hash),
-            ("priv hash", priv_hash),
-            ("rouser line", rouser_line),
-        ):
-            if "\n" in (value or "") or "\r" in (value or ""):
-                raise AppliancePutError(f"Refusing SNMP {label} with a newline")
-        if not re.fullmatch(SNMP_NAME_RE, user or ""):
-            raise AppliancePutError("Refusing SNMP user; it must match SNMP_NAME_RE")
-        for label, value in (("auth hash", auth_hash), ("priv hash", priv_hash)):
-            if value and not _HASH_RE.fullmatch(value):
-                raise AppliancePutError(f"Refusing SNMP {label}; expected hex")
-        if rouser_line and not _ROUSER_RE.fullmatch(rouser_line.strip()):
-            raise AppliancePutError("Refusing rouser line; expected one 'rouser <name> priv'")
+        snmp = appliance.get("snmpServer")
+        if not isinstance(snmp, dict) or not snmp.get("enabled"):
+            return False
+        lines = str(snmp.get("snmpd.conf") or "").splitlines()
+        if any(SnmpMixin._line_dropped(ln, SnmpMixin._community_patterns()) for ln in lines):
+            return False
+        pins = [ln for ln in lines if SnmpMixin._line_dropped(ln, SnmpMixin._engine_pin_patterns())]
+        return len(pins) == 1 and re.fullmatch(rf"(?i)engineIDType\s+{ENGINE_ID_TYPE}", pins[0].strip()) is not None
 
-    def delete_snmp_user(self, user: str, appliance_id: Optional[str] = None) -> bool:
-        """Push deleteUser + engineIDType. createUser is a later PUT.
+    def engine_id_type3_set(self, appliance_id: Optional[str] = None) -> bool:
+        """Preview, read-only: whether step 3 would find engineIDType 3 already pinned (see _engine_type_pinned)."""
+        return self._engine_type_pinned(self._get_appliance(appliance_id))
 
-        Persistent usmUser rows are purged over SSH *after* createUser
-        so snmpd re-reads the new keys on restart.
+    def ensure_engine_id_type3(self, appliance_id: Optional[str] = None) -> bool:
+        """Pin engineIDType via API before SSH reads oldEngineID. Returns True when it PUT, False when already pinned.
+
+        An already pinned box is left alone: the PUT made cz-configd rewrite
+        snmpd.conf and step 4 restart snmpd on every rerun for no change.
         """
-        self._require_snmp_line(user)
         appliance = self._get_appliance(appliance_id)
-        lines = self._snmpd_lines_without_user(appliance, user)
-        lines.append(f"deleteUser {user}")
-        # Do not pin exactEngineID — AppGate/cz-configd truncates it (16 hex)
-        # and that breaks RFC 3411 type-3 (11-byte) IDs. Type 3 + oldEngineID is enough.
+        if self._engine_type_pinned(appliance):
+            # print(f"DEBUG step3: appliance={appliance_id} engineIDType already pinned, no PUT")
+            return False
+        lines = self._snmpd_lines_without_engine_pins(appliance)
         lines.append(f"engineIDType {ENGINE_ID_TYPE}")
         self._put_snmpd_conf(appliance, "\n".join(lines), enabled=True)
         return True
 
-    def update_snmp_config(
-        self,
-        user: str,
-        auth_hash: str,
-        priv_hash: str,
-        rouser_line: str = "",
-        enabled: bool = True,
-        appliance_id: Optional[str] = None,
-        replace: bool = False,
-        snapshot_label: str = "",
-    ) -> bool:
-        """Step 6: PUT createUser + optional rouser + engineIDType 3 (live run only).
+    @staticmethod
+    def _require_snmp_keys(cfg: SnmpConfig, keys: Dict[str, Tuple[str, str]]) -> None:
+        """Last check before the PUT: every user name is a snmpd token and every localized key is hex.
 
-        Add: keep other USM users, replace this username.
-        Replace: drop all createUser/rouser lines, write only this user.
+        core.snmp_model already refused bad values at load; this guards the API
+        against a caller that skipped it, because a newline or space in these
+        fields would become another snmpd.conf directive.
         """
-        # Hashes are localized; the username is still a snmpd.conf token.
-        # print(f"DEBUG snmp put: user_len={len(user)} replace={replace} auth={SNMP_AUTH_PROTOCOL}")
-        self._require_snmp_line(user, auth_hash, priv_hash, rouser_line)
-        create_user_line = (
-            f"createUser {user} {SNMP_AUTH_PROTOCOL} -l 0x{auth_hash} "
-            f"{SNMP_PRIV_PROTOCOL} -l 0x{priv_hash}"
+        for user in cfg.users:
+            if not re.fullmatch(SNMP_NAME_RE, user.name or ""):
+                raise AppliancePutError("Refusing SNMP user; it must match SNMP_NAME_RE")
+        for name, pair in keys.items():
+            for label, value in zip(("auth key", "priv key"), pair):
+                if not value or not _HASH_RE.fullmatch(value):
+                    raise AppliancePutError(f"Refusing SNMP {label} for {name}; expected hex")
+        # print(f"DEBUG snmp put: users={len(cfg.users)} keys={len(keys)}")
+
+    @staticmethod
+    def _snmp_context(appliance: Dict[str, Any], context: Dict[str, str]) -> Dict[str, str]:
+        """Placeholder values for the system templates: the caller's (hostname, collective) plus this appliance's name and site."""
+        out = dict(context or {})
+        out.setdefault("name", str(appliance.get("name") or ""))
+        out.setdefault("site", str(appliance.get("siteName") or ""))
+        return out
+
+    def _build_conf(
+        self, appliance: Dict[str, Any], cfg: SnmpConfig, keys: Dict[str, Tuple[str, str]],
+        context: Dict[str, str], replace: bool,
+    ) -> Tuple[List[str], List[str]]:
+        """New snmpd.conf lines and removed lines for this appliance (core.snmp_model.build_snmpd_conf)."""
+        existing = self._snmpd_conf(appliance)
+        drop = self._engine_pin_patterns() + self._community_patterns()
+        return build_snmpd_conf(
+            existing, cfg, keys, self._snmp_context(appliance, context),
+            replace=replace, engine_line=f"engineIDType {ENGINE_ID_TYPE}",
+            drop_line=lambda line: self._line_dropped(line, drop),
         )
 
+    def plan_snmp_config(
+        self, cfg: SnmpConfig, context: Dict[str, str], *, appliance_id: str, replace: bool,
+    ) -> List[str]:
+        """Preview, read-only: the lines menu 1 would remove from this appliance's snmpd.conf (createUser keys hidden)."""
+        appliance = self._get_appliance(appliance_id)
+        _new, removed = self._build_conf(appliance, cfg, {}, context, replace)
+        return [redact_line(line) for line in removed]
+
+    def push_snmp_config(
+        self,
+        cfg: SnmpConfig,
+        keys: Dict[str, Tuple[str, str]],
+        context: Dict[str, str],
+        *,
+        appliance_id: str,
+        replace: bool,
+        snapshot_label: str = "",
+    ) -> List[str]:
+        """Step 6: PUT every user (createUser, view, access line), the system lines and the extra lines.
+
+        Add keeps everything else on the box; Replace rewrites snmpd.conf to
+        exactly this configuration plus engineIDType. A Replace with no users is
+        refused: it would delete every SNMP user and break monitoring. Returns
+        the removed lines with keys hidden, for the report.
+        """
+        if not cfg.users:
+            raise AppliancePutError("Refusing SNMP change with no users (it would remove every SNMP user)")
+        self._require_snmp_keys(cfg, keys)
         appliance = self._get_appliance(appliance_id)
         if replace:
             write_replaced_snapshot(
                 "snmp",
-                snapshot_label or str(appliance.get("name") or appliance_id or user),
+                snapshot_label or str(appliance.get("name") or appliance_id),
                 appliance,
                 only=SNMP_PUT_ALLOWED,
             )
-            lines = self._snmpd_lines_without_all_users(appliance)
-        else:
-            lines = self._snmpd_lines_without_user(appliance, user)
-        if rouser_line:
-            lines.append(rouser_line)
-        lines.append(create_user_line)
-        lines.append(f"engineIDType {ENGINE_ID_TYPE}")
-        self._put_snmpd_conf(appliance, "\n".join(lines), enabled=enabled)
-        return True
+        new, removed = self._build_conf(appliance, cfg, keys, context, replace)
+        self._put_snmpd_conf(appliance, "\n".join(new), enabled=True)
+        return [redact_line(line) for line in removed]
 
-    def strip_localized_key(self, user: str, appliance_id: Optional[str] = None) -> None:
-        """createUser has already been consumed. Leaving the hash in the API copy keeps the key on disk."""
-        self._require_snmp_line(user)
+    def strip_localized_keys(self, names: Sequence[str], appliance_id: Optional[str] = None) -> None:
+        """createUser has been consumed by snmpd. Leaving the localized keys in the API copy keeps them on disk; one PUT drops every listed user's line."""
+        for name in names:
+            if not re.fullmatch(SNMP_NAME_RE, name or ""):
+                raise AppliancePutError("Refusing SNMP user; it must match SNMP_NAME_RE")
         appliance = self._get_appliance(appliance_id)
-        existing = appliance.get("snmpServer", {}).get("snmpd.conf", "")
-        pat = re.compile(rf"^\s*createUser\s+{re.escape(user)}\b", re.I)
-        kept = [line for line in existing.splitlines() if not pat.match(line)]
+        existing = self._snmpd_conf(appliance)
+        # Whitespace or end of line after the name, not \b: "-" and "." end a word,
+        # so \b let user SW also strip the line of SW-2 or SW.ro.
+        pats = [re.compile(rf"^\s*createUser\s+{re.escape(n)}(?=\s|$)", re.I) for n in names]
+        kept = [line for line in existing.splitlines() if not any(p.match(line) for p in pats)]
         self._put_snmpd_conf(appliance, "\n".join(kept), enabled=True)
 
     def _put_snmpd_conf(self, appliance: Dict[str, Any], new_conf: str, enabled: bool) -> None:

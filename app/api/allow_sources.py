@@ -5,7 +5,9 @@ import copy
 from typing import Any, Dict, List, Sequence
 
 from config import ALLOW_SOURCES_PUT_ALLOWED, ALLOW_SOURCES_SLOT_PARENT
-from core.utils import debug_log, normalize_allow_source, write_replaced_snapshot
+from core.utils import debug_log
+from core.checks import allow_source_key
+from core.reports import write_replaced_snapshot
 
 from .errors import AppliancePutError
 
@@ -16,13 +18,8 @@ class AllowSourcesMixin:
     """Menu 6 reads and PUTs of allowSources. Mixed into AppGateClient so it reuses that client's token, CA pin and If-Match handling."""
     @staticmethod
     def _allow_source_key(entry: Any) -> tuple:
-        """Same rule as the preview merge. A second copy here used to accept a row the other path dropped."""
-        try:
-            row = normalize_allow_source(entry)
-        except ValueError:
-            # print("DEBUG allow: rejected row")
-            return ("", -1, "")
-        return (row["address"], int(row["netmask"]), row.get("nic") or "")
+        """The shared key (core.checks.allow_source_key), so the PUT and the preview cannot disagree."""
+        return allow_source_key(entry)
 
     @staticmethod
     def _allow_source_body(entry: Any) -> Dict[str, Any]:
@@ -37,7 +34,7 @@ class AllowSourcesMixin:
         return out
 
     def peek_allow_slots(self, appliance_id: str) -> Dict[str, Dict[str, Any]]:
-        """Each parent's allowSources as it is now: {parent: {"keys": set of (address, prefix, nic), "empty": bool}}.
+        """Each parent's allowSources as it is now: {parent: {"keys": set of (address, prefix, nic), "empty": bool, "rows": int}}.
 
         Per slot, not merged: a row in the SSH slot says nothing about the
         Admin slot, and an empty slot means any address may connect, so Add
@@ -56,7 +53,9 @@ class AllowSourcesMixin:
             rows = rows if isinstance(rows, list) else []
             keys = {self._allow_source_key(item) for item in rows}
             keys.discard(("", -1, ""))
-            out[parent] = {"keys": keys, "empty": not rows}
+            # "rows" is the raw count: a Replace that keeps the same keys still
+            # changes a slot that holds a duplicate or an unparsable row.
+            out[parent] = {"keys": keys, "empty": not rows, "rows": len(rows)}
         # print(f"DEBUG allow: slots={ {p: (len(v['keys']), v['empty']) for p, v in out.items()} }")
         return out
 
@@ -116,8 +115,15 @@ class AllowSourcesMixin:
                         f"allowSources on {parent} is open to any address now but was not when previewed; "
                         "nothing was changed on this appliance. Run menu 6 again to review it"
                     )
+                if any(not isinstance(x, dict) for x in rows):
+                    # Keeping only the object rows deleted the others from the box
+                    # on an Add, with nothing said. Refuse instead.
+                    raise AppliancePutError(
+                        f"allowSources on {parent} holds a row that is not an object; nothing was changed "
+                        "on this appliance. Fix that row in the Admin UI, then run menu 6 again"
+                    )
                 seen = {self._allow_source_key(x) for x in rows}
-                new_rows = [x for x in rows if isinstance(x, dict)]
+                new_rows = list(rows)
                 for body in built:
                     key = self._allow_source_key(body)
                     if key[0] and key not in seen:

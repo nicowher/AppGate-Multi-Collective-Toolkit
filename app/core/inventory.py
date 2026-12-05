@@ -1,6 +1,6 @@
 """Appliance table model — not an API client.
 
-HTTP lives in ``api/appgate.py`` (``list_targets``). This module holds the
+HTTP lives in ``api/inventory.py`` (``list_targets``). This module holds the
 ``Target`` dataclass, health/function helpers, and the step-2 exclude prompt
 shared by SNMP credentials and walk.
 
@@ -18,12 +18,14 @@ Health from GET /appliances/status (6.7 labels). error is still configurable;
 offline/not active/warning are skipped so we do not push to unreachable boxes.
 """
 import ipaddress
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from core.utils import clean_for_terminal, format_scoped_ip, is_ip
+from core.utils import clean_for_terminal, prompt_yes
+from core.checks import format_scoped_ip, is_ip
 from config import (
     APPLIANCE_FUNCTION_NAMES,
     HEALTH_STATUS_KEYS,
@@ -31,7 +33,7 @@ from config import (
     INVENTORY_ADDR_WIDTH,
     INVENTORY_NAME_WIDTH,
 )
-from core.utils import expand_exclude_tokens
+from core.checks import SELECT_HELP, select_rows
 
 # Working SSH address per appliance for this process only. Never written to disk:
 # a NIC that answered yesterday may be gone, and the next launch should search again.
@@ -103,8 +105,9 @@ class Target:
     functions: List[str] = field(default_factory=list)
     health: str = "unknown"
     engine_id: str = ""
-    auth_hash: str = ""
-    priv_hash: str = ""
+    # Menu 1 step 5: localized (auth_hex, priv_hex) per SNMP user name for this
+    # box's engine ID. Key material: never printed; reports keep lengths only.
+    snmp_keys: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     status: str = STATUS_PENDING
     error: str = ""
     walk_ok: Optional[bool] = None
@@ -123,6 +126,9 @@ class Target:
     # Empty for a selectable box. A skipped box is still built in full, so the
     # operator can include it, and menu 4 can count it as part of its collective.
     skip_reason: str = ""
+    # The Controller's last-change time for this appliance (ISO 8601, "" when not
+    # given): a box set aside for "warning" right after a change is usually syncing.
+    updated: str = ""
 
     def label(self) -> str:
         """Human handle: 1.ctrl-a (collective index + hostname).
@@ -412,8 +418,8 @@ def appliance_hosts(appliance: Dict[str, Any]) -> Tuple[str, List[str]]:
     is last. A link-local zone is kept.
 
     Expects the 6.x GET shape: ``networking`` a dict and hostnames strings. A
-    null or list ``networking`` raises here, and list_targets then drops every
-    appliance of that Controller, not just this one.
+    null or list ``networking``, or a hostname that is not a string, raises
+    here; list_targets catches that per appliance and skips only this box.
     """
     # print(f"DEBUG appliance_hosts: networking={type(appliance.get('networking')).__name__} hostname={type(appliance.get('hostname')).__name__}")
     names: List[str] = []
@@ -493,12 +499,24 @@ def _display(text: str) -> str:
     return clean_for_terminal(text)
 
 
-def prompt_exclusions(targets: List[Target], after_table: Optional[Callable[[], None]] = None) -> List[Target]:
+def prompt_exclusions(
+    targets: List[Target],
+    after_table: Optional[Callable[[], None]] = None,
+    skipped_count: int = 0,
+    skipped_pick: Optional[Dict[str, str]] = None,
+) -> List[Target]:
     """Step 2: print the table; Enter keeps all.
 
     Tokens: row number, ranges (1-10,12-20), 1.hostname, unique hostname,
     SSH IP, or appliance UUID. A hostname in two collectives only matches
     as N.hostname.
+
+    skipped_count: boxes set aside for their health (listed as S1, S2, ...).
+    With any, S tokens (S1, +S1) name skipped boxes, alone (S1,S3 runs just
+    those) or beside rows (+1,+S1), and a selection that leaves no healthy box asks whether to run only
+    skipped boxes. Before, a box skipped for health could be run only together
+    with a healthy one, so repairing the one box a change had just broken also
+    touched another box. The S tokens go back to the caller in skipped_pick["raw"].
     """
     # Hostnames are cleaned in list_targets. The address column is cleaned here for
     # display only, so a control or bidi character cannot reach the terminal while
@@ -559,54 +577,73 @@ def prompt_exclusions(targets: List[Target], after_table: Optional[Callable[[], 
         keys.discard("")
         return keys
 
-    row_keys = [(t, _row_keys(i, t)) for i, t in enumerate(targets, 1)]
-    all_keys = set().union(*(k for _t, k in row_keys)) if row_keys else set()
+    row_keys = [_row_keys(i, t) for i, t in enumerate(targets, 1)]
+    print(f"\n      {SELECT_HELP} Rows, ranges, or N.hostname.")
     while True:
-        raw = input(
-            "\n      Exclude (e.g. 1,3 or 1-10,12-20 or 1.hostname; Enter for all; Q cancels): "
-        ).strip()
-        # print(f"DEBUG exclude: raw={raw!r}")
+        raw = input("      Appliances (Enter for all; Q cancels): ").strip()
+        # print(f"DEBUG select: raw={raw!r}")
         if not raw:
             return list(targets)
         if raw.lower() in ("q", "quit"):
             # Same cancel as the other prompts; nothing has been changed yet. A box
-            # really named "q" is still excluded as "1.q".
+            # really named "q" is still chosen as "-1.q" or "+1.q".
             print("      Cancelled.")
             raise SystemExit(0)
+        # S tokens (S1, +S1) pick skipped boxes and may sit beside rows (+1,+S1).
+        # They go to the caller, which confirms each S box; the rest is a normal
+        # row selection. Before, a mixed answer said "No appliance matches: +S1".
+        s_raw = ""
+        if skipped_count:
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            s_parts = [p for p in parts if re.fullmatch(r"\+?s\d+", p, re.IGNORECASE)]
+            if s_parts:
+                s_raw = ",".join(p.lstrip("+") for p in s_parts)
+                raw = ",".join(p for p in parts if p not in s_parts)
+                # print(f"DEBUG select: skipped boxes {s_raw!r}, rows {raw!r}")
+                if not raw:
+                    # Only skipped boxes: no healthy row is run.
+                    if skipped_pick is not None:
+                        skipped_pick["raw"] = s_raw
+                    return []
         try:
-            tokens = expand_exclude_tokens(raw)
+            kept_idx, unmatched, only = select_rows(raw, row_keys)
         except ValueError as exc:
-            # print("DEBUG exclude: incomplete range")
+            # A part with no sign, a lone sign or a bad range: say why and ask again.
             print(f"      {exc}", file=sys.stderr)
-            continue
-        if not tokens:
-            # Only commas or spaces: not the same as Enter, so ask rather than run on every box.
-            print("      Nothing to exclude was entered. Press Enter to keep all, or list rows.", file=sys.stderr)
             continue
         # Each comma part must hit at least one row. A range counts if any number in
         # it does (1-100 on 4 rows still means rows 1-4). Otherwise a typo, a number
         # past the last row, or a shared hostname was silently ignored and the box
         # the operator meant to skip was changed.
-        unmatched = [
-            part.strip() for part in raw.split(",")
-            if part.strip() and not (expand_exclude_tokens(part) & all_keys)
-        ]
-        # print(f"DEBUG exclude: tokens={sorted(tokens)[:20]!r} unmatched={unmatched!r}")
-        if not unmatched:
-            break
-        shared = [u for u in unmatched if host_counts.get(u.lower(), 0) > 1]
-        print(f"      No appliance matches: {', '.join(_display(u) for u in unmatched)}", file=sys.stderr)
-        if shared:
-            print(
-                f"      {', '.join(_display(u) for u in shared)} is in more than one collective; "
-                "use N.hostname (for example 1.hostname).",
-                file=sys.stderr,
-            )
-        print("      Nothing was excluded. Enter the list again.", file=sys.stderr)
-    kept = []
-    for t, keys in row_keys:
-        if tokens & keys:
-            print(f"      Excluding {t.label()}", flush=True)
+        if unmatched:
+            names = [u[1:] for u in unmatched]
+            shared = [u for u in names if host_counts.get(u.lower(), 0) > 1]
+            print(f"      No appliance matches: {', '.join(_display(u) for u in unmatched)}", file=sys.stderr)
+            if shared:
+                print(
+                    f"      {', '.join(_display(u) for u in shared)} is in more than one collective; "
+                    "use N.hostname (for example -1.hostname).",
+                    file=sys.stderr,
+                )
+            print("      Nothing was selected. Enter the list again.", file=sys.stderr)
             continue
-        kept.append(t)
-    return kept
+        if not kept_idx and s_raw:
+            # Every healthy row skipped, skipped boxes named: run just those.
+            if skipped_pick is not None:
+                skipped_pick["raw"] = s_raw
+            return []
+        if not kept_idx:
+            if skipped_count and prompt_yes("      That leaves no healthy appliance. Run only skipped boxes (S1 ...)? [y/N]: "):
+                return []
+            print("      That leaves no appliance to run. Enter the list again.", file=sys.stderr)
+            continue
+        break
+    if s_raw and skipped_pick is not None:
+        skipped_pick["raw"] = s_raw
+    # print(f"DEBUG select: kept={len(kept_idx)} of {len(targets)} only={only}")
+    for i, t in enumerate(targets):
+        if only and i in kept_idx:
+            print(f"      Running {t.label()}", flush=True)
+        elif not only and i not in kept_idx:
+            print(f"      Excluding {t.label()}", flush=True)
+    return [targets[i] for i in kept_idx]
