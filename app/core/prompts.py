@@ -130,6 +130,7 @@ def resolve_allowed_sources(col: dict, creds: dict) -> Dict[str, list]:
     slot with "global" gets the global rows plus its own (the same row is not
     listed twice), and a slot without it replaces only that slot. Without
     "global" anywhere the collective map replaces the global one, as before.
+    A map with no rows at all inherits the global map, like a missing one.
     """
     from core.overrides import allow_row_key, has_global_slot, overlay_allowed
 
@@ -139,8 +140,26 @@ def resolve_allowed_sources(col: dict, creds: dict) -> Dict[str, list]:
     if isinstance(local, dict) and local:
         if has_global_slot(local):
             return overlay_allowed(top, local, allow_row_key)
-        return local
+        if _has_own_rows(local):
+            return local
+        # A map left with no rows (menu C after deleting the last one, e.g.
+        # {"all": {"ssh": []}}) inherits, as menu C says ("No rows here, so the
+        # global map is used"). Treating it as the collective's own map gave
+        # menu 6 nothing to apply and an E08 on every box.
+        # print("DEBUG allow: collective map has no rows; using the global map")
     return top
+
+
+def _has_own_rows(allowed: Dict[str, Any]) -> bool:
+    """True when an allowed_sources map holds at least one row in any type's slot (the "global" entry is not a row)."""
+    from core.overrides import split_global
+
+    for block in allowed.values():
+        if isinstance(block, dict):
+            for rows in block.values():
+                if isinstance(rows, list) and split_global(rows)[1]:
+                    return True
+    return False
 
 
 def ensure_ntp_servers(col: dict, creds: dict) -> List[Dict[str, str]]:

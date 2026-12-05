@@ -541,7 +541,7 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         # address printed its own E06 and the caller added "LOGIN FAILED: Could
         # not reach" (E02), although nothing was contacted.
         no_ca: List[str] = []
-        # Plain "<address>: <reason>" for each address that did not answer.
+        # Plain "<address> (<reason>)" for each address that did not answer.
         failures: List[str] = []
         for host in self.endpoints:
             self._set_endpoint(host)
@@ -561,14 +561,14 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             unreachable = self._use_controller_api_version()
             if unreachable is not None:
                 last_connect_error = unreachable
-                failures.append(f"{host}: {_network_reason(unreachable)}")
+                failures.append(f"{host} ({_network_reason(unreachable)})")
                 self._say_unreachable(host, unreachable)
                 continue
             self._unreachable = None
             names = self._identity_provider_names()
             if self._unreachable is not None:
                 last_connect_error = self._unreachable
-                failures.append(f"{host}: {_network_reason(self._unreachable)}")
+                failures.append(f"{host} ({_network_reason(self._unreachable)})")
                 self._say_unreachable(host, self._unreachable)
                 continue
             provider_name = self._match_provider(provider or self.provider, names)
@@ -633,7 +633,7 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                 continue
             except (requests.ConnectionError, requests.Timeout, OSError) as exc:
                 last_connect_error = exc
-                failures.append(f"{host}: {_network_reason(exc)}")
+                failures.append(f"{host} ({_network_reason(exc)})")
                 self._say_unreachable(host, exc)
                 continue
             named = self._version_in_text(response.text or "")
@@ -662,7 +662,7 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                     continue
                 except (requests.ConnectionError, requests.Timeout, OSError) as exc:
                     last_connect_error = exc
-                    failures.append(f"{host}: {_network_reason(exc)} (on the retry)")
+                    failures.append(f"{host} ({_network_reason(exc)}, on the retry)")
                     self._say_unreachable(host, exc)
                     continue
                 if DEBUG:
@@ -727,7 +727,9 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                 "(one is enough)"
             )
         if failures:
-            raise RuntimeError(f"Could not reach Controller {self.fqdn or self.fallback_ip}: {'; '.join(failures)}")
+            # Each address once, with its reason; the FQDN was repeated before
+            # ("Could not reach Controller X: X: name does not resolve").
+            raise RuntimeError(f"Could not reach the Controller at any address: {', '.join(failures)}")
         raise RuntimeError(
             f"Could not reach Controller {self.fqdn or self.fallback_ip}: {last_connect_error}"
         )

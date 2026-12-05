@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from core.color import dim
 from core.fileperm import FilePermError
 from core.overrides import has_global_slot, split_global
-from core.utils import clean_for_terminal, print_error
+from core.utils import clean_for_terminal, confirm_typed_word, print_error
 from tools.credentials.ask import _ask, _pick
 from tools.credentials.rules import (
     CLEAR_WORD,
@@ -189,12 +189,13 @@ class CollectivePages:
             elif choice == "t":
                 self.test_login(number, col)
             elif choice == "d":
-                typed = _ask(f"      Type {DELETE_WORD} to remove collective {number} ({fqdn}): ")
-                if typed == DELETE_WORD:
+                # Asks again on a typo; Q, N or Enter cancels (before, one typo backed out).
+                if confirm_typed_word(
+                    f"      Type {DELETE_WORD} to remove collective {number} ({fqdn}), or Q to cancel: ", DELETE_WORD
+                ):
                     self.collectives().remove(col)
                     print(f"      Collective {number} removed (saved only when you save).")
                     return
-                print("      Not deleted.")
 
     def show_effective(self, number: int, col: Dict[str, Any]) -> None:
         """Read-only: every value a tool will use for this collective, and whether it is the collective's own or inherited from Global.

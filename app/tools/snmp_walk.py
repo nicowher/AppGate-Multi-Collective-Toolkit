@@ -28,7 +28,6 @@ from config import (
     DEBUG,
     WALK_CONCURRENCY,
     WRITE_RUN_REPORT,
-    YES_ANSWERS,
     warn_insecure_transport,
 )
 
@@ -48,6 +47,8 @@ from core.utils import (
     run_tool,
     load_credentials,
     print_error,
+    prompt_choice,
+    prompt_yes,
 )
 from core.batch import run_target_batch
 from core.checks import is_valid_host
@@ -161,8 +162,7 @@ def _walk_single(creds: dict) -> int:
                 print(f"      DEBUG walk-single: user={user.name} ok={ok} hosts={hosts!r}", file=sys.stderr)
             if not ok:
                 any_fail = True
-        again = input("      Walk another IP? [y/N]: ").strip().lower()
-        if again not in YES_ANSWERS:
+        if not prompt_yes("      Walk another IP? [y/N]: "):
             break
     return 1 if any_fail else 0
 
@@ -292,9 +292,7 @@ def main() -> None:
     print("Walk mode:")
     print("  1) Single IP / FQDN")
     print("  2) Pull appliance list from Controller(s)")
-    choice = ""
-    while choice not in ("1", "2", "q"):
-        choice = input("Select 1, 2, or Q: ").strip().lower()
+    choice = prompt_choice("Select 1, 2, or Q: ", ("1", "2", "q"))
     if choice == "q":
         return
     if choice == "1":

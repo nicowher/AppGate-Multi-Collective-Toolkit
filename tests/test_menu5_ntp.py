@@ -97,6 +97,22 @@ class NtpKeyLineTests(unittest.TestCase):
         self.assertEqual(box.status, STATUS_FAILED)
         self.assertIn("not authenticated", box.error + box.detail)
 
+    def test_line_without_version_goes_to_auth_check(self) -> None:
+        """Keyed line without version 4: not re-pulled; authenticated sync passes, otherwise the version is named."""
+        from tools import ntp
+
+        bare = "server 192.0.2.99 key 99 iburst"
+        self.assertEqual(ntp._key_line_state(bare, "192.0.2.99", "99"), "no-version")
+        self.assertEqual(ntp._key_line_state(self.LINE, "192.0.2.99", "99"), "ok")
+        self.assertEqual(ntp._key_line_state("server 192.0.2.99 iburst", "192.0.2.99", "99"), "missing")
+        box, calls = self._run([bare])
+        self.assertEqual((calls["pull"], calls["restart"]), (1, 1))
+        self.assertEqual(box.status, STATUS_OK)
+        box, _ = self._run([bare], auth="No")
+        self.assertEqual((box.status, box.code), (STATUS_FAILED, "E17"))
+        self.assertIn("no 'version 4'", box.error + box.detail)
+        self.assertNotIn("customization did not add", box.error + box.detail)
+
     def test_no_key_works_as_before(self) -> None:
         """A server without a key: one pull and restart, no line check, in sync = OK."""
         box, calls = self._run([], auth="No", keyed=False)

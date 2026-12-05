@@ -16,7 +16,7 @@ if _APP_DIR not in sys.path:
 
 import config
 from config import YES_ANSWERS
-from core.utils import confirm_typed_yes, display_path, print_error
+from core.utils import confirm_typed_yes, display_path, print_error, prompt_yes
 
 CONFIG_PATH = os.path.join(_APP_DIR, "config.py")
 
@@ -177,31 +177,27 @@ def main() -> bool:
             return False
         if raw in ("s", "save"):
             if values.get("INSECURE_API") and not config.INSECURE_API:
-                first = input(
-                    "      INSECURE_API=True skips the Controller CA. Continue? [y/N]: "
-                ).strip().lower()
+                first_ok = prompt_yes("      INSECURE_API=True skips the Controller CA. Continue? [y/N]: ")
                 # YES is asked only after y (it used to be asked after N too). A wrong
                 # answer asks again (core.utils.confirm_typed_yes); N, Q or Enter cancels.
-                if first not in YES_ANSWERS or not confirm_typed_yes(
+                if not first_ok or not confirm_typed_yes(
                     "      Type YES to skip Controller certificate checks (N cancels): "
                 ):
                     print("      Save cancelled.")
                     continue
             if not values.get("CNSA_STRICT", True) and getattr(config, "CNSA_STRICT", True):
                 # Same kind of downgrade as LAB_MODE and INSECURE_API, so it gets a yes too.
-                confirm = input(
+                if not prompt_yes(
                     "      CNSA_STRICT=False relaxes TLS and SSH for every Controller and box "
                     "(SHA-256 MACs, P-256, AES-128 and TLS 1.3 become possible). Continue? [y/N]: "
-                ).strip().lower()
-                if confirm not in YES_ANSWERS:
+                ):
                     print("      Save cancelled.")
                     continue
             if values.get("LAB_MODE") and not config.LAB_MODE:
-                confirm = input(
+                if not prompt_yes(
                     "      LAB_MODE=True disables SSH host-key checks and STIG floors. "
                     "It does not skip the Controller CA. Continue? [y/N]: "
-                ).strip().lower()
-                if confirm not in YES_ANSWERS:
+                ):
                     print("      Save cancelled.")
                     continue
             with open(CONFIG_PATH, encoding="utf-8") as fh:

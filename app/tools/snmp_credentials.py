@@ -61,7 +61,6 @@ from config import (
     SSH_CONCURRENCY,
     WALK_CONCURRENCY,
     SUMMARY_WIDTH,
-    YES_ANSWERS,
     insecure_api_enabled,
     WRITE_RUN_REPORT,
     warn_insecure_transport,
@@ -88,6 +87,7 @@ from core.utils import (
     HaltError,
     load_credentials,
     print_error,
+    prompt_yes,
 )
 from core.batch import run_target_batch
 from core.reports import begin_replaced_run, write_json_report
@@ -308,8 +308,7 @@ def main() -> None:
 
         def _confirm(waiting: List[Target]) -> bool:
             """Add: one y/N. Replace: y, then type YES, because it removes every line not configured (users included)."""
-            answer = input(f"\n      Push SNMP config to {boxes(len(waiting))} now? [y/N]: ").strip().lower()
-            if answer not in YES_ANSWERS:
+            if not prompt_yes(f"\n      Push SNMP config to {boxes(len(waiting))} now? [y/N]: "):
                 return False
             if not replace:
                 return True

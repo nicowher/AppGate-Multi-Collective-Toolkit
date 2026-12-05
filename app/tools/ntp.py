@@ -19,7 +19,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from config import (
     DEBUG,
@@ -35,7 +35,6 @@ from config import (
     NTP_VERIFY_INTERVAL,
     NTP_VERIFY_TIMEOUT,
     WRITE_RUN_REPORT,
-    YES_ANSWERS,
     warn_insecure_transport,
 )
 from core.color import caution
@@ -56,6 +55,7 @@ from core.utils import (
     halt,
     load_credentials,
     peer_major,
+    prompt_yes,
 )
 from core.checks import is_ip
 from core.reports import begin_replaced_run, write_json_report
@@ -165,6 +165,20 @@ def _has_key_line(conf_lines: str, host: str, key_no: str) -> bool:
     the box. Without it chrony may still reach the server unauthenticated, so
     a sync check alone passed while the key was not in use.
     """
+    return _key_line_state(conf_lines, host, key_no) == "ok"
+
+
+def _key_line_state(conf_lines: str, host: str, key_no: str) -> str:
+    """"ok" (keyed line with the expected version), "no-version" (keyed line, other or no version), or "missing".
+
+    A box can carry the keyed line without "version 4" and still sync
+    authenticated. Before, that box counted as missing: the step pulled and
+    restarted NTP_KEY_LINE_ATTEMPTS times and then failed with "the
+    customization did not add the keyed line", which was not true. Now only a
+    missing line is re-pulled; a line without the version goes on to the
+    authenticated-sync check, and the version is named only if that fails.
+    """
+    found = "missing"
     host_l = (host or "").strip().lower()
     for line in (conf_lines or "").splitlines():
         words = line.split()
@@ -174,9 +188,10 @@ def _has_key_line(conf_lines: str, host: str, key_no: str) -> bool:
         if pairs.get("key") != str(key_no).strip():
             continue
         if NTP_KEY_LINE_VERSION and pairs.get("version") != NTP_KEY_LINE_VERSION:
+            found = "no-version"
             continue
-        return True
-    return False
+        return "ok"
+    return found
 
 
 # Add mode: the servers already on each box that the PUT kept (not in
@@ -495,6 +510,87 @@ def _warn_below_cnsa(collectives: list) -> None:
     # print(f"DEBUG ntp: below-CNSA hosts={sorted(seen)}")
 
 
+def _note_named_servers(collectives: list) -> None:
+    """Advice once per preview when any NTP server is given by name, not address.
+
+    Each box resolves the name itself; in the lab a name resolved to its IPv6
+    address first on a box with no IPv6 route, so chrony never reached it and
+    the verify failed with no clear reason. An IP address avoids that.
+    """
+    names = []
+    for col in collectives or []:
+        rows = col.get("ntp_servers") if isinstance(col, dict) else None
+        for s in rows if isinstance(rows, list) else []:
+            host = str(s.get("hostname") or "").strip() if isinstance(s, dict) else ""
+            if host and not is_ip(host) and host not in names:
+                names.append(host)
+    if names:
+        print(f"      Note: {', '.join(names)} given by name; each box resolves it itself and may get an IPv6 "
+              "address first. A box without IPv6 routing then cannot reach it; an IP address avoids this.")
+
+
+_REMOTE_ADDRESS = re.compile(r"(?im)^\s*remote address\s*:\s*(\S+)")
+
+
+def _chrony_addresses(output: str) -> List[str]:
+    """The addresses chrony is using for one server, from that server's ntpdata ("Remote address : ...")."""
+    out: List[str] = []
+    for addr in _REMOTE_ADDRESS.findall(output or ""):
+        if is_ip(addr) and addr not in out:
+            out.append(addr)
+    return out
+
+
+def _name_hint(lookup: str, name: str, chrony_addrs: Sequence[str] = ()) -> str:
+    """One clause on how a server given by name was resolved, or "" when there is nothing to add.
+
+    Judged by the address chrony actually uses (its ntpdata "Remote address"),
+    not by the box's lookup order: on the lab gateway getent listed the IPv6
+    address first while chrony used the IPv4 one, so a lookup-order hint
+    would have blamed IPv6 for a failure it had nothing to do with. The
+    lookup (getent ahosts) is used only when chrony has no address for the
+    name at all.
+    """
+    lookup_addrs: List[str] = []
+    for line in (lookup or "").splitlines():
+        parts = line.split()
+        if parts and parts[0] not in lookup_addrs and is_ip(parts[0]):
+            lookup_addrs.append(parts[0])
+    v4 = [a for a in lookup_addrs if ":" not in a]
+    alt = f"give the IPv4 address ({v4[0]}) instead" if v4 else "give an IPv4 address instead"
+    v6_used = [a for a in chrony_addrs if ":" in a]
+    if v6_used:
+        return (f"; chrony is using the IPv6 address {v6_used[0]} for {name}, which this box may not be able to "
+                f"reach: {alt}, or fix IPv6 routing")
+    if chrony_addrs:
+        return ""  # IPv4 in use: the address family is not the problem
+    if not lookup_addrs:
+        return f"; {name} does not resolve on the box (check the box's DNS)"
+    return f"; on the box {name} resolves to {', '.join(lookup_addrs[:3])}, but chrony has no source for it"
+
+
+def _named_server_hint(session, target: Target, name: str, output: str = "") -> str:
+    """_name_hint for a server given by name: chrony's address from output, the box's own lookup only when needed.
+
+    "" for an address, when chrony uses IPv4, or when the lookup fails. The
+    lookup is read only and runs on the pooled session.
+    """
+    if not name or is_ip(name):
+        return ""
+    used = _chrony_addresses(output)
+    if used and not any(":" in a for a in used):
+        return ""
+    try:
+        lookup = session.resolve_name(target, name)
+    except Exception as exc:
+        # Advice only: the failure line still prints without it.
+        # print(f"DEBUG ntp {target.label()}: name lookup for {name} failed: {type(exc).__name__}")
+        lookup = None
+    if lookup is None and not used:
+        return ""
+    return _name_hint(lookup or "", name, used)
+
+
 def _preview(selected: List[Target], clients: ClientMap, collectives: list, *, overwrite: bool) -> None:
     """Steps 3 and 4 as a preview: mark each box unchanged or preview, change nothing.
 
@@ -531,6 +627,7 @@ def _preview(selected: List[Target], clients: ClientMap, collectives: list, *, o
         if drops:
             _KEY_DROPS[(int(target.collective), target.appliance_id)] = drops
     _warn_below_cnsa(collectives)
+    _note_named_servers(collectives)
     if not changing:
         print("\n      No NTP changes to apply.")
         return
@@ -630,6 +727,9 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
         line_check = bool(keyed) and peer < NTP_VERSION_MIN_PEER
         attempts = max(1, int(NTP_KEY_LINE_ATTEMPTS)) if line_check else 1
         missing: List[dict] = []
+        # Keyed servers whose line has no "version <NTP_KEY_LINE_VERSION>": not
+        # re-pulled; named in the failure only if chrony is not authenticated.
+        versionless: List[str] = []
         for attempt in range(1, attempts + 1):
             try:
                 # Pull first: the customization only adds the keyed line when the
@@ -656,7 +756,9 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
             if not line_check:
                 break
             lines = session.chrony_server_lines(target)
-            missing = [s for s in keyed if not _has_key_line(lines, s.get("hostname"), s.get("keyNo"))]
+            states = {id(s): _key_line_state(lines, s.get("hostname"), s.get("keyNo")) for s in keyed}
+            missing = [s for s in keyed if states[id(s)] == "missing"]
+            versionless = [_server_name(s) for s in keyed if states[id(s)] == "no-version"]
             if DEBUG:
                 print(f"      DEBUG {target.label()}: chrony server lines: {(lines or '').strip()[:SSH_LOG_PREVIEW]!r}",
                       file=sys.stderr)
@@ -731,9 +833,10 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
             others = [_server_name(s) for s in pending if s not in absent]
             also = f" (also not verified: {', '.join(others)})" if others else ""
             # print(f"DEBUG ntp {target.label()}: no chrony source for {names} after {tries} tries")
+            hint = "".join(_named_server_hint(session, target, _server_name(s), outputs.get(_server_name(s), "")) for s in absent)
             _fail(target, f"chrony on the box has no source for {names} after the pull and restart ({waited} s): "
                           "the pulled configuration did not add it. Check the appliance's NTP settings and the "
-                          f"NTP customization; waiting will not help{also}", code="E17")
+                          f"NTP customization; waiting will not help{hint}{also}", code="E17")
             return
         if pending:
             # The first server that did not verify decides the reason; all of them are named.
@@ -747,23 +850,29 @@ def _restart_and_verify(live: List[Target], clients: ClientMap, collectives: lis
             counters = _ntp_counters(out)
             server_keyed = bool(_keyed_servers([server]))
             # print(f"DEBUG ntp {target.label()}: {name} counters={counters}")
+            # A server given by name: how the box resolved it (an IPv6 address first is a common cause).
+            also = _named_server_hint(session, target, name, out) + also
+            # The keyed line is there but without the version the key needs.
+            no_version = (f"; the keyed NTP line for {name} has no 'version {NTP_KEY_LINE_VERSION}'"
+                          if server_keyed and name in versionless else "")
             if server_keyed and _ntpdata_ok(out, [server]) and counters["authenticated"] != "yes":
                 # In sync, but not with the key: the keyed line is not in use.
                 _fail(target, f"chrony is in sync with {name} but not authenticated with the NTP key after {waited} s "
-                              f"(Authenticated: {counters['authenticated'] or '?'}); reboot the box or run menu 5 again{also}",
+                              f"(Authenticated: {counters['authenticated'] or '?'}){no_version}; "
+                              f"reboot the box or run menu 5 again{also}",
                       code="E17")
             elif counters["seen"] and counters["rx"] > 0 and counters["valid_rx"] == 0:
                 # Replies arrive and are thrown away: the path is fine, the key is not.
                 _fail(target, f"NTP server replies were rejected for {name} in {waited} s (RX {counters['rx']}, valid RX 0, "
-                              f"authenticated {counters['authenticated'] or '?'}); check the NTP key, keyType and keyNo "
-                              f"on the box and the server{also}", code="E17")
+                              f"authenticated {counters['authenticated'] or '?'}){no_version}; check the NTP key, keyType "
+                              f"and keyNo on the box and the server{also}", code="E17")
             elif _ntpdata_not_answered(out, [server]):
                 # Configured on the box, but no reply: a network path problem, not the setting.
                 _fail(target, f"chrony has {name} but got no reply in {waited} s (Stratum 0, Reach 0"
                               f"{', RX 0' if counters['seen'] else ''}); "
                               f"check that this box can reach the NTP server on UDP 123{also}", code="E17")
             else:
-                _fail(target, f"chronyc ntpdata did not show {name} in sync after {waited} s{also}", code="E17")
+                _fail(target, f"chronyc ntpdata did not show {name} in sync after {waited} s{no_version}{also}", code="E17")
             return
         # print(f"DEBUG ntp {target.label()}: verified after {tries} check(s), {waited} s")
         removed = False
@@ -874,8 +983,7 @@ def _confirm(waiting: List[Target]) -> bool:
     mistake cannot be restored from the toolkit. That is why one y is not
     enough there, with or without CNSA_STRICT. N, Q or Enter cancels.
     """
-    answer = input(f"\n      Apply NTP to {boxes(len(waiting))} now? [y/N]: ").strip().lower()
-    if answer not in YES_ANSWERS:
+    if not prompt_yes(f"\n      Apply NTP to {boxes(len(waiting))} now? [y/N]: "):
         return False
     losing = [t for t in waiting if (int(t.collective), t.appliance_id) in _KEY_DROPS]
     if not losing:

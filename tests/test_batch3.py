@@ -1514,12 +1514,14 @@ class NinthBatchTests(unittest.TestCase):
 
         box = Target(appliance_id="a1", hostname="a1", collective=1)
         box.ssh_fqdn, box.ssh_ip = "a1.example", "192.0.2.9"
-        with mock.patch.object(sc, "_CONN_TIMES", {}), mock.patch.object(sc, "_CONN_COUNTS", {}):
+        # Fixed threshold, so the test does not move with the config default.
+        with mock.patch.object(sc, "_CONN_TIMES", {}), mock.patch.object(sc, "_CONN_COUNTS", {}), \
+                mock.patch.object(sc, "SSHBRUTE_WARN_AT", 4):
             self.assertEqual(sc.sshbrute_hint(box), "")
             for _ in range(5):
                 sc._count_conn("a1.example", "login")
             self.assertEqual(sc.recent_connections(box), 5)
-            self.assertIn("SSHBRUTE from this session", sc.sshbrute_hint(box))
+            self.assertIn("SSHBRUTE from this computer", sc.sshbrute_hint(box))
             self.assertGreater(sc.seconds_until_quiet(box), 0)
             sc._debug_conn_report()  # per-run counts clear; session times stay
             self.assertEqual(sc.recent_connections(box), 5)
@@ -1545,6 +1547,233 @@ class NinthBatchTests(unittest.TestCase):
             client._get_appliance("a1")
             client._get_appliance("a1")
         self.assertEqual(http.get.call_count, 5)
+
+
+class TenthBatchTests(unittest.TestCase):
+    """y/N re-asks, empty allowed-sources map inherits, plain unreachable message, connection times survive a restart."""
+
+    def test_yes_no_reasks_on_typo(self) -> None:
+        from core import utils
+
+        answers = iter(["s", "maybe", "y"])
+        err = io.StringIO()
+        with mock.patch("builtins.input", lambda p="": next(answers)), mock.patch("sys.stderr", err):
+            self.assertTrue(utils.prompt_yes("Delete? [y/N]: "))
+        self.assertEqual(err.getvalue().count("Answer y or n."), 2)
+        with mock.patch("builtins.input", lambda p="": ""):
+            self.assertFalse(utils.prompt_yes("? [y/N]: "))
+            self.assertTrue(utils.prompt_yes("? [Y/n]: ", default_yes=True))
+        with mock.patch("builtins.input", lambda p="": "no"):
+            self.assertFalse(utils.prompt_yes("? [y/N]: "))
+        with mock.patch("builtins.input", lambda p="": "\x18"), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                utils.prompt_yes("? [y/N]: ")
+
+    def test_empty_allowed_sources_inherits(self) -> None:
+        from core.prompts import resolve_allowed_sources
+
+        top = {"all": {"ssh": [{"address": "0.0.0.0", "netmask": 0}]}}
+        self.assertEqual(resolve_allowed_sources({"allowed_sources": {"all": {"ssh": []}}}, {"allowed_sources": top}), top)
+        own = {"all": {"ssh": [{"address": "192.0.2.10", "netmask": 32}]}}
+        self.assertEqual(resolve_allowed_sources({"allowed_sources": own}, {"allowed_sources": top}), own)
+
+    def test_menu_c_delete_prunes_empty_slot(self) -> None:
+        from tools import credentials_editor as ce
+
+        ed = ce.CredentialsEditor.__new__(ce.CredentialsEditor)
+        src = {"all": {"ssh": [{"address": "192.0.2.10", "netmask": 32}]}}
+        answers = iter(["d", "1", "y", "b"])
+        with mock.patch("tools.credentials.pages_allow._pick", lambda p, keys: next(answers)), \
+                mock.patch.object(ed, "_row_number", lambda n: int(next(answers))), \
+                mock.patch("tools.credentials.pages_allow.prompt_yes", lambda p: next(answers) == "y"), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            ed.allow_rows_page(src, "all", "ssh", "Collective 1", collective=True)
+        self.assertEqual(src, {})
+
+    def test_unreachable_message_names_each_address_once(self) -> None:
+        import requests
+
+        from api import appgate
+
+        client = appgate.AppGateClient("ctrl.example", fallback_ip="192.0.2.50")
+        http = mock.MagicMock()
+        http.get.side_effect = requests.exceptions.ConnectTimeout("timed out")
+        with mock.patch("api.appgate._http", lambda: http), \
+                mock.patch("api.appgate.insecure_api_enabled", lambda: True), \
+                mock.patch.object(appgate, "_PEER_VERSION_SEEN", {}), \
+                mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(RuntimeError) as cm:
+                client.login("u", "p")
+        text = str(cm.exception)
+        self.assertTrue(text.startswith("Could not reach the Controller at any address: "))
+        self.assertEqual(text.count("ctrl.example"), 1)
+        self.assertIn("192.0.2.50 (no answer on port", text)
+
+    def test_connection_times_survive_restart(self) -> None:
+        import time as _time
+
+        import ssh.client as sc
+
+        folder = tempfile.mkdtemp()
+        try:
+            path = os.path.join(folder, "ssh-recent.json")
+            with mock.patch.object(sc, "_CONN_FILE", path), mock.patch.object(sc, "_CONN_TIMES", {}), \
+                    mock.patch.object(sc, "_CONN_COUNTS", {}):
+                for _ in range(4):
+                    sc._count_conn("box.example", "login")
+                sc._save_conn_times()
+            with open(path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(len(saved["box.example"]), 4)
+            with mock.patch.object(sc, "_CONN_FILE", path), mock.patch.object(sc, "_CONN_TIMES", {}):
+                sc._load_conn_times()  # a fresh session (restart) reads them back
+                self.assertEqual(len(sc._recent_times(["box.example"])), 4)
+            old = {"box.example": [_time.time() - 10_000]}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(old, fh)
+            with mock.patch.object(sc, "_CONN_FILE", path), mock.patch.object(sc, "_CONN_TIMES", {}):
+                sc._load_conn_times()
+                self.assertEqual(sc._recent_times(["box.example"]), [])
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+class EleventhBatchTests(unittest.TestCase):
+    """Typed-word and 1/2/Q prompts ask again, menu 3 preview wording, background output held, old report names pruned, NTP name hint."""
+
+    def test_typed_word_reasks_and_q_cancels(self) -> None:
+        from core import utils
+
+        answers = iter(["dlete", "delete"])
+        err = io.StringIO()
+        with mock.patch("builtins.input", lambda p="": next(answers)), mock.patch("sys.stderr", err),                 mock.patch("sys.stdout", io.StringIO()):
+            self.assertTrue(utils.confirm_typed_word("? ", "delete"))
+        self.assertIn("That was not 'delete'", err.getvalue())
+        for cancel in ("q", "", "N"):
+            with mock.patch("builtins.input", lambda p="", c=cancel: c), mock.patch("sys.stdout", io.StringIO()):
+                self.assertFalse(utils.confirm_typed_word("? ", "delete"))
+
+    def test_choice_reasks_with_reason(self) -> None:
+        from core import utils
+
+        answers = iter(["a", "3", "2"])
+        err = io.StringIO()
+        with mock.patch("builtins.input", lambda p="": next(answers)), mock.patch("sys.stderr", err):
+            self.assertEqual(utils.prompt_choice("Select 1, 2, or Q: ", ("1", "2", "q")), "2")
+        self.assertEqual(err.getvalue().count("Choose 1, 2 or Q."), 2)
+        with mock.patch("builtins.input", lambda p="": "\x18"), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                utils.prompt_choice("? ", ("1", "q"))
+
+    def test_preview_word(self) -> None:
+        from core.inventory import STATUS_PREVIEW, Target
+        from core.ui import run_summary
+
+        box = Target(appliance_id="a1", hostname="a1")
+        box.status = STATUS_PREVIEW
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            run_summary([box], preview=True, preview_word="to run (each box's state is read when it runs)")
+        self.assertIn("1 to run", out.getvalue())
+        self.assertNotIn("would change", out.getvalue())
+
+    def test_background_keeps_streams_until_drained(self) -> None:
+        from concurrent.futures import Future
+
+        from core import batch
+        from core.inventory import Target
+
+        real_out, real_err = sys.stdout, sys.stderr
+        routed_out = batch._ThreadRoutedStream(real_out, "out")
+        routed_err = batch._ThreadRoutedStream(real_err, "err")
+        fut = Future()
+        buf = batch._BoxBuffer()
+        try:
+            sys.stdout, sys.stderr = routed_out, routed_err
+            batch._keep_streams_for_background(real_out, real_err)
+            with batch._BACKGROUND_LOCK:
+                batch._BACKGROUND.append((Target(appliance_id="a1", hostname="a1"), fut, buf))
+            batch.drain_background_output(out=io.StringIO(), err=io.StringIO())
+            self.assertIs(sys.stdout, routed_out)  # still running: lines stay held
+            buf.append(("out", "late line\n"))
+            fut.set_result(None)
+            shown = io.StringIO()
+            batch.drain_background_output(out=shown, err=shown)
+            self.assertIn("late line", shown.getvalue())
+            self.assertIs(sys.stdout, real_out)
+            self.assertIsNone(batch._SAVED_STREAMS)
+        finally:
+            sys.stdout, sys.stderr = real_out, real_err
+            batch._SAVED_STREAMS = None
+            with batch._BACKGROUND_LOCK:
+                batch._BACKGROUND.clear()
+
+    def test_old_report_names_pruned(self) -> None:
+        from core import reports
+
+        folder = tempfile.mkdtemp()
+        try:
+            names = ["acas-harden-20260922T170126Z.json", "acas-harden-20261205T013117_553223Z.json",
+                     "acas-harden-20261205T013239_928631Z.json", "acas-20260922T170126Z.json"]
+            for n in names:
+                open(os.path.join(folder, n), "w").close()
+            with mock.patch.object(reports, "REPORT_KEEP", 2):
+                reports._prune_reports(folder, "acas-harden")
+            left = sorted(os.listdir(folder))
+            self.assertEqual(left, ["acas-20260922T170126Z.json", "acas-harden-20261205T013117_553223Z.json",
+                                    "acas-harden-20261205T013239_928631Z.json"])
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_ntp_name_hint(self) -> None:
+        from tools import ntp
+
+        v6_first = ("2001:db8::8 STREAM time.example\n2001:db8::8 DGRAM\n"
+                    "192.0.2.8 STREAM\n192.0.2.8 DGRAM\n")
+        # chrony uses the IPv6 address: blame it, and offer the IPv4 one from the lookup.
+        hint = ntp._name_hint(v6_first, "time.example", ["2001:db8::8"])
+        self.assertIn("chrony is using the IPv6 address 2001:db8::8", hint)
+        self.assertIn("give the IPv4 address (192.0.2.8)", hint)
+        # chrony uses IPv4 although the lookup lists IPv6 first (the lab case): no address hint.
+        self.assertEqual(ntp._name_hint(v6_first, "time.example", ["192.0.2.8"]), "")
+        # chrony has no address: the lookup decides.
+        self.assertIn("does not resolve", ntp._name_hint("", "time.example"))
+        self.assertIn("resolves to 2001:db8::8, 192.0.2.8, but chrony has no source",
+                      ntp._name_hint(v6_first, "time.example"))
+        self.assertEqual(ntp._named_server_hint(object(), None, "192.0.2.8"), "")
+
+    def test_named_server_hint_reads_chrony_address(self) -> None:
+        from tools import ntp
+
+        out_v4 = "Remote address  : 192.0.2.8 (C0000208)\nStratum         : 0\n"
+        out_v6 = "Remote address  : 2001:db8::8 (ABCD)\nStratum         : 0\n"
+        self.assertEqual(ntp._chrony_addresses(out_v6), ["2001:db8::8"])
+        session = mock.MagicMock()
+        session.resolve_name.return_value = "2001:db8::8 STREAM time.example\n192.0.2.8 STREAM\n"
+        # IPv4 in use: no box lookup at all.
+        self.assertEqual(ntp._named_server_hint(session, None, "time.example", out_v4), "")
+        session.resolve_name.assert_not_called()
+        hint = ntp._named_server_hint(session, None, "time.example", out_v6)
+        self.assertIn("chrony is using the IPv6 address 2001:db8::8", hint)
+        session.resolve_name.side_effect = RuntimeError("ssh down")
+        self.assertEqual(ntp._named_server_hint(session, None, "time.example", ""), "")
+
+    def test_menu_enter_shows_finished_background_box(self) -> None:
+        import main
+
+        drained = []
+        answers = iter(["", "", "q"])
+        out = io.StringIO()
+        with mock.patch("core.batch.drain_background_output", lambda: drained.append(1)), \
+                mock.patch("builtins.input", lambda p="": next(answers)), mock.patch("sys.stdout", out):
+            self.assertEqual(main._prompt_menu_choice(), "q")
+        self.assertNotIn("Invalid choice", out.getvalue())
+        self.assertGreaterEqual(len(drained), 3)  # before the menu and before each prompt
+
+    def test_sshbrute_defaults_match_box_rule(self) -> None:
+        import config as cfg
+
+        self.assertEqual((cfg.SSHBRUTE_WINDOW_SEC, cfg.SSHBRUTE_WARN_AT), (300, 7))
 
 
 if __name__ == "__main__":

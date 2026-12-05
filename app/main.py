@@ -22,8 +22,8 @@ if os.path.isdir(_VENDOR_SITE):
 # Pack script drops this file into the GitHub zip only (gitignored). Hides D/U.
 IS_RELEASE = os.path.isfile(os.path.join(_APP_DIR, "vendor", "RELEASE"))
 
-from config import ACAS_MODES, CTRL_C_REPEAT_SEC, DEBUG, MENU_CHOICE_ALIASES, NO_ANSWERS, YES_ANSWERS
-from core.utils import HaltError, OperatorStop
+from config import ACAS_MODES, CTRL_C_REPEAT_SEC, DEBUG, MENU_CHOICE_ALIASES, NO_ANSWERS
+from core.utils import HaltError, OperatorStop, prompt_yes
 # Loaded here so its input() (which drops typed-ahead keys) covers the main menu
 # and the Ctrl+C question too, not only prompts after a tool has been opened.
 import core.ui  # noqa: F401,E402
@@ -57,11 +57,11 @@ def _ask_cancel_job(at_prompt: bool = False) -> bool:
     """
     hint = " (N starts this tool again)" if at_prompt else ""
     try:
-        ans = input(f"\nCancel this job and return to menu?{hint} [y/N]: ").strip().lower()
+        # prompt_yes asks again on a typo instead of reading it as No.
+        return prompt_yes(f"\nCancel this job and return to menu?{hint} [y/N]: ")
     except (KeyboardInterrupt, EOFError):
         print()
         return True
-    return ans in YES_ANSWERS
 
 
 _STDIN_WAIT_NAMES = frozenset(
@@ -252,7 +252,15 @@ def _prompt_menu_choice() -> str:
     print(f"  {step('Q)')} Quit")
     print()
     while True:
+        # Also before every re-ask: a background box that finished while the
+        # menu waited shows its block when the operator presses Enter. Before,
+        # it waited for the next full menu, i.e. after another tool had run.
+        drain_background_output()
         raw = input(f"Select {_menu_select_hint()}: ")
+        if not raw.strip():
+            # Enter only shows the prompt again (and any finished background box);
+            # it is not an invalid choice.
+            continue
         choice = _normalize_menu_choice(raw)
         if choice:
             return choice
@@ -637,11 +645,13 @@ def _cli(argv: Optional[List[str]] = None) -> None:
             continue
         print()
         try:
-            again = input("Return to menu? [Y/n]: ").strip().lower()
+            # prompt_yes asks again on a typo; before, any answer but n/no
+            # (an `x`) went back to the menu with no word.
+            again = prompt_yes("Return to menu? [Y/n]: ", default_yes=True)
         except KeyboardInterrupt:
             print()
             continue
-        if again in NO_ANSWERS:
+        if not again:
             if code:
                 sys.exit(code)
             return

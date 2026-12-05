@@ -141,7 +141,9 @@ def redact_for_backup(obj: Any) -> Any:
 
 # A report or pre-change folder name ends in the UTC stamp _utc_stamp writes
 # (20261202T205710_393375Z), so names of one type sort oldest first.
-_STAMP_RE = r"\d{8}T\d{6}_\d+Z"
+# Microseconds are optional: older toolkit versions named reports without them,
+# and a pattern that required them never pruned those files.
+_STAMP_RE = r"\d{8}T\d{6}(?:_\d+)?Z"
 
 
 def _prune_reports(reports_dir: str, prefix: str) -> None:

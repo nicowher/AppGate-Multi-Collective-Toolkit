@@ -18,12 +18,13 @@ Health from GET /appliances/status (6.7 labels). error is still configurable;
 offline/not active/warning are skipped so we do not push to unreachable boxes.
 """
 import ipaddress
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from core.utils import clean_for_terminal
+from core.utils import clean_for_terminal, prompt_yes
 from core.checks import format_scoped_ip, is_ip
 from config import (
     APPLIANCE_FUNCTION_NAMES,
@@ -498,12 +499,24 @@ def _display(text: str) -> str:
     return clean_for_terminal(text)
 
 
-def prompt_exclusions(targets: List[Target], after_table: Optional[Callable[[], None]] = None) -> List[Target]:
+def prompt_exclusions(
+    targets: List[Target],
+    after_table: Optional[Callable[[], None]] = None,
+    skipped_count: int = 0,
+    skipped_pick: Optional[Dict[str, str]] = None,
+) -> List[Target]:
     """Step 2: print the table; Enter keeps all.
 
     Tokens: row number, ranges (1-10,12-20), 1.hostname, unique hostname,
     SSH IP, or appliance UUID. A hostname in two collectives only matches
     as N.hostname.
+
+    skipped_count: boxes set aside for their health (listed as S1, S2, ...).
+    With any, an answer made only of S tokens (S1, +S1, S1,S3) runs just those
+    boxes, and a selection that leaves no healthy box asks whether to run only
+    skipped boxes. Before, a box skipped for health could be run only together
+    with a healthy one, so repairing the one box a change had just broken also
+    touched another box. The S tokens go back to the caller in skipped_pick["raw"].
     """
     # Hostnames are cleaned in list_targets. The address column is cleaned here for
     # display only, so a control or bidi character cannot reach the terminal while
@@ -576,6 +589,12 @@ def prompt_exclusions(targets: List[Target], after_table: Optional[Callable[[], 
             # really named "q" is still chosen as "-1.q" or "+1.q".
             print("      Cancelled.")
             raise SystemExit(0)
+        if skipped_count and re.fullmatch(r"\+?s\d+(\s*,\s*\+?s\d+)*", raw, re.IGNORECASE):
+            # Only skipped boxes: no healthy row is run; the caller confirms each S box.
+            # print(f"DEBUG select: only skipped boxes {raw!r}")
+            if skipped_pick is not None:
+                skipped_pick["raw"] = raw.replace("+", "")
+            return []
         try:
             kept_idx, unmatched, only = select_rows(raw, row_keys)
         except ValueError as exc:
@@ -599,6 +618,8 @@ def prompt_exclusions(targets: List[Target], after_table: Optional[Callable[[], 
             print("      Nothing was selected. Enter the list again.", file=sys.stderr)
             continue
         if not kept_idx:
+            if skipped_count and prompt_yes("      That leaves no healthy appliance. Run only skipped boxes (S1 ...)? [y/N]: "):
+                return []
             print("      That leaves no appliance to run. Enter the list again.", file=sys.stderr)
             continue
         break

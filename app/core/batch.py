@@ -232,9 +232,16 @@ def run_target_batch(
                     del buf[:len(shown)]
                     _flush_box(shown, out_w, err_w)
             finally:
-                # Always put the real streams back, even if printing a held block fails.
+                # Always put the real streams back, even if printing a held block fails,
+                # unless a box is still running: its worker would then write straight
+                # into the next menu prompt (the buffer only catches writes made through
+                # the stand-in). The stand-in stays until drain_background_output has
+                # printed the last background box; main-thread writes pass through it.
                 if install:
-                    sys.stdout, sys.stderr = real_out, real_err
+                    if running_bufs and not finished:
+                        _keep_streams_for_background(real_out, real_err)
+                    else:
+                        sys.stdout, sys.stderr = real_out, real_err
             if not finished:
                 _mark_unfinished(futures, handled, on_fail, running_bufs)
 
@@ -252,6 +259,25 @@ STOPPED_CODE = "E26"
 # Ctrl+C ended the wait). The menu waits for them before it is shown again.
 _BACKGROUND: list = []
 _BACKGROUND_LOCK = threading.Lock()
+# The real (stdout, stderr) while a stopped batch's stand-in streams stay
+# installed for its background boxes; None when the real streams are in place.
+_SAVED_STREAMS: Optional[tuple] = None
+
+
+def _keep_streams_for_background(real_out, real_err) -> None:
+    """Leave the stand-in streams installed and remember the real ones for drain_background_output."""
+    global _SAVED_STREAMS
+    if _SAVED_STREAMS is None:
+        _SAVED_STREAMS = (real_out, real_err)
+    # print("DEBUG batch: stand-in streams kept for background boxes")
+
+
+def _restore_streams_if_idle() -> None:
+    """Put the real streams back once no background box is left (called with _BACKGROUND_LOCK held)."""
+    global _SAVED_STREAMS
+    if _SAVED_STREAMS is not None and not _BACKGROUND:
+        sys.stdout, sys.stderr = _SAVED_STREAMS
+        _SAVED_STREAMS = None
 
 
 def _mark_unfinished(futures: Dict[Any, Any], handled: set, on_fail: Callable,
@@ -303,6 +329,7 @@ def drain_background_output(out=None, err=None) -> list:
     with _BACKGROUND_LOCK:
         done = [item for item in _BACKGROUND if item[1].done()]
         _BACKGROUND[:] = [item for item in _BACKGROUND if not item[1].done()]
+        _restore_streams_if_idle()
     out = out or sys.stdout
     err = err or sys.stderr
     labels = []

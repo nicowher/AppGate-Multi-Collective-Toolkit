@@ -177,6 +177,14 @@ class AllowPages:
             if choice == "d":
                 if prompt_yes(f"      Delete {self._allow_line(own[n - 1])}? [y/N]: "):
                     rows.pop(off + n - 1)
+                    # The last row out takes its empty slot and type with it, so
+                    # the file does not keep a map that has no rows (the tools
+                    # read such a map as inherit too, but it is tidier and the
+                    # review shows the collective back on the global map).
+                    if not rows:
+                        block.pop(slot, None)
+                        if not block:
+                            src.pop(key, None)
                 continue
             row = _cancellable(self._allow_form, own[n - 1] if isinstance(own[n - 1], dict) else {})
             if row:

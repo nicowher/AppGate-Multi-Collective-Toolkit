@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 import core.vendor  # noqa: F401,E402
 from core.checks import has_control_chars
 from core.fileperm import FilePermError, require_private_file
-from config import DEBUG, YES_ANSWERS
+from config import DEBUG, NO_ANSWERS, YES_ANSWERS
 
 
 def cnsa_strict() -> bool:
@@ -489,8 +489,26 @@ def load_credentials(path: str) -> Dict[str, Any]:
 
 
 def prompt_yes(prompt: str, *, default_yes: bool = False) -> bool:
-    """A control character is cancel, not No. Ctrl+X must not continue the job."""
-    return prompt_yes_answer(input(prompt), default_yes=default_yes)
+    """A [y/N] question: y/yes is True, n/no is False, Enter takes the default, anything else asks again.
+
+    Any answer that was not yes used to count as No with no message, so a
+    typo (an `s` meant for the next menu) silently cancelled or skipped a step.
+    A control character still cancels (KeyboardInterrupt), not No: Ctrl+X must
+    not continue the job.
+    """
+    while True:
+        raw = input(prompt)
+        if has_control_chars(raw):
+            return prompt_yes_answer(raw, default_yes=default_yes)  # raises the cancel
+        text = raw.strip().lower()
+        if not text:
+            return default_yes
+        if text in YES_ANSWERS:
+            return True
+        if text in NO_ANSWERS:
+            return False
+        # print(f"DEBUG prompt: re-ask, answer length={len(text)}")
+        print("      Answer y or n.", file=sys.stderr)
 
 
 def prompt_yes_answer(raw: str, *, default_yes: bool = False) -> bool:
@@ -522,6 +540,45 @@ def confirm_typed_yes(prompt: str) -> bool:
             return False
         # print(f"DEBUG confirm: re-ask, answer length={len(raw)}")
         print("      Type YES in capitals to go ahead, or N to cancel.", file=sys.stderr)
+
+
+def confirm_typed_word(prompt: str, word: str) -> bool:
+    """True only when the operator types word exactly; Q, N or Enter cancels; anything else asks again.
+
+    Menu C's "Type delete" used to give up on the first typo ("Not deleted")
+    and go back to the page, unlike every y/N question, which asks again. A
+    control character cancels, as at prompt_yes.
+    """
+    while True:
+        raw = input(prompt).strip()
+        if raw == word:
+            return True
+        if raw.lower() in CANCEL_ANSWERS or has_control_chars(raw):
+            print("      Not done.")
+            return False
+        # print(f"DEBUG confirm word: re-ask, answer length={len(raw)}")
+        print(f"      That was not '{word}'. Type {word} to go ahead, or Q to cancel.", file=sys.stderr)
+
+
+def prompt_choice(prompt: str, choices: Sequence[str]) -> str:
+    """Ask until the answer is one of choices (lowercase); a wrong answer says which are allowed.
+
+    The 1/2/Q prompts used to show the question again with no word, so the
+    operator could not tell whether the key was read. A control character
+    cancels (KeyboardInterrupt), as at prompt_yes.
+    """
+    allowed = [c.lower() for c in choices]
+    shown = ", ".join(c.upper() for c in allowed[:-1]) + f" or {allowed[-1].upper()}" if len(allowed) > 1 else allowed[0].upper()
+    while True:
+        raw = input(prompt)
+        if has_control_chars(raw):
+            print("\n      Cancelled.", file=sys.stderr)
+            raise KeyboardInterrupt
+        text = raw.strip().lower()
+        if text in allowed:
+            return text
+        # print(f"DEBUG choice: re-ask, answer length={len(text)}")
+        print(f"      Choose {shown}.", file=sys.stderr)
 
 
 def is_yes(answer: str, *, default_yes: bool = False) -> bool:

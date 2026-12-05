@@ -131,7 +131,7 @@ def _find_ssh_address(target, probe: Optional[dict] = None) -> bool:
     The worker then logs in once on the pinned address. A separate test login
     here used to double the SSH connections per box and trip SSHBRUTE.
     """
-    from config import YES_ANSWERS
+    from core.utils import prompt_yes
 
     if _session_pin_ok(target):
         pinned = target.session_ssh_host()
@@ -185,8 +185,7 @@ def _find_ssh_address(target, probe: Optional[dict] = None) -> bool:
         )
         print(f"      {key.get_name()} {_host_key_fingerprint(key)}", file=sys.stderr)
         verb = "Replace the stored key" if changed else "Store this key and continue"
-        ans = input(f"      {verb}? [y/N]: ").strip().lower()
-        if ans not in YES_ANSWERS:
+        if not prompt_yes(f"      {verb}? [y/N]: "):
             target.status = STATUS_FAILED
             target.error = "SSH host key was not stored"
             target.code = "E07"
@@ -225,7 +224,7 @@ def _offer_sshbrute_wait(targets) -> None:
         return
     longest = int(max(wait_s for _t, wait_s in busy)) + 1
     for target, _wait_s in busy:
-        print(f"      WARNING {target.label()}: {recent_connections(target)} SSH connections from this session in the "
+        print(f"      WARNING {target.label()}: {recent_connections(target)} SSH connections from this computer in the "
               f"last {int(SSHBRUTE_WINDOW_SEC)} s; SSHBRUTE on the box may block the next ones.", file=sys.stderr)
     if not sys.stdin or not sys.stdin.isatty():
         return

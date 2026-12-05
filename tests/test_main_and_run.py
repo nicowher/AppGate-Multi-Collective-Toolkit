@@ -203,8 +203,12 @@ class RunFlowTests(unittest.TestCase):
             raise OperatorStop
 
         asked = []
+        import ssh.client as ssh_client
+
+        state = os.path.join(tempfile.mkdtemp(), "ssh-recent.json")  # keep the pool's state file out of reports/
         with mock.patch.object(main, "_dispatch_tool", boom), \
                 mock.patch.object(main, "_ask_cancel_job", lambda: asked.append(1) or True), \
+                mock.patch.object(ssh_client, "_CONN_FILE", state), \
                 mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(main._run_selected_tool("3", []), 130)
         self.assertEqual(asked, [])
@@ -312,6 +316,36 @@ class SelectionTests(unittest.TestCase):
         with mock.patch("builtins.input", lambda *_: next(answers)), mock.patch("sys.stdout", io.StringIO()):
             kept = inventory.prompt_exclusions(boxes)
         self.assertEqual([t.appliance_id for t in kept], ["a1", "b1"])
+
+
+class SkippedOnlyTests(unittest.TestCase):
+    """Boxes set aside for health can be run on their own, still after the include confirm."""
+
+    def _select(self, answers):
+        from core import run
+
+        healthy = _box(1, "a1", "pending")
+        sick = _box(1, "s1", "pending")
+        sick.health = "warning"
+        keys = iter(answers)
+        from core import inventory
+
+        pick = {}
+        with mock.patch("builtins.input", lambda *_: next(keys)), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            picked = inventory.prompt_exclusions([healthy], skipped_count=1, skipped_pick=pick)
+            picked += run._offer_skipped([sick], listed=True, preset=pick.get("raw", ""))
+        return [t.appliance_id for t in picked]
+
+    def test_s_tokens_run_only_skipped(self) -> None:
+        self.assertEqual(self._select(["+S1", "y"]), ["s1"])
+        self.assertEqual(self._select(["s1", "n"]), [])
+
+    def test_empty_selection_offers_skipped(self) -> None:
+        # -1 leaves no healthy box: yes runs only skipped ones, which are then picked and confirmed.
+        self.assertEqual(self._select(["-1", "y", "S1", "y"]), ["s1"])
+        # No: the appliance list is asked again.
+        self.assertEqual(self._select(["-1", "n", "", ""]), ["a1"])
 
 
 class MainMenuTests(unittest.TestCase):

@@ -346,8 +346,12 @@ SSH_PROBE_HEAD_START = 1.0
 # run it warns about a box with SSHBRUTE_WARN_AT or more in the last
 # SSHBRUTE_WINDOW_SEC seconds and offers to wait, and a timeout right after
 # such connections is named as probably SSHBRUTE. Set them to the box's rule.
-SSHBRUTE_WINDOW_SEC = 120
-SSHBRUTE_WARN_AT = 4
+# The appliance rule seen in the lab (sudo iptables -S SSHBRUTE) is 10 new
+# connections in 300 s, then DROP; warning at 7 leaves room for one more run
+# (a run makes 1-3 connections). A shorter window forgot connections the box
+# still counted, so spaced runs reached the limit with no warning.
+SSHBRUTE_WINDOW_SEC = 300
+SSHBRUTE_WARN_AT = 7
 # cz-configd restart (ACAS harden) can outlast a normal SSH command.
 ACAS_SSH_TIMEOUT = 60
 # Harden restarts cz-configd in the background and exits, so the service is

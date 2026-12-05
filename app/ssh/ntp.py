@@ -102,6 +102,21 @@ class NtpSsh(SSHSession):
 
         return self._with_ssh_endpoints(host, _run, error="reading chrony config failed")
 
+    def resolve_name(self, host: Union[str, Sequence[str]], name: str) -> str:
+        """The box's own lookup of an NTP server name (getent ahosts), in the order the box would try them.
+
+        chrony resolves a name on the box, so a lookup from this computer says
+        nothing about which address chrony got. Read only; run on the pooled
+        session. Refused for a value that is not a valid hostname.
+        """
+        if not is_valid_host(name) or is_ip(name):
+            return ""
+        # print(f"DEBUG ntp-ssh: getent ahosts {name!r}")
+        def _run(client) -> str:
+            return self._run(client, f"getent ahosts {shlex.quote(name)}", check=False)
+
+        return self._with_ssh_endpoints(host, _run, error="name lookup on the box failed")
+
     def burst(self, host: Union[str, Sequence[str]]) -> str:
         """Ask chrony to send a few requests to every source now (chronyc burst 4/4).
 

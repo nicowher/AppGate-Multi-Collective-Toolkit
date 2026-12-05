@@ -94,12 +94,13 @@ def _count_color(part: str) -> str:
         return bad(part, stream=sys.stdout)
     if part.endswith(" not reached"):
         return caution(part, stream=sys.stdout)
-    if part.endswith(" would change"):
+    if part.endswith(" would change") or " to run" in part:
         return note(part, stream=sys.stdout)
     return part
 
 
-def run_summary(targets: Iterable, *, preview: bool, list_failed: bool = True) -> None:
+def run_summary(targets: Iterable, *, preview: bool, list_failed: bool = True,
+                preview_word: str = "would change") -> None:
     """End of a menu run: one counts line, then one line per failed box with its code.
 
     Before, the operator scrolled back through every step to find what failed.
@@ -113,7 +114,10 @@ def run_summary(targets: Iterable, *, preview: bool, list_failed: bool = True) -
         count[t.status] = count.get(t.status, 0) + 1
     if preview:
         parts = [
-            f"{count.get(STATUS_PREVIEW, 0)} would change",
+            # preview_word: menu 3 cannot read a box before it runs, so its
+            # boxes are "to run", not "would change" (an already hardened box
+            # was counted as a change that then did not happen).
+            f"{count.get(STATUS_PREVIEW, 0)} {preview_word}",
             f"{count.get(STATUS_UNCHANGED, 0)} already set",
             f"{count.get(STATUS_FAILED, 0)} failed",
         ]

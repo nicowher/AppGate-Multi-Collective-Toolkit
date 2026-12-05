@@ -36,7 +36,6 @@ from config import (
     DEBUG,
     SSH_PRIME_TIMEOUT,
     WRITE_RUN_REPORT,
-    YES_ANSWERS,
     warn_insecure_transport,
 )
 from core.color import caution
@@ -663,8 +662,7 @@ def _confirm_replace(
         desired = plans.get(_plan_key(target))
         if desired:
             _print_plan(target.label(), "replace", desired, current=_REPLACE_CURRENT.get(_plan_key(target)))
-    first = input("\n      Proceed with replace? [y/N]: ").strip().lower()
-    if first not in YES_ANSWERS:
+    if not prompt_yes("\n      Proceed with replace? [y/N]: "):
         print("      Cancelled.")
         raise SystemExit(0)
     # A wrong answer asks again (core.utils.confirm_typed_yes); only N, Q or Enter cancels.
@@ -730,7 +728,10 @@ def _plan_all(selected: List[Target], collectives: list) -> Dict[str, Dict[str, 
         if target.status == STATUS_FAILED:
             continue
         if not desired:
-            _fail(target, "no allowed_sources left after slot merge / exclude-self")
+            # Said in terms the operator can act on; "slot merge / exclude-self" was internal wording.
+            _fail(target, f"no allowed-source rows apply to this box (types all and {', '.join(target.functions) or '-'}"
+                          f"; this computer's own /32 rows are left out). Check collective {target.collective}'s "
+                          "allowed_sources in menu C")
             continue
         plans[_plan_key(target)] = desired
     return plans
@@ -982,10 +983,7 @@ def main() -> None:
                 print("      Cancelled. Nothing was changed.")
                 return False
         else:
-            answer = input(
-                f"\n      Apply these allowed-source changes to {boxes(len(waiting))} now? [y/N]: "
-            ).strip().lower()
-            if answer not in YES_ANSWERS:
+            if not prompt_yes(f"\n      Apply these allowed-source changes to {boxes(len(waiting))} now? [y/N]: "):
                 return False
         # Ask about wide rows only where they are really being added: a /0
         # already in a slot was listed again on every Add, and on every Replace

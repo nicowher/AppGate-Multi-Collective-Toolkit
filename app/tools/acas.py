@@ -49,7 +49,7 @@ from core.prompts import (
     collective_for_target,
     prepare_collectives,
 )
-from core.utils import load_credentials, run_tool
+from core.utils import load_credentials, prompt_choice, run_tool
 from core.reports import write_json_report
 from ssh.acas import AcasPrep
 from ssh.client import run_ssh_batch, ssh_password_for
@@ -96,9 +96,7 @@ def _prompt_mode() -> str:
     print("ACAS scan prep:")
     print("  1) Unharden  (iptables SSHBRUTE, sudo NOPASSWD, banner TTY skip)")
     print(f"  2) Harden    (remove overlay, restart {ACAS_CZCONFIGD_UNIT})")
-    choice = ""
-    while choice not in ("1", "2", "q"):
-        choice = input("Select 1, 2, or Q: ").strip().lower()
+    choice = prompt_choice("Select 1, 2, or Q: ", ("1", "2", "q"))
     if choice == "q":
         print("      Cancelled.")
         raise SystemExit(0)
@@ -266,9 +264,9 @@ def _preview(selected: List[Target], mode: str) -> None:
     verb = "Unharden" if mode == "unharden" else "Harden"
     step_banner("[3/3]", f"{verb} each box over SSH", f"{boxes(len(selected))}, up to {SSH_CONCURRENCY} at a time")
     if mode == "unharden":
-        plan = "cz-config nopasswd, sudo drop-in, banner TTY skip, open SSHBRUTE"
+        plan = "where not done yet: cz-config nopasswd, sudo drop-in, banner TTY skip, open SSHBRUTE"
     else:
-        plan = f"nopasswd off, restore backups, remove drop-in, restart {ACAS_CZCONFIGD_UNIT}"
+        plan = f"where not done yet: nopasswd off, restore backups, remove drop-in, restart {ACAS_CZCONFIGD_UNIT}"
     for target in selected:
         if target.status == STATUS_FAILED:
             continue
@@ -339,6 +337,7 @@ def main() -> None:
         report=lambda dry, at: _emit_report(mode, collectives, selected, dry_run=dry, started_at=at),
         prompt=f"{mode.capitalize()} {{boxes}} now?",
         before_apply=_stig_note,
+        preview_word="to run (each box's state is read when it runs)",
     )
 
     if any(t.status == STATUS_FAILED for t in selected):

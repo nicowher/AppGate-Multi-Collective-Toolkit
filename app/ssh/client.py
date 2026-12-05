@@ -10,7 +10,7 @@ host keys without a password (all boxes at once, addresses in order within a
 box), and keeps it in memory for the session. The host-key store itself
 (certs/known_hosts, lookups, saves) is ssh.hostkeys.
 """
-from core.utils import cnsa_strict, lookup_addresses
+from core.utils import REPO_ROOT, cnsa_strict, lookup_addresses, prompt_yes
 from core.batch import run_target_batch
 from core.checks import is_ip
 from core.vendor import ensure_package
@@ -23,7 +23,9 @@ except ImportError:
 
 import base64
 import hashlib
+import json
 import logging
+import os
 import threading
 import time
 import shlex
@@ -136,8 +138,8 @@ from config import (
     SSH_PRIME_TIMEOUT,
     SSH_TIMEOUT,
     SSHBRUTE_WARN_AT,
+    REPORTS_DIRNAME,
     SSHBRUTE_WINDOW_SEC,
-    YES_ANSWERS,
 )
 from .hostkeys import (
     _any_stored_key,
@@ -207,15 +209,58 @@ _CONN_COUNTS: dict = {}
 _CONN_LOCK = threading.Lock()
 
 
-# Session-wide: when each SSH connection to an address was opened. Unlike the
-# per-run DEBUG counts above, this is not cleared between runs, because
-# SSHBRUTE on the box counts across runs too.
+# Session-wide: when each SSH connection to an address was opened (wall clock).
+# Unlike the per-run DEBUG counts above, this is not cleared between runs,
+# because SSHBRUTE on the box counts across runs too. It is also kept in a
+# small owner-only file (addresses and times only), loaded when a run starts
+# and saved when it ends, so a toolkit restart (or the restart after a settings
+# save) does not forget connections the box still counts.
 _CONN_TIMES: dict = {}
+_CONN_FILE = os.path.join(REPO_ROOT, REPORTS_DIRNAME, ".ssh-recent.json")
+
+
+def _load_conn_times() -> None:
+    """Merge the saved connection times (only those still inside twice the window) into this session's. Never raises."""
+    now = time.time()
+    try:
+        with open(_CONN_FILE, encoding="utf-8") as fh:
+            saved = json.load(fh)
+    except (OSError, ValueError):
+        return
+    if not isinstance(saved, dict):
+        return
+    with _CONN_LOCK:
+        for addr, times in saved.items():
+            if not isinstance(addr, str) or not isinstance(times, list):
+                continue
+            keep = [float(t) for t in times if isinstance(t, (int, float)) and 0 <= now - float(t) < 2 * SSHBRUTE_WINDOW_SEC]
+            if keep:
+                _CONN_TIMES[addr] = sorted(set(_CONN_TIMES.get(addr, []) + keep))
+    # print(f"DEBUG ssh: loaded recent connection times for {len(saved)} address(es)")
+
+
+def _save_conn_times() -> None:
+    """Write the recent connection times (pruned to twice the window) to the owner-only file. Never raises."""
+    now = time.time()
+    with _CONN_LOCK:
+        data = {a: [t for t in ts if now - t < 2 * SSHBRUTE_WINDOW_SEC] for a, ts in _CONN_TIMES.items()}
+    data = {a: ts for a, ts in data.items() if ts}
+    try:
+        os.makedirs(os.path.dirname(_CONN_FILE), mode=0o700, exist_ok=True)
+        tmp = f"{_CONN_FILE}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(data).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, _CONN_FILE)
+    except OSError:
+        pass
 
 
 def _count_conn(addr: str, kind: str) -> None:
     """Add one connection of kind ("login" or "key read") for addr, to the run's counts and the session's times."""
-    now = time.monotonic()
+    now = time.time()
     key = (addr or "?").lower()
     with _CONN_LOCK:
         per = _CONN_COUNTS.setdefault(key, {})
@@ -227,7 +272,7 @@ def _count_conn(addr: str, kind: str) -> None:
 
 def _recent_times(addrs) -> list:
     """Opening times, oldest first, of this session's connections to any of addrs within SSHBRUTE_WINDOW_SEC."""
-    now = time.monotonic()
+    now = time.time()
     with _CONN_LOCK:
         found = [t for a in {str(x or "").lower() for x in addrs if x}
                  for t in _CONN_TIMES.get(a, []) if now - t < SSHBRUTE_WINDOW_SEC]
@@ -252,7 +297,7 @@ def seconds_until_quiet(target) -> float:
     if len(times) < SSHBRUTE_WARN_AT:
         return 0.0
     oldest_that_matters = times[len(times) - SSHBRUTE_WARN_AT]
-    return max(0.0, SSHBRUTE_WINDOW_SEC - (time.monotonic() - oldest_that_matters))
+    return max(0.0, SSHBRUTE_WINDOW_SEC - (time.time() - oldest_that_matters))
 
 
 def sshbrute_hint(target) -> str:
@@ -265,7 +310,7 @@ def sshbrute_hint(target) -> str:
     n = recent_connections(target)
     if not n:
         return ""
-    return (f"probably SSHBRUTE from this session's own SSH connections ({n} in the last "
+    return (f"probably SSHBRUTE from this computer's own SSH connections ({n} in the last "
             f"{int(SSHBRUTE_WINDOW_SEC)} s); wait about {int(SSHBRUTE_WINDOW_SEC)} s, then retry")
 
 
@@ -394,6 +439,8 @@ def ssh_session_pool():
             # last the whole toolkit session, so after SSH_AUTH_FAIL_CAP misses no
             # later run offered the retry. One run still stops before SSHBRUTE.
             _auth_failures = 0
+    if owner:
+        _load_conn_times()
     try:
         yield
     finally:
@@ -402,6 +449,7 @@ def ssh_session_pool():
                 clients, _POOL = list((_POOL or {}).values()), None
             # print(f"DEBUG ssh pool: closing {len(clients)} session(s)")
             _debug_conn_report()
+            _save_conn_times()
             for client in clients:
                 try:
                     client.close()
@@ -1159,18 +1207,14 @@ def _note_auth_fail() -> None:
 def prompt_retry_ssh_password(label: str) -> str:
     """Wrong password on a reachable box. Main thread only. Empty = skip host."""
     # print(f"DEBUG ssh: password retry prompt for {label}")
-    ans = input(
-        f"      SSH password failed for {label}. Try a different password? [y/N]: "
-    ).strip().lower()
-    if ans not in YES_ANSWERS:
+    if not prompt_yes(f"      SSH password failed for {label}. Try a different password? [y/N]: "):
         return ""
     while True:
         if not sys.stdin.isatty():
             raise RuntimeError("Password prompt requires a terminal")
         pw = getpass(f"      SSH Password ({label}): ").strip()
         if not pw:
-            skip = input("      Empty password. Skip this host? [y/N]: ").strip().lower()
-            if skip in YES_ANSWERS:
+            if prompt_yes("      Empty password. Skip this host? [y/N]: "):
                 return ""
             continue
         confirm = getpass(f"      SSH Password confirm ({label}): ").strip()

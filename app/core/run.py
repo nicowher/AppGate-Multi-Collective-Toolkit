@@ -14,7 +14,7 @@ from config import API_LOGIN_CONCURRENCY, APPGATE_ADMIN_PORT, SSH_LOG_PREVIEW
 from core.color import fail as color_fail
 from core.color import ok as color_ok
 from core.inventory import STATUS_FAILED, STATUS_PENDING, STATUS_PREVIEW, Target, mark_label_collisions, prompt_exclusions
-from core.utils import OperatorStop, debug_log, halt, print_error, prompt_yes
+from core.utils import OperatorStop, debug_log, halt, print_error, prompt_choice, prompt_yes
 from core.ui import step_banner
 
 ClientMap = Dict[int, AppGateClient]
@@ -220,7 +220,7 @@ def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
                     "Copy the AppGate .cer to the path in the E06 line. No password was sent.",
                     "INSECURE_API=True skips the file. LAB_MODE does not.",
                 )
-            elif text.startswith("Could not reach Controller"):
+            elif text.startswith("Could not reach"):
                 hints = (
                     f"From this computer: DNS for the FQDN, routing, and any firewall to port {APPGATE_ADMIN_PORT}. "
                     "No password was sent to an address that did not answer.",
@@ -294,8 +294,14 @@ def select_appliances(
         inventory_out.extend(inventory)
         inventory_out.extend(skipped)
     if inventory:
-        selected = prompt_exclusions(inventory, after_table=(lambda: _print_skipped(skipped)) if skipped else None)
-        selected += _offer_skipped(skipped, listed=True)
+        pick: Dict[str, str] = {}
+        selected = prompt_exclusions(
+            inventory,
+            after_table=(lambda: _print_skipped(skipped)) if skipped else None,
+            skipped_count=len(skipped),
+            skipped_pick=pick,
+        )
+        selected += _offer_skipped(skipped, listed=True, preset=pick.get("raw", ""))
     else:
         selected = _offer_skipped(skipped)
     if not selected:
@@ -341,7 +347,7 @@ def _recent_change_note(target: Target) -> str:
     return f"  (changed {max(1, round(minutes))} min ago; often a short sync)"
 
 
-def _offer_skipped(skipped: List[Target], *, listed: bool = False) -> List[Target]:
+def _offer_skipped(skipped: List[Target], *, listed: bool = False, preset: str = "") -> List[Target]:
     """Let the operator include boxes set aside for their health, after a confirm. listed: already printed under the table.
 
     They used to vanish behind one "skip ..." line, so a Controller at
@@ -352,7 +358,8 @@ def _offer_skipped(skipped: List[Target], *, listed: bool = False) -> List[Targe
         return []
     if not listed:
         _print_skipped(skipped)
-    raw = input("      Include skipped boxes? (e.g. S1 or S1,S3; Enter for none): ").strip()
+    # preset: S tokens already typed at the appliance prompt (only skipped boxes); the confirm below still applies.
+    raw = preset or input("      Include skipped boxes? (e.g. S1 or S1,S3; Enter for none): ").strip()
     if not raw:
         return []
     picked: List[Target] = []
@@ -390,6 +397,7 @@ def preview_then_apply(
     before_apply: Optional[Callable[[], None]] = None,
     summary: bool = True,
     dry_run_note: bool = True,
+    preview_word: str = "would change",
 ) -> bool:
     """The run flow every changing menu shares: preview, confirm, then the live run.
 
@@ -415,7 +423,7 @@ def preview_then_apply(
     started_at = datetime.now(timezone.utc).isoformat()
     preview()
     if summary:
-        run_summary(selected, preview=True)
+        run_summary(selected, preview=True, preview_word=preview_word)
     report(True, started_at)
     if getattr(_config, "DRY_RUN", False):
         if dry_run_note:
@@ -427,8 +435,7 @@ def preview_then_apply(
     if confirm is not None:
         go = confirm(waiting)
     else:
-        answer = input(f"\n      {prompt.format(boxes=boxes(len(waiting)))} [y/N]: ").strip().lower()
-        go = answer in _config.YES_ANSWERS
+        go = prompt_yes(f"\n      {prompt.format(boxes=boxes(len(waiting)))} [y/N]: ")
     # print(f"DEBUG flow: confirm={go} n={len(waiting)}")
     if not go:
         return False
@@ -470,9 +477,7 @@ def prompt_add_or_replace(
     print(f"  2) {replace_line}")
     if extra:
         print(f"      {extra}")
-    choice = ""
-    while choice not in ("1", "2", "q"):
-        choice = input("Select 1, 2, or Q: ").strip().lower()
+    choice = prompt_choice("Select 1, 2, or Q: ", ("1", "2", "q"))
     if choice == "q":
         print("      Cancelled.")
         raise SystemExit(0)

@@ -5,6 +5,7 @@ Local only; nothing is contacted.
 import io
 import json
 import os
+import shutil
 import re
 import sys
 import tempfile
@@ -34,8 +35,14 @@ class AuthBudgetTests(unittest.TestCase):
 
         client._auth_failures = client.SSH_AUTH_FAIL_CAP
         self.assertFalse(client._auth_retry_allowed())
-        with client.ssh_session_pool():
-            self.assertTrue(client._auth_retry_allowed())
+        # The pool loads and saves the recent-connection file; keep it out of the real reports/.
+        folder = tempfile.mkdtemp()
+        try:
+            with mock.patch.object(client, "_CONN_FILE", os.path.join(folder, "ssh-recent.json")):
+                with client.ssh_session_pool():
+                    self.assertTrue(client._auth_retry_allowed())
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 class CreateUserMatchTests(unittest.TestCase):
