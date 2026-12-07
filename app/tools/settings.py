@@ -17,6 +17,7 @@ if _APP_DIR not in sys.path:
 import config
 from config import YES_ANSWERS
 from core.utils import confirm_typed_yes, display_path, print_error, prompt_yes
+from core.screen import page
 
 CONFIG_PATH = os.path.join(_APP_DIR, "config.py")
 
@@ -31,6 +32,7 @@ EDITABLE = (
     ("ALLOW_SOURCES_LOCKOUT_SSH", bool, "abort replace if this host fails new SSH rules"),
     ("ALLOW_SOURCES_LOCKOUT_HTTPS", bool, "abort replace if this host fails Admin/SPA HTTPS rules"),
     ("WRITE_RUN_REPORT", bool, "write reports/*.json"),
+    ("MENU_CLEAR_SCREEN", bool, "clear the window before each menu page (off with DEBUG on)"),
     ("REPORT_KEEP", int, "reports kept per type, oldest deleted (0 = keep all)"),
     ("SSH_TIMEOUT", int, "SSH command timeout (seconds)"),
     ("SSH_PRIME_TIMEOUT", int, "per-address host-key read and DNS wait (skip dead NICs)"),
@@ -162,6 +164,7 @@ def _setting_line(i: int, name: str, value, help_txt: str) -> str:
 def main() -> bool:
     """Menu S: edit config.py values. INSECURE_API and LAB_MODE need an extra confirm before saving."""
     # print(f"DEBUG settings: path={CONFIG_PATH} DEBUG={config.DEBUG} LAB_MODE={config.LAB_MODE}")
+    page("settings")
     print("Configure config.py (Enter keeps the current value).")
     print("SSH_STRICT_HOST_KEY follows LAB_MODE. INSECURE_API does not.")
     print()

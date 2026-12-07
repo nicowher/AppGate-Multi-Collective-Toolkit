@@ -7,6 +7,7 @@ from core.color import bad, caution, dim
 from core.overrides import GLOBAL_ROW_TEXT, is_marker, split_global
 from core.snmp_model import redact_line
 from core.utils import clean_for_terminal, prompt_yes
+from core.screen import page
 from tools.credentials.ask import _ask, _cancellable, _pick, ask_secret, ask_value
 from tools.credentials.rules import _lab, field_error, field_hint
 
@@ -54,6 +55,7 @@ class SnmpPages:
             # off: index of the first own row (the "global" entry, if any, is first).
             rows, off = self._own_rows(bucket, "snmp_users", collective)
             own = rows[off:]
+            page(f"creds:{title}:snmp-users")
             print(f"\n  {title} > SNMP users")
             if collective:
                 print(self._global_status(bool(off), len(own)))
@@ -219,6 +221,7 @@ class SnmpPages:
 
         while True:
             values = bucket.get("snmp_system") if isinstance(bucket.get("snmp_system"), dict) else {}
+            page(f"creds:{title}:snmp-system")
             print(f"\n  {title} > SNMP system info")
             print(f"      Placeholders filled per box: {', '.join('{' + p + '}' for p in PLACEHOLDERS)}")
             for n, key in enumerate(SYSTEM_KEYS, 1):
@@ -266,6 +269,7 @@ class SnmpPages:
             # off: index of the first own row (the "global" entry, if any, is first).
             rows, off = self._own_rows(bucket, "snmp_extra_lines", collective)
             own = rows[off:]
+            page(f"creds:{title}:snmp-extra")
             print(f"\n  {title} > SNMP extra lines")
             if collective:
                 print(self._global_status(bool(off), len(own)))

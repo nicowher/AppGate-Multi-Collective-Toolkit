@@ -9,6 +9,7 @@ from core.utils import clean_for_terminal, cnsa_strict, prompt_yes
 from core.checks import is_valid_host
 from core.ntp_model import canonical_ntp_key_type, ntp_key_error
 from core.overrides import GLOBAL_ROW_TEXT, is_marker
+from core.screen import page
 from tools.credentials.ask import _ask, _cancellable, _pick
 from tools.credentials.rules import NTP_KEY_CHOICES, _has_control, _lab, field_hint
 
@@ -38,6 +39,7 @@ class NtpPages:
             # off: index of the first own row (the "global" entry, if any, is first).
             rows, off = self._own_rows(bucket, "ntp_servers", collective)
             own = rows[off:]
+            page(f"creds:{title}:ntp")
             print(f"\n  {title} > NTP servers")
             if collective:
                 print(self._global_status(bool(off), len(own)))

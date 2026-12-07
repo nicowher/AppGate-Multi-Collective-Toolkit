@@ -103,8 +103,12 @@ def check_python(release: bool) -> None:
         openssl=ssl.OPENSSL_VERSION,
     )
     # print(f"DEBUG python: {sys.version!r} errors={errors} warnings={warnings}")
+    from core.screen import notice
+
+    # Kept for the menu, which prints them under its header after clearing
+    # (a scripted run prints them at once, see main._cli).
     for text in warnings:
-        print(f"WARNING: {text}", file=sys.stderr)
+        notice(text)
     if errors:
         for text in errors:
             print(f"ERROR E15: {text}", file=sys.stderr)

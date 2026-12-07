@@ -8,6 +8,7 @@ from core.fileperm import FilePermError
 from core.snmp_model import redact_line
 from core.overrides import has_global_slot, split_global
 from core.utils import clean_for_terminal, confirm_typed_word, print_error
+from core.screen import page
 from tools.credentials.ask import _ask, _pick
 from tools.credentials.rules import (
     CLEAR_WORD,
@@ -26,6 +27,7 @@ class CollectivePages:
         """1) View configured, 2) Add, B) Back."""
         while True:
             count = len(self._rows())
+            page("creds:collectives")
             print("\n  Collectives")
             print(f"   1) View configured ({count} collective{'s' if count != 1 else ''})")
             print("   2) Add")
@@ -68,6 +70,7 @@ class CollectivePages:
         """Table of number, FQDN, IP and overrides. A number opens that collective; T tests every one."""
         while True:
             rows = self._rows()
+            page("creds:configured")
             print("\n  Configured collectives")
             if not rows:
                 print("      (none yet; use 2) Add)")
@@ -142,6 +145,7 @@ class CollectivePages:
 
     def add_collective(self) -> None:
         """New collective: FQDN (required, unique) and IP. Everything else inherits Global until set."""
+        page("creds:add")
         print("\n  Add a collective")
         fqdn = self._ask_fqdn("", None)
         if not fqdn:
@@ -161,6 +165,7 @@ class CollectivePages:
         """One collective: FQDN, IP, overrides, test login, CA file, delete."""
         while True:
             fqdn = clean_for_terminal(str(col.get("fqdn") or ""))
+            page(f"creds:collective:{number}")
             print(f"\n  Collective {number}: {fqdn}")
             print(f"   1) Controller FQDN      {fqdn or 'empty'}")
             print(f"   2) Controller IP        {clean_for_terminal(str(col.get('agip') or '')) or 'none'}")

@@ -193,6 +193,15 @@ def _normalize_menu_choice(raw: str) -> str:
     return choice
 
 
+def _version() -> str:
+    """The release version from vendor/RELEASE, or "(source)" in a git clone."""
+    try:
+        with open(os.path.join(_APP_DIR, "vendor", "RELEASE"), encoding="utf-8") as fh:
+            return fh.read().strip()[:20] or "(source)"
+    except OSError:
+        return "(source)"
+
+
 def _status_line() -> str:
     """One line under the menu title: credentials.json state and the settings that change what a run does.
 
@@ -237,11 +246,16 @@ def _prompt_menu_choice() -> str:
     from core.batch import drain_background_output
     from core.color import dim, fail, heading, step
 
-    # A box left running after a stop prints its held lines here, before the
-    # menu, never into the prompt.
-    drain_background_output()
-    print(heading("AppGate Multi-Collective Toolkit"))
+    from core.screen import flush_notices, page
+
+    # Full-screen menu: the window is cleared first (when allowed), then the
+    # header, then anything waiting (start-up warnings, the held lines of a
+    # box left running after a stop), so nothing is wiped unseen.
+    page("main", always=True)
+    print(heading(f"AppGate Multi-Collective Toolkit {_version()}"))
     print(_status_line())
+    flush_notices()
+    drain_background_output()
     print()
     print(f"  {step('1)')} SNMP configuration    {dim('(SNMPv3 users and views)')}")
     # The SNMP walk sits under SNMP configuration (menu 1), which it checks.
@@ -581,9 +595,11 @@ def _warn_pin_mismatch() -> None:
     except Exception:  # noqa: BLE001 - advice only; never stops the toolkit
         return
     if diffs:
-        print("WARNING: not running the pinned vendor set for: " + "; ".join(diffs) + ". "
-              "Python's own installed copy is used first; uninstall it, or use a release zip, to run the pins.",
-              file=sys.stderr)
+        from core.screen import notice
+
+        # Kept for the menu header (printed at once in a scripted run).
+        notice("not running the pinned vendor set for: " + "; ".join(diffs) + ". "
+               "Python's own installed copy is used first; uninstall it, or use a release zip, to run the pins.")
 
 
 def _cli(argv: Optional[List[str]] = None) -> None:
@@ -594,6 +610,11 @@ def _cli(argv: Optional[List[str]] = None) -> None:
         sys.exit(2)
     noninteractive = bool(args) and bool(_normalize_menu_choice(args[0]))
     _warn_pin_mismatch()
+    from core.screen import flush_notices, hold, leave_pages
+
+    if noninteractive:
+        # No menu will show them: print the start-up warnings now.
+        flush_notices()
     if not noninteractive and not os.environ.get(_RESTARTED_ENV):
         # A save here just carries on into the menu, like a save from menu C.
         _startup_setup()
@@ -620,7 +641,9 @@ def _cli(argv: Optional[List[str]] = None) -> None:
             print(f"Invalid choice. Use {_menu_select_hint()}.", file=sys.stderr)
             if noninteractive:
                 sys.exit(2)
+            hold()
             continue
+        leave_pages()
         try:
             code = _run_selected_tool(choice, rest)
             while code == -2:
@@ -631,6 +654,8 @@ def _cli(argv: Optional[List[str]] = None) -> None:
                 if noninteractive:
                     sys.exit(1)
                 print()
+                # No "Return to menu?" on this path: keep the stop's lines on screen.
+                hold()
                 continue
             print("      Restarting this tool...", file=sys.stderr)
             code = -2
@@ -644,11 +669,15 @@ def _cli(argv: Optional[List[str]] = None) -> None:
             if noninteractive:
                 sys.exit(0 if code < 0 else code)
             print()
+            if choice == "c" and code == 0:
+                # Menu C saved: its result (backup path, what changed) stays on screen.
+                hold()
             continue
         if noninteractive:
             sys.exit(code if code >= 0 else 1)
         if code == 130:
             print()
+            hold()
             continue
         print()
         try:

@@ -41,6 +41,7 @@ from core.overrides import ROW_KEYS, has_global_slot, join_global, marker_count,
 from core.utils import REPO_ROOT, clean_for_terminal, display_path, print_error, prompt_yes
 from tools.credentials.ask import _ask, _pick, ask_secret, ask_value
 from core.credfile import backup_file, write_document
+from core.screen import page
 from tools.credentials.document import (
     EditorError,
     file_digest,
@@ -217,6 +218,7 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
     def fields_page(self, bucket: Dict[str, Any], title: str, *, collective: bool) -> None:
         """Numbered fields plus the NTP and allowed-sources levels. B returns."""
         while True:
+            page(f"creds:{title}")
             print(f"\n  {title}")
             for n, (key, label, secret) in enumerate(FIELDS, 1):
                 shown = self._display_override(bucket, key, secret) if collective else self._display(bucket, key, secret)
@@ -520,6 +522,7 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
         while True:
             try:
                 pending = change_count(self.changes())
+                page("creds:top")
                 print("\n  Set up credentials" + (caution(f"  ({pending} unsaved change(s))") if pending else ""))
                 print("   1) Global defaults")
                 print("   2) Collectives")

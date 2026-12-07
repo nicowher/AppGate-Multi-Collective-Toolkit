@@ -97,6 +97,9 @@ WALK_CONCURRENCY = 5
 DEBUG = False
 # Write timestamped reports/*.json; console dump only if DEBUG is on.
 WRITE_RUN_REPORT = True
+# Full-screen menus: clear the window before the main menu and each menu C / S page
+# (scrollback kept). Off by itself when not a terminal, without escape codes, or with DEBUG on.
+MENU_CLEAR_SCREEN = True
 # How many reports of each type (and pre-change folders under reports/replaced)
 # to keep; the oldest are deleted when a new one is written. 0 keeps every one.
 # Reports hold site data (hostnames, addresses, pre-change configs), so they

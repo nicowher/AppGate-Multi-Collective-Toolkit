@@ -7,6 +7,7 @@ from core.color import bad
 from core.utils import clean_for_terminal, prompt_yes
 from core.checks import normalize_allow_source
 from core.overrides import GLOBAL_ROW_TEXT, has_global_slot, is_marker, marker_count, split_global
+from core.screen import page
 from tools.credentials.ask import _ask, _cancellable, _pick
 from tools.credentials.rules import ALLOW_TYPES, _has_control, allow_slots
 
@@ -55,6 +56,7 @@ class AllowPages:
             if not isinstance(src, dict):
                 src = {}
                 bucket["allowed_sources"] = src
+            page(f"creds:{title}:allow")
             print(f"\n  {title} > Allowed sources")
             if collective:
                 # The rule in core/overrides.py, said once where the operator starts.
@@ -94,6 +96,7 @@ class AllowPages:
             extra = [s for s, rows in block.items()
                      if s not in standard and isinstance(rows, list) and rows]
             slots = list(standard) + extra
+            page(f"creds:{title}:allow:{kind}")
             print(f"\n  {title} > Allowed sources > {kind}")
             for n, slot in enumerate(slots, 1):
                 rows = block.get(slot)
@@ -137,6 +140,7 @@ class AllowPages:
             else:
                 rows, off = [], 0
             own = rows[off:]
+            page(f"creds:{title}:allow:{kind}:{slot}")
             print(f"\n  {title} > Allowed sources > {kind} > {slot}")
             if collective:
                 print(self._global_status(bool(off), len(own)))
