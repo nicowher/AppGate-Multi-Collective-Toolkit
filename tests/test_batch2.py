@@ -140,6 +140,73 @@ class MenuDPinTests(unittest.TestCase):
                     vendor.download_vendor_wheels()
             self.assertEqual(extracted, [])
 
+    def test_downloads_each_supported_python(self) -> None:
+        """One pip download per supported minor version; the floor keeps its micro version for Requires-Python."""
+        from core import vendor
+
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            wheels = os.path.join(tmp, "wheels")
+            with mock.patch.object(vendor, "VENDOR_WHEELS", wheels), \
+                    mock.patch.object(vendor, "VENDOR_SITE", os.path.join(tmp, "site")), \
+                    mock.patch.object(vendor, "PYTHON_SUPPORTED_MIN", (3, 11, 5)), mock.patch("core.pycheck.range_problem", lambda *a: ""), \
+                    mock.patch.object(vendor, "PYTHON_SUPPORTED_MAX", (3, 13)), \
+                    mock.patch.object(vendor, "_pinned_wheels", lambda: {}), \
+                    mock.patch.object(vendor, "ensure_vendor_site", lambda: None), \
+                    mock.patch.object(vendor.subprocess, "run", lambda cmd, **k: calls.append(cmd)), \
+                    mock.patch.object(vendor.sys, "version_info", (3, 12, 1)), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                vendor.download_vendor_wheels()
+        targets = [cmd[cmd.index("--python-version") + 1] for cmd in calls]
+        self.assertEqual(targets, ["3.11.5", "3.12", "3.13"])
+        self.assertTrue(all("--only-binary=:all:" in cmd and "--require-hashes" in cmd for cmd in calls))
+
+    def test_running_python_outside_range_is_added(self) -> None:
+        from core import vendor
+
+        with mock.patch.object(vendor, "PYTHON_SUPPORTED_MIN", (3, 11, 5)), mock.patch("core.pycheck.range_problem", lambda *a: ""), \
+                mock.patch.object(vendor, "PYTHON_SUPPORTED_MAX", (3, 12)), \
+                mock.patch.object(vendor.sys, "version_info", (3, 16, 0)):
+            self.assertEqual(vendor._target_pythons(), ["3.11.5", "3.12", "3.16"])
+
+    def test_newer_abi3_build_is_shadowed(self) -> None:
+        """cryptography cp311-abi3 and cp315-abi3 share _rust.pyd: only the oldest abi3 build is unpacked."""
+        from core import vendor
+
+        names = [
+            "cryptography-50.0.2-cp311-abi3-win_amd64.whl",
+            "cryptography-50.0.2-cp315-abi3.abi3t-win_amd64.whl",
+            "cffi-2.1.1-cp311-cp311-win_amd64.whl",
+            "cffi-2.1.1-cp315-cp315-win_amd64.whl",
+            "bcrypt-5.0.0-cp39-abi3-win_amd64.whl",
+            "requests-2.34.2-py3-none-any.whl",
+            "cryptography-50.0.2-cp311-abi3-manylinux_2_28_x86_64.whl",
+        ]
+        self.assertEqual(vendor._shadowed_abi3_wheels(names),
+                         {"cryptography-50.0.2-cp315-abi3.abi3t-win_amd64.whl"})
+
+    def test_empty_site_skips_shadowed_wheel(self) -> None:
+        """A first start that unpacks vendor/wheels skips the shadowed abi3 build too."""
+        from core import vendor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wheels = os.path.join(tmp, "wheels")
+            os.makedirs(wheels)
+            for name in ("cryptography-50.0.2-cp315-abi3.abi3t-win_amd64.whl",
+                         "cryptography-50.0.2-cp311-abi3-win_amd64.whl"):
+                with open(os.path.join(wheels, name), "wb") as fh:
+                    fh.write(b"x")
+            digest = vendor._file_sha256(os.path.join(wheels, name))
+            extracted = []
+            with mock.patch.object(vendor, "VENDOR_WHEELS", wheels), \
+                    mock.patch.object(vendor, "VENDOR_SITE", os.path.join(tmp, "site")), \
+                    mock.patch.object(vendor, "_swap_staged_site", lambda: None), \
+                    mock.patch.object(vendor, "_pinned_wheels", lambda: {("cryptography", "50.0.2"): {digest}}), \
+                    mock.patch.object(vendor, "_extract_wheel", lambda path, dest: extracted.append(os.path.basename(path))), \
+                    mock.patch.object(vendor.sys, "path", list(sys.path)):
+                vendor.ensure_vendor_site()
+        self.assertEqual(extracted, ["cryptography-50.0.2-cp311-abi3-win_amd64.whl"])
+
 
 if __name__ == "__main__":
     unittest.main()

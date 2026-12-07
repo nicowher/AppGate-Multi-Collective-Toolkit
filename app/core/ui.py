@@ -36,6 +36,12 @@ def input(prompt: object = "") -> str:  # noqa: A001 - named input so main's Ctr
     started = time.monotonic()
     try:
         return _builtin_input(prompt)
+    except (KeyboardInterrupt, EOFError):
+        # Ctrl+C or closed input leaves the cursor at the end of the question,
+        # so the next line (a DEBUG step time, the stop summary) started on it.
+        if prompt:
+            print()
+        raise
     finally:
         _prompt_wait += time.monotonic() - started
 

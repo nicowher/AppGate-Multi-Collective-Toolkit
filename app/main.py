@@ -16,11 +16,17 @@ import time
 from typing import List, Optional
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
-_VENDOR_SITE = os.path.join(_APP_DIR, "vendor", "site")
-if os.path.isdir(_VENDOR_SITE):
-    sys.path.append(_VENDOR_SITE)
-# Pack script drops this file into the GitHub zip only (gitignored). Hides D/U.
-IS_RELEASE = os.path.isfile(os.path.join(_APP_DIR, "vendor", "RELEASE"))
+# core.vendor puts vendor/site on sys.path when it loads (first in a release
+# zip, last in a git clone; see add_vendor_site_to_path). It uses only the
+# standard library and config, so it is safe before the version check.
+from core.vendor import is_release  # noqa: E402
+from core.pycheck import check_python  # noqa: E402
+
+# Pack script drops vendor/RELEASE into the GitHub zip only (gitignored). Hides D/U.
+IS_RELEASE = is_release()
+# Before the toolkit's own imports: an unsupported Python stops here with E15
+# and the reason, not with a traceback from a bundled package.
+check_python(IS_RELEASE)
 
 from config import ACAS_MODES, CTRL_C_REPEAT_SEC, DEBUG, MENU_CHOICE_ALIASES
 from core.utils import HaltError, OperatorStop, prompt_yes

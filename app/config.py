@@ -409,6 +409,15 @@ PKG_INSTALL_TIMEOUT = 300
 # ============================================================================
 # Menu option D / python app/main.py d — then copy app/vendor/ to air-gap hosts.
 VENDOR_PACKAGES = ("requests", "paramiko", "pysnmp")
+# Python versions the bundled wheels cover. Menu D fetches the builds for every
+# minor version from MIN to MAX, so one vendor/ folder runs on each of them.
+# The floor is pysnmp's (3.11.5); the ceiling is the newest Python released.
+PYTHON_SUPPORTED_MIN = (3, 11, 5)
+PYTHON_SUPPORTED_MAX = (3, 15)
+# Below this minor version, start-up on Windows warns: python.org no longer
+# ships fixed Windows builds for it, and its ssl links OpenSSL 3.0 (end of
+# life September 2026), which the Controller API connection uses.
+PYTHON_RECOMMENDED_MIN = (3, 14)
 
 # ============================================================================
 # Lab / production transport switch (keep at the bottom)

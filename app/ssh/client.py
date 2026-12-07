@@ -217,6 +217,9 @@ _CONN_LOCK = threading.Lock()
 # save) does not forget connections the box still counts.
 _CONN_TIMES: dict = {}
 _CONN_FILE = os.path.join(REPO_ROOT, REPORTS_DIRNAME, ".ssh-recent.json")
+# None until _save_conn_times first checks that reports/ is private; then True
+# (write the file) or False (keep the counts in memory for this session).
+_conn_dir_ok = None
 
 
 def _load_conn_times() -> None:
@@ -245,8 +248,23 @@ def _save_conn_times() -> None:
     with _CONN_LOCK:
         data = {a: [t for t in ts if now - t < 2 * SSHBRUTE_WINDOW_SEC] for a, ts in _CONN_TIMES.items()}
     data = {a: ts for a, ts in data.items() if ts}
+    global _conn_dir_ok
+    from core.fileperm import FilePermError, ensure_private_dir
+
     try:
-        os.makedirs(os.path.dirname(_CONN_FILE), mode=0o700, exist_ok=True)
+        # reports/ made private first: on Windows the file takes its ACL from it.
+        # Checked once per session: this runs after every SSH connection, often
+        # from worker threads, and a folder that cannot be restricted would
+        # otherwise run icacls (up to 30 s) again each time. After a failure the
+        # counts stay in memory only, rather than going into an open folder.
+        if _conn_dir_ok is None:
+            try:
+                ensure_private_dir(os.path.dirname(_CONN_FILE))
+                _conn_dir_ok = True
+            except (OSError, FilePermError):
+                _conn_dir_ok = False
+        if not _conn_dir_ok:
+            return
         tmp = f"{_CONN_FILE}.{os.getpid()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
@@ -254,7 +272,7 @@ def _save_conn_times() -> None:
         finally:
             os.close(fd)
         os.replace(tmp, _CONN_FILE)
-    except OSError:
+    except (OSError, FilePermError):
         pass
 
 

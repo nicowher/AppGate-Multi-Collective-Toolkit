@@ -15,7 +15,13 @@ import sys
 import zipfile
 from typing import Dict
 
-from config import PIP_INSTALL_TIMEOUT, PIP_UPGRADE_TIMEOUT, VENDOR_DOWNLOAD_TIMEOUT
+from config import (
+    PIP_INSTALL_TIMEOUT,
+    PIP_UPGRADE_TIMEOUT,
+    PYTHON_SUPPORTED_MAX,
+    PYTHON_SUPPORTED_MIN,
+    VENDOR_DOWNLOAD_TIMEOUT,
+)
 
 # This file lives in app/core/; vendor/ sits under app/.
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -50,6 +56,108 @@ def _wheel_name_version(filename: str) -> tuple:
         if i and part[:1].isdigit():
             return _norm_dist("-".join(parts[:i])), part
     return "", ""
+
+
+def is_release() -> bool:
+    """True in a GitHub release zip: the pack step drops vendor/RELEASE there (gitignored in the source tree)."""
+    return os.path.isfile(os.path.join(VENDOR_DIR, "RELEASE"))
+
+
+def add_vendor_site_to_path() -> None:
+    """Put vendor/site on sys.path: first in a release zip, last in a git clone.
+
+    A release ships the hash-pinned set and runs nothing else, so it goes
+    ahead of the interpreter's own packages: an older cryptography, paramiko
+    or urllib3 installed in that Python must not be used instead. It stays
+    behind the app folder (index 0), so a toolkit module is never shadowed. A
+    git clone keeps it last on purpose, so a developer may use the
+    interpreter's set (start-up names any version that differs from the pin).
+    A path already on sys.path is moved, not added twice.
+    """
+    release = is_release()
+    if VENDOR_SITE in sys.path:
+        if not release or sys.path.index(VENDOR_SITE) <= 1:
+            return
+        sys.path.remove(VENDOR_SITE)
+    if release:
+        sys.path.insert(1 if sys.path else 0, VENDOR_SITE)
+    else:
+        sys.path.append(VENDOR_SITE)
+    # print(f"DEBUG vendor: site at sys.path[{sys.path.index(VENDOR_SITE)}] release={release}")
+
+
+def _wheel_tags(filename: str) -> tuple:
+    """(python tags, abi tags, platform) from a wheel file name; empty sets when the name is not a wheel name.
+
+    A compressed tag such as cp315-abi3.abi3t holds several values joined by dots.
+    """
+    base = filename[:-4] if filename.lower().endswith(".whl") else filename
+    parts = base.split("-")
+    if len(parts) < 5:
+        return set(), set(), ""
+    return set(parts[-3].split(".")), set(parts[-2].split(".")), parts[-1]
+
+
+def _shadowed_abi3_wheels(names: list) -> set:
+    """Wheels to leave unpacked because an older abi3 build of the same package already covers them.
+
+    Two abi3 builds of one package (cryptography cp311-abi3 and cp315-abi3)
+    hold a compiled module with the same file name. Unpacked into one
+    vendor/site, the later one overwrites the earlier, and a cp315 build then
+    fails to load on 3.11 to 3.14. An abi3 build runs on every later Python, so
+    the one with the lowest cpXY tag is kept for each package, version and
+    platform. Version-specific builds (cp311-cp311) are never dropped: their
+    module names carry the version, so they sit side by side.
+    """
+    best: Dict[tuple, tuple] = {}
+    for name in names:
+        py_tags, abi_tags, plat = _wheel_tags(name)
+        if "abi3" not in abi_tags:
+            continue
+        floors = [int(t[2:]) for t in py_tags if re.fullmatch(r"cp3\d+", t)]
+        if not floors:
+            continue
+        key = (_wheel_name_version(name), plat)
+        rank = (min(floors), name)
+        if key not in best or rank < best[key]:
+            best[key] = rank
+    kept = {rank[1] for rank in best.values()}
+    shadowed = set()
+    for name in names:
+        py_tags, abi_tags, plat = _wheel_tags(name)
+        if "abi3" in abi_tags and (_wheel_name_version(name), plat) in best and name not in kept:
+            shadowed.add(name)
+    # print(f"DEBUG vendor: shadowed abi3 wheels={sorted(shadowed)}")
+    return shadowed
+
+
+def _target_pythons() -> list:
+    """Python versions menu D fetches builds for: each minor version from the supported floor to the ceiling.
+
+    The floor keeps its micro version (3.11.5) because pip checks a package's
+    Requires-Python against it (pysnmp needs 3.11.5). The running Python is
+    added when it is outside that range, so menu D still serves the Python it
+    runs on.
+    """
+    from core.pycheck import range_problem
+    from config import PYTHON_RECOMMENDED_MIN
+
+    problem = range_problem(PYTHON_SUPPORTED_MIN, PYTHON_SUPPORTED_MAX, PYTHON_RECOMMENDED_MIN)
+    if problem:
+        # Start-up already stops on this (E22); kept here so menu D never runs on it.
+        raise ValueError(problem)
+    lo_major, lo_minor = PYTHON_SUPPORTED_MIN[0], PYTHON_SUPPORTED_MIN[1]
+    hi_minor = PYTHON_SUPPORTED_MAX[1]
+    out = []
+    for minor in range(lo_minor, hi_minor + 1):
+        if minor == lo_minor and len(PYTHON_SUPPORTED_MIN) > 2:
+            out.append(".".join(str(p) for p in PYTHON_SUPPORTED_MIN))
+        else:
+            out.append(f"{lo_major}.{minor}")
+    running = f"{sys.version_info[0]}.{sys.version_info[1]}"
+    if not any(v == running or v.startswith(running + ".") for v in out):
+        out.append(running)
+    return out
 
 
 def _pinned_wheels() -> Dict[tuple, set]:
@@ -111,8 +219,10 @@ def ensure_vendor_site() -> None:
     ):
         os.makedirs(VENDOR_SITE, exist_ok=True)
         pins = _pinned_wheels()
-        for name in os.listdir(VENDOR_WHEELS):
-            if not name.endswith(".whl"):
+        names = [name for name in sorted(os.listdir(VENDOR_WHEELS)) if name.endswith(".whl")]
+        shadowed = _shadowed_abi3_wheels(names)
+        for name in names:
+            if name in shadowed:
                 continue
             ident = _wheel_name_version(name)
             allowed = pins.get(ident) or set()
@@ -121,8 +231,8 @@ def ensure_vendor_site() -> None:
             if not allowed or _file_sha256(path) not in allowed:
                 raise ValueError(f"Refusing wheel not in the pin: {name}")
             _extract_wheel(path, VENDOR_SITE)
-    if os.path.isdir(VENDOR_SITE) and VENDOR_SITE not in sys.path:
-        sys.path.append(VENDOR_SITE)
+    if os.path.isdir(VENDOR_SITE):
+        add_vendor_site_to_path()
 
 
 def vendor_has_wheels() -> bool:
@@ -165,8 +275,7 @@ def install_from_vendor(package: str) -> bool:
             ["--no-index", "--find-links", VENDOR_WHEELS],
             PIP_INSTALL_TIMEOUT,
         )
-        if VENDOR_SITE not in sys.path:
-            sys.path.append(VENDOR_SITE)
+        add_vendor_site_to_path()
         return True
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"      vendor install of {package} failed: {exc}", file=sys.stderr)
@@ -174,28 +283,51 @@ def install_from_vendor(package: str) -> bool:
 
 
 def download_vendor_wheels() -> None:
-    """Fetch wheels for VENDOR_PACKAGES into vendor/wheels (needs network), then unpack to site."""
+    """Fetch the pinned wheels for every supported Python into vendor/wheels (needs network), then unpack to site.
+
+    One pip download per Python version: a vendor/ folder built on one Python
+    and copied to an air-gapped host with another must still hold that host's
+    builds (cffi and charset_normalizer are built per version). Binary wheels
+    only, because pip refuses --python-version for a source build. The platform
+    is the one menu D runs on.
+    """
     os.makedirs(VENDOR_WHEELS, exist_ok=True)
-    print(f"Downloading pinned deps into {VENDOR_WHEELS} ...", file=sys.stderr)
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "download",
-            "--require-hashes",
-            "-r",
-            VENDOR_REQUIREMENTS,
-            "-d",
-            VENDOR_WHEELS,
-        ],
-        check=True,
-        timeout=VENDOR_DOWNLOAD_TIMEOUT,
-    )
+    targets = _target_pythons()
+    print(f"Downloading pinned deps for Python {', '.join(targets)} into {VENDOR_WHEELS} ...", file=sys.stderr)
+    for target in targets:
+        # print(f"DEBUG menu D: pip download for Python {target}")
+        before = set(os.listdir(VENDOR_WHEELS))
+        # Quiet pip: five full runs (14 "Collecting" lines each, plus the pip
+        # upgrade notice) buried the lines that matter. pip still prints its
+        # errors; one summary line per version follows.
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "download",
+                "-q",
+                "--disable-pip-version-check",
+                "--require-hashes",
+                "--only-binary=:all:",
+                "--python-version",
+                target,
+                "-r",
+                VENDOR_REQUIREMENTS,
+                "-d",
+                VENDOR_WHEELS,
+            ],
+            check=True,
+            timeout=VENDOR_DOWNLOAD_TIMEOUT,
+        )
+        added = sorted(set(os.listdir(VENDOR_WHEELS)) - before)
+        print(f"      Python {target}: {len(added)} new wheel(s)" + (f" ({', '.join(added)})" if added else ""),
+              file=sys.stderr)
     os.makedirs(VENDOR_SITE, exist_ok=True)
     # Same rule as ensure_vendor_site: pip checked only what it just downloaded,
     # and a wheel left from an older pin (or placed in the folder) was unpacked
-    # unchecked and became importable. Every wheel is checked before any extract.
+    # unchecked and became importable. Every wheel is checked before any extract,
+    # the shadowed ones too, since they stay in the folder.
     pins = _pinned_wheels()
     wheels = [name for name in sorted(os.listdir(VENDOR_WHEELS)) if name.endswith(".whl")]
     for name in wheels:
@@ -203,8 +335,16 @@ def download_vendor_wheels() -> None:
         # print(f"DEBUG menu D: wheel={name!r} pinned={bool(allowed)}")
         if not allowed or _file_sha256(os.path.join(VENDOR_WHEELS, name)) not in allowed:
             raise ValueError(f"Refusing wheel not in the pin: {name}. Remove it from {VENDOR_WHEELS} and run menu D again.")
+    # A newer abi3 build of a package already covered by an older one would
+    # overwrite its compiled module on unpack, so it is not unpacked. It stays
+    # in vendor/wheels: deleting it made pip fetch it again (about 4 MB) on
+    # every menu D. The release build leaves it out of the zip.
+    shadowed = _shadowed_abi3_wheels(wheels)
+    for name in sorted(shadowed):
+        print(f"      Not unpacked: {name} (an older abi3 build of it covers every supported Python)", file=sys.stderr)
     for name in wheels:
-        _extract_wheel(os.path.join(VENDOR_WHEELS, name), VENDOR_SITE)
+        if name not in shadowed:
+            _extract_wheel(os.path.join(VENDOR_WHEELS, name), VENDOR_SITE)
     ensure_vendor_site()
     print(f"Unpacked wheels into {VENDOR_SITE}", file=sys.stderr)
 
@@ -212,10 +352,10 @@ def download_vendor_wheels() -> None:
 def pin_mismatches() -> list:
     """Pinned packages whose loaded version differs from vendor/requirements.txt, as "name loaded X, pinned Y".
 
-    vendor/site comes after Python's own packages on sys.path on purpose (a
-    git clone may use the interpreter's set), so a copy installed in Python
-    wins and the hash-pinned set is bypassed with no word. Start-up uses this
-    to say so. Empty when nothing is pinned, nothing differs, or a package is
+    In a git clone vendor/site comes after Python's own packages on sys.path
+    on purpose (the interpreter's set may be used), so a copy installed in
+    Python wins over the pin. Start-up uses this to say so. A release zip puts
+    vendor/site first (add_vendor_site_to_path), so this stays empty there. Empty when nothing is pinned, nothing differs, or a package is
     not installed at all (a missing package has its own E15 path).
     """
     from importlib import metadata
@@ -295,10 +435,27 @@ def _swap_staged_site() -> None:
 
 
 def ensure_package(package: str, import_name: str) -> None:
-    """Load a missing dependency from vendor/site (no pip). Git clones may pip."""
+    """Load a missing dependency from vendor/site (no pip). Git clones may pip.
+
+    Callers reach this after their own import failed. When the package is
+    present but still does not load (a compiled part built for another Python,
+    such as cffi's), importing it again here turns that into E15 naming the
+    cause; the caller's second import used to end in a traceback instead.
+    """
     from core.utils import is_yes, print_error  # not at module level: core.utils imports this module
     ensure_vendor_site()
     if importlib.util.find_spec(import_name) is not None:
+        try:
+            importlib.import_module(import_name)
+        except ImportError as exc:
+            # print(f"DEBUG deps: {import_name} found but failed to load: {exc!r}")
+            print_error(
+                "E15",
+                f"Package {package} is installed but cannot load on Python "
+                f"{sys.version_info[0]}.{sys.version_info[1]}: {exc}",
+                "vendor/site must match this OS and Python. Use a supported Python, or run menu D on this machine.",
+            )
+            sys.exit(1)
         return
     print(f"Missing required package: {package}", file=sys.stderr)
     site_ok = os.path.isdir(VENDOR_SITE) and _dir_has_entries(VENDOR_SITE)
@@ -315,8 +472,7 @@ def ensure_package(package: str, import_name: str) -> None:
     if is_yes(answer, default_yes=False):
         os.makedirs(VENDOR_SITE, exist_ok=True)
         _pip_pinned([], PIP_INSTALL_TIMEOUT)
-        if VENDOR_SITE not in sys.path:
-            sys.path.append(VENDOR_SITE)
+        add_vendor_site_to_path()
         return
     print_error(
         "E15",

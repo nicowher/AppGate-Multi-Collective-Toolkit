@@ -31,6 +31,7 @@ from .hostkeys import (
     _save_host_key,
     _stored_host_key,
     install_oob_host_keys,
+    require_private_host_key_store,
 )
 
 
@@ -257,6 +258,8 @@ def iter_primed_targets(targets, collectives):
     import config as _config
     from core.prompts import collective_for_target
 
+    # Checked before keys from credentials.json are added to it or any key is read.
+    require_private_host_key_store()
     install_oob_host_keys(collectives)
     _attach_existing_known_hosts()
     # print(f"DEBUG prime_keys: n={len(targets)}")

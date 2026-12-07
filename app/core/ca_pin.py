@@ -12,7 +12,7 @@ import re
 import ssl
 
 from config import CA_DIRNAME
-from core.fileperm import FilePermError, reject_loose
+from core.fileperm import FilePermError, create_private_dir, ensure_private_dir, reject_loose
 from core.utils import REPO_ROOT
 
 _seen_safe = {}
@@ -22,10 +22,16 @@ _converted_pems = []
 class CaPinError(RuntimeError):
     """No usable CA file for this host. Do not send credentials."""
 
-    def __init__(self, message: str, *, fatal: bool = False) -> None:
-        """fatal=True stops the FQDN/IP fallback. A missing file is not fatal."""
+    def __init__(self, message: str, *, fatal: bool = False, permission: bool = False) -> None:
+        """fatal=True stops the FQDN/IP fallback. A missing file is not fatal.
+
+        permission=True: the file or folder is open to other users (a wrapped
+        FilePermError). The E06 hint reads this flag rather than matching words
+        in the message, so rewording a message cannot change the advice.
+        """
         super().__init__(message)
         self.fatal = fatal
+        self.permission = permission
 
 
 def _safe_host(host: str) -> str:
@@ -62,11 +68,18 @@ def ca_candidates(host: str) -> list:
 
 
 def _ensure_dir(path: str) -> None:
-    """Create certs/ as 0700 so other users cannot drop a PEM in beside yours."""
+    """Create certs/ so only this user can write it: nobody else may drop a PEM in beside yours.
+
+    A new folder is made private on every Python (older Windows builds ignore
+    the 0700 mode). An existing one is not tightened here: if others could
+    write it, a CA file may already have been planted, so login's CA check
+    must still refuse it (E06). Writers only: the CA files are public.
+    """
     folder = os.path.dirname(path)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(folder, 0o700)
+    try:
+        create_private_dir(folder, readers=False)
+    except FilePermError as exc:
+        raise CaPinError(str(exc), fatal=True, permission=True) from exc
 
 
 def _reject_loose(path: str, *, directory: bool = False) -> None:
@@ -78,7 +91,7 @@ def _reject_loose(path: str, *, directory: bool = False) -> None:
     try:
         reject_loose(path, directory=directory)
     except FilePermError as exc:
-        raise CaPinError(str(exc), fatal=True) from exc
+        raise CaPinError(str(exc), fatal=True, permission=True) from exc
 
 
 def _require_ca(path: str, pem: str) -> None:
@@ -174,9 +187,11 @@ def _write_converted_pem(source: str, pem: str) -> str:
     """Keep the converted trust file under certs/, not the default temp directory."""
     # print(f"DEBUG ca: convert source={source!r}")
     folder = os.path.join(REPO_ROOT, CA_DIRNAME, ".converted")
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(folder, 0o700)
+    # Private before the PEM is written: on Windows the file takes the folder's ACL.
+    try:
+        ensure_private_dir(folder, readers=False)
+    except FilePermError as exc:
+        raise CaPinError(str(exc), fatal=True, permission=True) from exc
     _reject_loose(folder, directory=True)
     name = os.path.basename(source) + ".pem"
     dest = os.path.join(folder, name)

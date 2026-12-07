@@ -56,6 +56,39 @@ _NO_AUTH_OID = (1, 3, 6, 1, 6, 3, 10, 1, 1, 1)
 _NO_PRIV_OID = (1, 3, 6, 1, 6, 3, 10, 1, 2, 1)
 
 
+# None until pysnmp_crypto_problem first runs; then "" (loads) or the reason it does not.
+_CRYPTO_PROBLEM: Optional[str] = None
+_CRYPTO_LOCK = threading.Lock()
+
+
+def pysnmp_crypto_problem() -> str:
+    """Why pysnmp cannot encrypt (its cryptography library does not load), or "" when it can. Checked once per session.
+
+    pysnmp itself only reports "Ciphering services not available" for every
+    priv user and address, which reads like a wrong SNMP user or box. The usual
+    cause is a compiled part built for another Python (cffi's
+    _cffi_backend), so the first failure prints E15 naming it, once; the
+    callers then fail each walk at once instead of retrying.
+    """
+    global _CRYPTO_PROBLEM
+    with _CRYPTO_LOCK:
+        if _CRYPTO_PROBLEM is not None:
+            return _CRYPTO_PROBLEM
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # noqa: F401
+            _CRYPTO_PROBLEM = ""
+        except ImportError as exc:
+            _CRYPTO_PROBLEM = str(exc) or type(exc).__name__
+            # print(f"DEBUG walk: cryptography failed to load: {exc!r}")
+            print_error(
+                "E15",
+                f"The SNMP walk cannot encrypt on Python {sys.version_info[0]}.{sys.version_info[1]}: "
+                f"cryptography does not load ({_CRYPTO_PROBLEM})",
+                "vendor/site must match this OS and Python. Use a supported Python, or run menu D on this machine.",
+            )
+        return _CRYPTO_PROBLEM
+
+
 def _pysnmp_object(name: str, fallback: tuple):
     """The pysnmp protocol object by name (pysnmp 7 or older layout), or its OID tuple when pysnmp lacks it."""
     for mod in ("pysnmp.hlapi.v3arch.asyncio", "pysnmp.hlapi"):
@@ -268,6 +301,14 @@ class SNMPValidator:
                 print("      Auto-install finished but no walk tool is available.", file=sys.stderr)
                 return False
             print("      SNMP walk tool installed.", file=sys.stderr)
+
+        if tool_type == "pysnmp" and self._level == "priv":
+            problem = pysnmp_crypto_problem()
+            if problem:
+                # No retry: a library that cannot load fails the same way every
+                # time, and the box is not at fault.
+                self._set_walk_error(f"pysnmp cannot load its encryption library: {problem}")
+                return False
 
         # cz-configd / snmpd may still be reloading; retry a few times.
         for attempt in range(1, max_attempts + 1):

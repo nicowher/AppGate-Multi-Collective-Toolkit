@@ -40,6 +40,7 @@ CODES: Dict[str, Tuple[str, str]] = {
     "E25": ("No SNMP users", "Add SNMP users in menu C (Global defaults, or the collective's own list)."),
     "E26": ("Stopped by the operator before this box finished", "Check the box (menu 2 for SNMP, menu 5 again for NTP) before the next run."),
     "E27": ("Could not read the box's current settings for the preview", "The change is not offered for that box. Run the menu again; for SNMP, Add does not need the current file."),
+    "E28": ("SSH host-key store open to other users", "Restrict certs/ and certs/known_hosts (or the SSH_KNOWN_HOSTS file and its folder) to your account, then run again."),
 }
 
 

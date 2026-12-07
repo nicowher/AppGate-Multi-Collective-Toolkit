@@ -14,7 +14,7 @@ from config import API_LOGIN_CONCURRENCY, APPGATE_ADMIN_PORT, SSH_LOG_PREVIEW
 from core.color import fail as color_fail
 from core.color import ok as color_ok
 from core.inventory import STATUS_FAILED, STATUS_PENDING, STATUS_PREVIEW, Target, mark_label_collisions, prompt_exclusions
-from core.utils import OperatorStop, debug_log, halt, print_error, prompt_choice, prompt_yes
+from core.utils import HaltError, OperatorStop, debug_log, halt, print_error, prompt_choice, prompt_yes
 from core.ui import step_banner
 
 ClientMap = Dict[int, AppGateClient]
@@ -96,7 +96,11 @@ def report_target_fields(target: Target, *, label: bool = True, hide_addresses: 
     error, detail = target.error, target.detail
     if hide_addresses:
         error, detail = _hide_addresses(target, error), _hide_addresses(target, detail)
-    out.update(status=target.status, code=target.code if target.status == STATUS_FAILED else "", error=error, detail=detail)
+    # The code is written for a failed box, and for a box left "not reached"
+    # with one (an operator stop after the confirm sets E26 there); a stale code
+    # on any other status is not shown.
+    code = target.code if target.status in (STATUS_FAILED, STATUS_PENDING) else ""
+    out.update(status=target.status, code=code, error=error, detail=detail)
     return out
 
 
@@ -210,16 +214,15 @@ def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
                 # login failure (E02) and not "could not reach".
                 with lock:
                     ca_only.append(idx)
-                print_error("E06", f"[{idx}] {exc}", "INSECURE_API=True skips the file. LAB_MODE does not.")
+                print_error("E06", f"[{idx}] {exc}", *_ca_hints(permission=getattr(exc, "permission", False)))
                 return
             text = str(exc)
             # Hints follow the cause: a Controller that never answered got the
             # password hints, and a wrong password got the network ones.
             if "not a CA" in text or "Could not verify permissions" in text:
-                hints = (
-                    "Copy the AppGate .cer to the path in the E06 line. No password was sent.",
-                    "INSECURE_API=True skips the file. LAB_MODE does not.",
-                )
+                # Not a CaPinError here (no flag): an unreadable ACL is the only
+                # permission case this text test still has to catch.
+                hints = _ca_hints(permission="Could not verify permissions" in text)
             elif text.startswith("Could not reach"):
                 hints = (
                     f"From this computer: DNS for the FQDN, routing, and any firewall to port {APPGATE_ADMIN_PORT}. "
@@ -244,13 +247,33 @@ def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
     if not clients:
         if ca_only and len(ca_only) == len(collectives):
             # print("DEBUG login: every collective stopped on its CA file")
-            halt("E06", "No Controller could be used: each one is missing a usable CA file (see above)")
+            halt("E06", "No Controller could be used: none has a usable CA file (missing, not a CA, "
+                        "or open to other users; see above)")
         halt(
             "E02",
             "No Controller accepted login",
             "Each Controller's reason and next step are shown above.",
         )
     return clients
+
+
+def _ca_hints(*, permission: bool) -> tuple:
+    """Next steps for an E06 line, chosen by its cause.
+
+    A CA file or certs/ folder that other users can change is a permissions
+    problem (CaPinError.permission): the fix is to restrict it, and turning
+    certificate checks off (INSECURE_API) is the wrong advice there, so it is
+    not offered. For a missing file or one that is not a CA, the usual
+    copy-the-file hint stays, with INSECURE_API named as the lab-only way round.
+    """
+    if permission:
+        return (
+            "Restrict the file or folder named above to your account: only you, SYSTEM and Administrators "
+            "may change it (Windows: icacls <path> /remove:g *S-1-5-32-545 for BUILTIN\\Users, and the same "
+            "for any other group listed). No password was sent.",
+        )
+    return ("Copy the AppGate .cer to the path in the E06 line. No password was sent.",
+            "INSECURE_API=True skips the file. LAB_MODE does not.")
 
 
 def select_appliances(
@@ -446,21 +469,59 @@ def preview_then_apply(
         if target.status == STATUS_PREVIEW:
             target.status = STATUS_PENDING
             target.error = ""
+            # No code from an earlier step may ride along: a pending box's code
+            # is now written to the report (a not-reached box's stop code).
+            target.code = ""
             confirmed.append(target)
     live_started = datetime.now(timezone.utc).isoformat()
     try:
         apply(confirmed)
         if summary:
             run_summary(selected, preview=False)
-    except OperatorStop:
-        # A confirmed Ctrl+C: the started boxes finished, so the counts are
-        # real. Without this the console never said what completed.
+    except (OperatorStop, KeyboardInterrupt, EOFError):
+        # A confirmed Ctrl+C, or closed input at a question after the confirm
+        # (such as "Continue with these stored keys?"): the started boxes
+        # finished, so the counts are real. Without this the console never said
+        # what completed. A box that never started stays "not reached" (the
+        # batch rule: nothing changed on it), but now carries E26 and a reason,
+        # so the report no longer shows a bare "pending".
+        _note_operator_stop(confirmed)
+        if summary:
+            run_summary(selected, preview=False)
+        raise
+    except HaltError as exc:
+        # The run stopped after the confirm but before some boxes started (for
+        # example E28 at the host-key store, or E23 at the backup folder). Those
+        # boxes used to stay "pending" with no code, so the report and the
+        # counts did not say they were never run, or why.
+        _mark_not_reached(confirmed, getattr(exc, "code", ""))
         if summary:
             run_summary(selected, preview=False)
         raise
     finally:
         report(False, live_started)
     return True
+
+
+def _mark_not_reached(confirmed: List[Target], code: str) -> None:
+    """Fail every confirmed box still pending: the run stopped before it started, with the code already printed."""
+    for target in confirmed:
+        if target.status == STATUS_PENDING:
+            target.status = STATUS_FAILED
+            target.code = code
+            target.error = "Not run: the run stopped before this box started (see the ERROR above). Nothing was changed on it."
+            # print(f"DEBUG run: {target.label()} not reached, code={code!r}")
+
+
+def _note_operator_stop(confirmed: List[Target]) -> None:
+    """Give every confirmed box still pending after an operator stop the stop code and a reason; its status stays "not reached"."""
+    from core.batch import STOPPED_CODE
+
+    for target in confirmed:
+        if target.status == STATUS_PENDING and not target.code:
+            target.code = STOPPED_CODE
+            target.error = "Not run: stopped by the operator before this box started. Nothing was changed on it."
+            # print(f"DEBUG run: {target.label()} not reached after an operator stop")
 
 
 def prompt_add_or_replace(

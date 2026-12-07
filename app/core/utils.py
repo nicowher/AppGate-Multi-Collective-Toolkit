@@ -109,7 +109,15 @@ class HaltError(Exception):
     Deliberately not a ValueError: input-parsing code catches ValueError, and a
     stop raised inside such a block used to be caught and reported a second
     time with the wrong message. Catch HaltError by name.
+
+    code is the error code already printed (E06, E28 ...), so a run that stops
+    after its confirm can mark the boxes it never reached with that code.
     """
+
+    def __init__(self, message: str = "", code: str = "") -> None:
+        """message as before; code optional (halt() fills it in)."""
+        super().__init__(message)
+        self.code = code
 
 
 def print_unexpected_error(exc: BaseException) -> None:
@@ -182,7 +190,7 @@ def halt(code: str, message: str, *hints: str, details: Sequence[str] = ()) -> N
     """Print ERROR code (with optional detail lines, see print_error) and stop this tool."""
     debug_log(f"halt: {code} {message}")
     print_error(code, message, *hints, details=details)
-    raise HaltError(f"{code}: {message}")
+    raise HaltError(f"{code}: {message}", code=code)
 
 
 # Whole escape sequences (CSI and OSC) are removed before single control bytes,
@@ -276,8 +284,19 @@ def install_machine_id() -> str:
     """One UUID per install. A shared constant cannot be revoked for one workstation."""
     import uuid
 
-    folder = os.path.join(REPO_ROOT, "certs")
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    from config import CA_DIRNAME
+    from core.fileperm import create_private_dir
+
+    folder = os.path.join(REPO_ROOT, CA_DIRNAME)
+    try:
+        # A new certs/ is made private (writers only: it holds trust files). An
+        # existing one is left as it is: this runs before login's CA check, and
+        # tightening it here would hide an open folder from that check (E06),
+        # which must refuse it because a CA file may have been planted.
+        create_private_dir(folder, readers=False)
+    except FilePermError:
+        # Not stopped here: the CA check that follows refuses it and names it.
+        os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, ".machine-id")
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as fh:  # closed at once; an open handle can block a later delete on Windows

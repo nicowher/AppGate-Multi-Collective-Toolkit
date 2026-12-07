@@ -28,15 +28,7 @@ def reject_loose(path: str, *, directory: bool = False) -> None:
     checked too because delete-child on it lets someone replace the file even
     when the file's own ACL is tight. Raises FilePermError.
     """
-    if os.name == "posix":
-        mode = os.stat(path).st_mode
-        if mode & 0o022:
-            kind = "directory" if directory else "file"
-            raise FilePermError(
-                f"{path} is a group or world writable {kind}. Restrict it before login."
-            )
-        return
-    _reject_loose_windows(path, directory=directory)
+    check_private(path, directory=directory, readers=False)
 
 
 def _windows_write_sids() -> set:
@@ -125,6 +117,74 @@ def restrict_to_owner(path: str, *, directory: bool = False) -> None:
             raise FilePermError(f"Could not restrict {path}: icacls exit {done.returncode}")
 
 
+def check_private(path: str, *, directory: bool = False, readers: bool = True) -> None:
+    """Raise FilePermError when someone besides this user (and SYSTEM/Administrators) has the checked access.
+
+    The one permission test every caller uses (reject_loose, require_private_file,
+    keep_private), so POSIX and Windows apply the same rule everywhere.
+    readers=False counts only writers (a trust store such as certs/: its
+    contents are public, but nobody else may change them); readers=True also
+    counts readers (credentials.json, reports and backups of box settings).
+    """
+    if os.name == "posix":
+        mask = 0o077 if readers else 0o022
+        mode = os.stat(path).st_mode & mask
+        if mode:
+            kind = "folder" if directory else "file"
+            what = "read or written" if readers else "written"
+            raise FilePermError(
+                f"{path} is a {kind} that other users can {what} (mode {mode:03o}). Restrict it to your account."
+            )
+        return
+    _reject_loose_windows(path, directory=directory, readers=readers)
+
+
+def keep_private(path: str, *, directory: bool = False, readers: bool = True) -> bool:
+    """Make sure an existing toolkit file or folder is private; tighten it once if it is not.
+
+    The check reads the ACL in-process, so the usual case (already private)
+    costs no subprocess. Only when it is open to others does icacls (or chmod)
+    run, and the check is repeated. Returns True when it had to be tightened, so
+    a caller guarding a trust store can warn that its contents were exposed.
+    Raises FilePermError when it is still open after the fix.
+    """
+    try:
+        check_private(path, directory=directory, readers=readers)
+        return False
+    except FilePermError:
+        pass
+    # print(f"DEBUG acl: tightening {path} directory={directory} readers={readers}")
+    restrict_to_owner(path, directory=directory)
+    check_private(path, directory=directory, readers=readers)
+    return True
+
+
+def create_private_dir(path: str, *, readers: bool = True) -> None:
+    """Create a toolkit folder private, but leave an existing one as it is.
+
+    For trust folders (certs/): an existing folder that others could write may
+    already hold a planted CA file, so it is not tightened here without a word.
+    The check that uses it (the CA check, E06) refuses it and names it instead.
+    """
+    if os.path.isdir(path):
+        return
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    keep_private(path, directory=True, readers=readers)
+
+
+def ensure_private_dir(path: str, *, readers: bool = True) -> bool:
+    """Create a toolkit folder if needed and keep it private (see keep_private). Returns True when it was tightened.
+
+    Why not os.makedirs(mode=0o700) alone: on Windows that mode becomes an
+    owner-only ACL only from Python 3.12.4 and 3.13 on (CVE-2024-4030). Older
+    builds, and any folder that already existed, keep the parent's ACL, and
+    os.chmod does nothing there. Files created inside inherit the folder's ACL,
+    so a private folder is what keeps the reports and backups private.
+    """
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return keep_private(path, directory=True, readers=readers)
+
+
 def require_private_file(path: str) -> None:
     """Refuse a secrets file (credentials.json) that other users can read or write.
 
@@ -134,14 +194,7 @@ def require_private_file(path: str) -> None:
     Windows; group/other bits must be clear on POSIX. Its folder must not be
     writable by others either. Raises FilePermError.
     """
-    if os.name == "posix":
-        mode = os.stat(path).st_mode & 0o077
-        if mode:
-            raise FilePermError(
-                f"{path} can be read or written by other users (mode {mode:03o})."
-            )
-    else:
-        _reject_loose_windows(path, readers=True)
+    check_private(path, readers=True)
     # The folder too: anyone who can write it can delete and replace the file,
     # and the tool would push what that file says (allowed sources, NTP, SNMP).
     # print(f"DEBUG acl: checking the folder of {path}")

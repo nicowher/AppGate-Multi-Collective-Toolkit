@@ -11,7 +11,8 @@ import sys
 from typing import Any, Dict
 
 from config import DEBUG, REPORT_FILE_MODE, REPORT_KEEP, REPORTS_DIRNAME, WRITE_RUN_REPORT
-from core.utils import REPO_ROOT, display_path, print_error
+from core.fileperm import FilePermError, ensure_private_dir
+from core.utils import HaltError, REPO_ROOT, display_path, print_error
 
 
 def _utc_stamp() -> str:
@@ -44,16 +45,13 @@ def write_json_report(prefix: str, payload: Dict[str, Any]) -> None:
         return
     reports_dir = os.path.join(REPO_ROOT, REPORTS_DIRNAME)
     try:
-        os.makedirs(reports_dir, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(reports_dir, 0o700)
-        except OSError:
-            pass
+        # Private folder first: on Windows the report file takes its ACL from it.
+        ensure_private_dir(reports_dir)
         path = os.path.join(reports_dir, f"{prefix}-{_utc_stamp()}.json")
         _write_private(path, text + "\n")
         print(f"      Report written: {display_path(path)}", file=sys.stderr)
         _prune_reports(reports_dir, prefix)
-    except OSError as exc:
+    except (OSError, FilePermError) as exc:
         print_error("E23", f"Could not write report file: {exc}")
 
 
@@ -188,16 +186,26 @@ def _prune_replaced(folder: str, keep_name: str) -> None:
 
 
 def begin_replaced_run() -> str:
-    """One folder per live replace/overwrite run: reports/replaced/<UTC>/."""
+    """One folder per live replace/overwrite run: reports/replaced/<UTC>/.
+
+    The backups hold each box's settings before the change, so reports/ and
+    replaced/ are made private before the run folder is created inside them
+    (it inherits their ACL on Windows). If they cannot be made private the run
+    stops (E23) before any change, instead of writing the backups where other
+    users can read them.
+    """
     global _replaced_run_dir
     stamp = _utc_stamp()
-    _replaced_run_dir = os.path.join(REPO_ROOT, REPORTS_DIRNAME, "replaced", stamp)
-    os.makedirs(_replaced_run_dir, mode=0o700, exist_ok=True)
+    run_dir = os.path.join(REPO_ROOT, REPORTS_DIRNAME, "replaced", stamp)
     try:
-        os.chmod(os.path.dirname(_replaced_run_dir), 0o700)
-        os.chmod(_replaced_run_dir, 0o700)
-    except OSError:
-        pass
+        ensure_private_dir(os.path.join(REPO_ROOT, REPORTS_DIRNAME))
+        ensure_private_dir(os.path.dirname(run_dir))
+        ensure_private_dir(run_dir)
+    except (OSError, FilePermError) as exc:
+        print_error("E23", f"Could not make the backup folder private: {exc}",
+                    "Nothing was changed. Fix the permissions on reports/ and run again.")
+        raise HaltError(str(exc), code="E23") from exc
+    _replaced_run_dir = run_dir
     # One line for the folder instead of one "Backup:" line per box.
     print(f"      Pre-change copies go to {display_path(_replaced_run_dir)}", file=sys.stderr)
     _prune_replaced(os.path.dirname(_replaced_run_dir), keep_name=stamp)
