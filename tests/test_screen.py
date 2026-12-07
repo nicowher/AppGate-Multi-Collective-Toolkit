@@ -27,6 +27,8 @@ class ScreenTests(unittest.TestCase):
         screen._last_page = ""
         screen._held = False
         screen._notices.clear()
+        screen._standing.clear()
+        screen._standing_shown = False
         screen._vt_ok = True
 
     def _draw(self, key: str, **kw) -> str:
@@ -85,6 +87,26 @@ class ScreenTests(unittest.TestCase):
             screen.flush_notices()
         self.assertEqual(err.getvalue(), "WARNING: first\nWARNING: second\n")
 
+    def test_standing_warning_after_every_clear_once_otherwise(self) -> None:
+        screen.notice("old python", standing=True)
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            screen.flush_notices(cleared=False)
+            screen.flush_notices(cleared=False)
+        self.assertEqual(err.getvalue().count("old python"), 1)
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            screen.flush_notices(cleared=True)
+            screen.flush_notices(cleared=True)
+        self.assertEqual(err.getvalue().count("old python"), 2)
+
+    def test_page_says_whether_it_cleared(self) -> None:
+        import config
+
+        with mock.patch.object(config, "MENU_CLEAR_SCREEN", True), mock.patch.object(config, "DEBUG", False), \
+                mock.patch("sys.stdout", _Tty()), mock.patch("sys.stdin", _Tty()):
+            self.assertTrue(screen.page("main", always=True))
+            screen.hold()
+            self.assertFalse(screen.page("main", always=True))
+
 
 class MenuWiringTests(unittest.TestCase):
     """The setting is in config.py and menu S; the header shows the version; start-up warnings wait for the menu."""
@@ -99,13 +121,13 @@ class MenuWiringTests(unittest.TestCase):
     def test_python_warning_waits_for_the_menu(self) -> None:
         from core import pycheck
 
-        screen._notices.clear()
+        screen._standing.clear()
         with mock.patch.object(pycheck, "python_problems", lambda *a, **k: ([], ["old python"])), \
                 mock.patch("sys.stderr", io.StringIO()) as err:
             pycheck.check_python(release=False)
         self.assertEqual(err.getvalue(), "")
-        self.assertEqual(screen._notices, ["old python"])
-        screen._notices.clear()
+        self.assertEqual(screen._standing, ["old python"])
+        screen._standing.clear()
 
     def test_version_in_header(self) -> None:
         import main

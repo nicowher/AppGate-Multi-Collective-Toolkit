@@ -251,10 +251,10 @@ def _prompt_menu_choice() -> str:
     # Full-screen menu: the window is cleared first (when allowed), then the
     # header, then anything waiting (start-up warnings, the held lines of a
     # box left running after a stop), so nothing is wiped unseen.
-    page("main", always=True)
+    cleared = page("main", always=True)
     print(heading(f"AppGate Multi-Collective Toolkit {_version()}"))
     print(_status_line())
-    flush_notices()
+    flush_notices(cleared)
     drain_background_output()
     print()
     print(f"  {step('1)')} SNMP configuration    {dim('(SNMPv3 users and views)')}")
@@ -598,7 +598,7 @@ def _warn_pin_mismatch() -> None:
         from core.screen import notice
 
         # Kept for the menu header (printed at once in a scripted run).
-        notice("not running the pinned vendor set for: " + "; ".join(diffs) + ". "
+        notice(standing=True, text="not running the pinned vendor set for: " + "; ".join(diffs) + ". "
                "Python's own installed copy is used first; uninstall it, or use a release zip, to run the pins.")
 
 

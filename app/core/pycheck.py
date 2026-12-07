@@ -108,7 +108,7 @@ def check_python(release: bool) -> None:
     # Kept for the menu, which prints them under its header after clearing
     # (a scripted run prints them at once, see main._cli).
     for text in warnings:
-        notice(text)
+        notice(text, standing=True)
     if errors:
         for text in errors:
             print(f"ERROR E15: {text}", file=sys.stderr)
