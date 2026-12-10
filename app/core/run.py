@@ -216,6 +216,15 @@ def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
                     ca_only.append(idx)
                 print_error("E06", f"[{idx}] {exc}", *_ca_hints(permission=getattr(exc, "permission", False)))
                 return
+            from core.vendor import is_local_load_error, load_failure_hint
+
+            if is_local_load_error(exc):
+                # A file on this computer could not be read or loaded (for
+                # example fapolicyd refused part of a package): nothing reached
+                # the Controller, so it is not a login failure (E02).
+                print_error("E15", f"[{idx}] Could not load a local file before login: {exc}",
+                            load_failure_hint(exc) + " Nothing was sent to the Controller.")
+                return
             text = str(exc)
             # Hints follow the cause: a Controller that never answered got the
             # password hints, and a wrong password got the network ones.

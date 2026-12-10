@@ -28,7 +28,7 @@ from typing import Any, List, Optional, Sequence, Tuple, Union
 
 from core.utils import clean_for_terminal, lookup_addresses, print_error, prompt_yes
 from core.checks import is_ip
-from core.vendor import install_from_vendor
+from core.vendor import install_from_vendor, load_failure_hint
 from config import (
     DEBUG,
     DEFAULT_SNMP_PORT,
@@ -77,14 +77,14 @@ def pysnmp_crypto_problem() -> str:
         try:
             from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # noqa: F401
             _CRYPTO_PROBLEM = ""
-        except ImportError as exc:
+        except (ImportError, OSError) as exc:  # a refused .py file is a PermissionError
             _CRYPTO_PROBLEM = str(exc) or type(exc).__name__
             # print(f"DEBUG walk: cryptography failed to load: {exc!r}")
             print_error(
                 "E15",
                 f"The SNMP walk cannot encrypt on Python {sys.version_info[0]}.{sys.version_info[1]}: "
                 f"cryptography does not load ({_CRYPTO_PROBLEM})",
-                "vendor/site must match this OS and Python. Use a supported Python, or run menu D on this machine.",
+                load_failure_hint(exc),
             )
         return _CRYPTO_PROBLEM
 

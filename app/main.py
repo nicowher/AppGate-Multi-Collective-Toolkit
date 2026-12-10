@@ -579,6 +579,27 @@ def _startup_setup() -> bool:
     return code == 0
 
 
+def _warn_missing_vendor_files() -> None:
+    """Once at start: name files the bundled packages list but vendor/site lacks.
+
+    A copy that lost a file (requests/certs.py) only failed later, inside a
+    tool, with a misleading "circular import" error. A standing warning under
+    the menu header names the file and the fix before anything runs.
+    """
+    try:
+        from core.vendor import vendor_missing_files
+
+        missing = vendor_missing_files()
+    except Exception:  # noqa: BLE001 - advice only; never stops the toolkit
+        return
+    if missing:
+        from core.screen import notice
+
+        notice(standing=True, text="the bundled packages in app/vendor/site are missing file(s): "
+               + ", ".join(missing) + ". Tools that use them will stop with E15. Reinstall the toolkit from its "
+               "release zip (or run menu D in a git clone).")
+
+
 def _warn_pin_mismatch() -> None:
     """Once at start: name pinned packages that run at another version (Python's own copy wins over vendor/site).
 
@@ -610,6 +631,7 @@ def _cli(argv: Optional[List[str]] = None) -> None:
         sys.exit(2)
     noninteractive = bool(args) and bool(_normalize_menu_choice(args[0]))
     _warn_pin_mismatch()
+    _warn_missing_vendor_files()
     from core.screen import flush_notices, hold, leave_pages
 
     if noninteractive:
@@ -669,8 +691,9 @@ def _cli(argv: Optional[List[str]] = None) -> None:
             if noninteractive:
                 sys.exit(0 if code < 0 else code)
             print()
-            if choice == "c" and code == 0:
-                # Menu C saved: its result (backup path, what changed) stays on screen.
+            if (choice == "c" and code == 0) or code > 0:
+                # Menu C saved (its result stays on screen), or menu C / S ended
+                # with an error: the error printed last must not be cleared away.
                 hold()
             continue
         if noninteractive:

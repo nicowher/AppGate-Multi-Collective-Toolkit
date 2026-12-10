@@ -349,6 +349,41 @@ def download_vendor_wheels() -> None:
     print(f"Unpacked wheels into {VENDOR_SITE}", file=sys.stderr)
 
 
+def vendor_missing_files(limit: int = 10) -> list:
+    """Files the bundled packages list in their RECORD that are not in vendor/site (at most limit, relative paths).
+
+    A copy that lost a file (a build step that dropped every path with
+    "certs" in it took requests/certs.py) failed later with a misleading
+    "circular import" message. RECORD is read from each package's
+    .dist-info, so no wheels are needed. Compiled caches (.pyc) and files
+    outside the site folder (scripts) are not checked.
+    """
+    import csv
+
+    missing: list = []
+    if not os.path.isdir(VENDOR_SITE):
+        return missing
+    for entry in sorted(os.listdir(VENDOR_SITE)):
+        record = os.path.join(VENDOR_SITE, entry, "RECORD")
+        if not entry.endswith(".dist-info") or not os.path.isfile(record):
+            continue
+        try:
+            with open(record, encoding="utf-8", newline="") as fh:
+                rows = list(csv.reader(fh))
+        except (OSError, ValueError):
+            continue
+        for row in rows:
+            rel = (row[0] if row else "").strip()
+            if not rel or rel.startswith("..") or rel.endswith(".pyc") or ".dist-info/" in rel:
+                continue
+            if not os.path.exists(os.path.join(VENDOR_SITE, rel)):
+                missing.append(rel)
+                if len(missing) >= limit:
+                    return missing
+    # print(f"DEBUG vendor: missing files={missing}")
+    return missing
+
+
 def pin_mismatches() -> list:
     """Pinned packages whose loaded version differs from vendor/requirements.txt, as "name loaded X, pinned Y".
 
@@ -434,26 +469,71 @@ def _swap_staged_site() -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
-def ensure_package(package: str, import_name: str) -> None:
+def load_failure_hint(exc: BaseException) -> str:
+    """The next step for a package that is present but does not load, chosen by the cause.
+
+    "Operation not permitted" (EPERM) is not a wrong build: an allow-listing
+    service (fapolicyd on RHEL STIG hosts) refused the file, or the folder is
+    on a noexec mount, where compiled libraries cannot be loaded. Sending the
+    operator to menu D for a file that is present and correct wasted the run.
+    A missing file inside a package is a damaged copy. Anything else is the
+    usual wrong-build case.
+    """
+    text = str(exc)
+    if getattr(exc, "errno", None) == 1 or "Operation not permitted" in text or "failed to map segment" in text:
+        return ("The file was refused, not missing: on Linux, check fapolicyd (sudo ausearch -m FANOTIFY -ts recent) "
+                "and that the toolkit is not on a noexec mount (findmnt -T . -o TARGET,OPTIONS); trust the toolkit "
+                "folder with fapolicyd-cli, or move it off the noexec mount.")
+    if isinstance(exc, FileNotFoundError) or "No such file" in text:
+        return "A file of this package is missing from vendor/site: reinstall the toolkit from its release zip, or run menu D."
+    return "vendor/site must match this OS and Python. Use a supported Python, or run menu D on this machine."
+
+
+def is_local_load_error(exc: BaseException) -> bool:
+    """True for a local file or package that could not be read or loaded, as opposed to a network or Controller error.
+
+    requests' own errors are OSError too, but they carry no file name; a
+    refused or missing file does (PermissionError, FileNotFoundError), and a
+    package that cannot load is an ImportError. Used so a refused local file
+    is not reported as a Controller login failure.
+    """
+    return isinstance(exc, ImportError) or (isinstance(exc, OSError) and bool(getattr(exc, "filename", None)))
+
+
+def _forget_partial_import(import_name: str) -> None:
+    """Drop a half-imported package from sys.modules so a second import shows the real error.
+
+    After one file inside a package was refused, Python keeps the half-loaded
+    package, and the next import reports "cannot import name ... (most likely
+    due to a circular import)", which hides the file that was refused.
+    """
+    for name in [n for n in sys.modules if n == import_name or n.startswith(import_name + ".")]:
+        sys.modules.pop(name, None)
+
+
+def ensure_package(package: str, import_name: str, cause: BaseException = None) -> None:
     """Load a missing dependency from vendor/site (no pip). Git clones may pip.
 
-    Callers reach this after their own import failed. When the package is
-    present but still does not load (a compiled part built for another Python,
-    such as cffi's), importing it again here turns that into E15 naming the
-    cause; the caller's second import used to end in a traceback instead.
+    Callers reach this after their own import failed and pass that first
+    error as cause, because it names the real problem (a refused or missing
+    file); a second import of a half-loaded package only says "circular
+    import". When the package is present but still does not load, this stops
+    with E15 naming the cause and a hint chosen by it (load_failure_hint).
     """
     from core.utils import is_yes, print_error  # not at module level: core.utils imports this module
     ensure_vendor_site()
     if importlib.util.find_spec(import_name) is not None:
+        _forget_partial_import(import_name)
         try:
             importlib.import_module(import_name)
-        except ImportError as exc:
-            # print(f"DEBUG deps: {import_name} found but failed to load: {exc!r}")
+        except (ImportError, OSError) as exc:
+            first = cause if cause is not None else exc
+            # print(f"DEBUG deps: {import_name} found but failed to load: first={first!r} again={exc!r}")
             print_error(
                 "E15",
                 f"Package {package} is installed but cannot load on Python "
-                f"{sys.version_info[0]}.{sys.version_info[1]}: {exc}",
-                "vendor/site must match this OS and Python. Use a supported Python, or run menu D on this machine.",
+                f"{sys.version_info[0]}.{sys.version_info[1]}: {first}",
+                load_failure_hint(first),
             )
             sys.exit(1)
         return

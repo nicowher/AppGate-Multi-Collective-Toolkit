@@ -55,7 +55,19 @@ class LoginCheck:
             client.login(eff["api_username"], eff["api_password"])
         except HaltError:
             return False
+        except SystemExit as exc:
+            # A package that cannot load stops with E15 (already printed) by
+            # exiting; that used to end menu C and lose every unsaved edit.
+            if exc.code == 143:  # SIGTERM / SIGHUP: a real exit, not a failed test
+                raise
+            return False
         except Exception as exc:  # noqa: BLE001 - one failed test must not end the editor
+            from core.vendor import is_local_load_error, load_failure_hint
+
+            if is_local_load_error(exc):
+                print_error("E15", f"API test could not load a local file: {exc}",
+                            load_failure_hint(exc) + " Nothing was sent to the Controller.")
+                return False
             text = str(exc)
             if "No CA file" in text or "not a CA" in text or "Could not verify permissions" in text:
                 print_error("E06", f"API test: {exc}", "Use 4) Controller CA file on this collective to install it.")
@@ -144,7 +156,19 @@ class LoginCheck:
             user = SSHSession(eff["ssh_username"], eff["ssh_password"]).check_login(target)
         except HaltError:
             return False
+        except SystemExit as exc:
+            # Same as the API test: an E15 exit fails the test, it must not end menu C.
+            if exc.code == 143:
+                raise
+            return False
         except Exception as exc:  # noqa: BLE001 - one failed test must not end the editor
+            from core.vendor import is_local_load_error, load_failure_hint
+
+            if is_local_load_error(exc):
+                # A refused or missing local file is not an SSH failure (E07).
+                print_error("E15", f"SSH test could not load a local file: {exc}",
+                            load_failure_hint(exc) + " Nothing was sent to the Controller.")
+                return False
             print_error("E07", f"SSH test: {exc}", "Check the SSH username and password, port 22, and SSHBRUTE on the Controller.")
             return False
         print(f"      SSH login OK as {clean_for_terminal(user) or eff['ssh_username']}.")

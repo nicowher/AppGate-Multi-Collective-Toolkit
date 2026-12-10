@@ -549,6 +549,15 @@ class CredentialsEditor(CollectivePages, SnmpPages, AllowPages, NtpPages, LoginC
                 # Q on a sub-page: the same question as Q here; No returns to this menu.
                 if not self.changes() or prompt_yes("      Discard your unsaved changes and leave menu C? [y/N]: "):
                     return False
+            except SystemExit as exc:
+                # A step that stopped with an error (E15 when a package cannot
+                # load) used to end menu C at once and lose every unsaved edit.
+                # Stay on the menu; a kill (SIGTERM/SIGHUP, 143) still exits.
+                if exc.code == 143:
+                    raise
+                pending = change_count(self.changes())
+                print("      That step stopped (see the message above)."
+                      + (f" Your {pending} unsaved change(s) are kept; save with S." if pending else ""))
             except KeyboardInterrupt:
                 print()
                 if not self.changes():

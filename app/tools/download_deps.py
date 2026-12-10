@@ -30,7 +30,7 @@ def main() -> None:
         print_error(
             "E15",
             f"Download failed: {exc}",
-            "Needs network. Run menu D on a machine with the same OS and Python.",
+            "Needs network. Run menu D on a machine with the same OS (any supported Python).",
             "Then copy app/vendor/ to the air-gap host.",
         )
         sys.exit(1)

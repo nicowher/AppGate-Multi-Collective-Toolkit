@@ -4,10 +4,23 @@
 #   ./MultiCollectiveToolkit-macOS.command
 #   ./MultiCollectiveToolkit-macOS.command 1
 cd "$(dirname "$0")"
-if command -v python3 >/dev/null 2>&1; then
-  PY=python3
-else
-  PY=python
+# Newest supported Python first (3.15 down to 3.11): plain python3 is often an
+# older system Python (RHEL 9: 3.9, RHEL 8: 3.6) kept for the OS's own tools.
+# Keep this list in step with PYTHON_SUPPORTED_MIN/MAX in app/config.py.
+# main.py checks the version again and names the problem (E15).
+PY=""
+for v in 3.15 3.14 3.13 3.12 3.11; do
+  if command -v "python$v" >/dev/null 2>&1; then
+    PY="python$v"
+    break
+  fi
+done
+if [ -z "$PY" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    PY=python3
+  else
+    PY=python
+  fi
 fi
 # Tells main.py this launcher restarts it on exit code 75 (menu S saved settings).
 AGTK_LAUNCHER=1

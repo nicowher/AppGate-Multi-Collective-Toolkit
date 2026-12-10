@@ -17,8 +17,10 @@ from core.vendor import ensure_package
 
 try:
     import paramiko
-except ImportError:
-    ensure_package("paramiko", "paramiko")
+except (ImportError, OSError) as _first_error:
+    # The first error names the real problem (a refused or missing file);
+    # ensure_package stops with E15 and that cause when it still cannot load.
+    ensure_package("paramiko", "paramiko", cause=_first_error)
     import paramiko
 
 import base64
