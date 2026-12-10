@@ -160,13 +160,18 @@ class LauncherTests(unittest.TestCase):
     """The shell launchers try the versioned Pythons before plain python3, and the Linux one writes no caches."""
 
     def test_shell_launchers(self) -> None:
-        for name in ("MultiCollectiveToolkit-Linux.sh", "MultiCollectiveToolkit-macOS.command"):
+        # A release zip ships only its own OS's launcher, so a missing one is skipped.
+        present = [n for n in ("MultiCollectiveToolkit-Linux.sh", "MultiCollectiveToolkit-macOS.command")
+                   if os.path.isfile(os.path.join(ROOT, n))]
+        if not present:
+            self.skipTest("no shell launcher in this copy (Windows release zip)")
+        for name in present:
             with open(os.path.join(ROOT, name), encoding="utf-8", newline="") as fh:
                 text = fh.read()
             self.assertIn("for v in 3.15 3.14 3.13 3.12 3.11", text, name)
             self.assertLess(text.index("python$v"), text.index("PY=python3"), name)
-        with open(os.path.join(ROOT, "MultiCollectiveToolkit-Linux.sh"), encoding="utf-8") as fh:
-            self.assertIn('"$PY" -B app/main.py', fh.read())
+            if name.endswith(".sh"):
+                self.assertIn('"$PY" -B app/main.py', text)
 
 
 if __name__ == "__main__":
