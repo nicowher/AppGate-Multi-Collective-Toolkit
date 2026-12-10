@@ -43,7 +43,7 @@ from core.ui import boxes, step_banner
 from core.prompts import (
     require_collectives,
     CREDENTIALS_PATH,
-    _parse_collectives,
+    parse_collectives,
     collective_for_target,
     ensure_ntp_servers,
     prepare_collectives,
@@ -1003,7 +1003,7 @@ def main() -> None:
     """Menu 5: login, inventory, add or overwrite, preview, confirm, apply, verify and report."""
     warn_insecure_transport()
     creds = load_credentials(CREDENTIALS_PATH)
-    collectives = _parse_collectives(creds)
+    collectives = parse_collectives(creds)
     require_collectives(collectives)
     prepare_collectives(creds, collectives)
     for col in collectives:

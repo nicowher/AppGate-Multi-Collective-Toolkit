@@ -44,7 +44,7 @@ from core.ui import boxes, step_banner
 from core.prompts import (
     require_collectives,
     CREDENTIALS_PATH,
-    _parse_collectives,
+    parse_collectives,
     collective_for_target,
     prepare_collectives,
     resolve_allowed_sources,
@@ -940,7 +940,7 @@ def main() -> None:
     """Menu 6: preview allowed sources, then apply (replace uses y + YES)."""
     warn_insecure_transport()
     creds = load_credentials(CREDENTIALS_PATH)
-    collectives = _parse_collectives(creds)
+    collectives = parse_collectives(creds)
     require_collectives(collectives)
     prepare_collectives(creds, collectives, need_ssh=False)
     missing = []

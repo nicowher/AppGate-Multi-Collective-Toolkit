@@ -419,7 +419,7 @@ class CaHintTests(unittest.TestCase):
         from core.run import _ca_hints
 
         hints = " ".join(_ca_hints(permission=False))
-        self.assertIn("Copy the AppGate .cer", hints)
+        self.assertIn("root CA of the certificate", hints)
 
 
 class StoredKeyConfirmTests(unittest.TestCase):

@@ -64,6 +64,10 @@ class LoginCheck:
         except Exception as exc:  # noqa: BLE001 - one failed test must not end the editor
             from core.vendor import is_local_load_error, load_failure_hint
 
+            if getattr(exc, "code", "") in ("E06", "E18") and getattr(exc, "hint", None) is not None:
+                # A certificate problem (ControllerTlsError): its own code and next step.
+                print_error(exc.code, f"API test: {exc}", exc.hint)
+                return False
             if is_local_load_error(exc):
                 print_error("E15", f"API test could not load a local file: {exc}",
                             load_failure_hint(exc) + " Nothing was sent to the Controller.")

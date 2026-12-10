@@ -34,8 +34,8 @@ from config import (
 from core.prompts import (
     require_collectives,
     CREDENTIALS_PATH,
-    _parse_collectives,
-    _require,
+    parse_collectives,
+    require_value,
     collective_for_target,
     prepare_collectives,
     snmp_config,
@@ -133,7 +133,7 @@ def _walk_single(creds: dict) -> int:
     while True:
         # Always prompt. Do not default to Controller agip (that walks the Controller).
         source = {}
-        ip = _require(
+        ip = require_value(
             source,
             "agip",
             "Appliance FQDN or IP to walk",
@@ -199,7 +199,7 @@ def _walk_inventory(creds: dict) -> int:
     """Walk every selected appliance from the Controller inventory, in parallel, on the address SSH found this session if there is one."""
     # Recorded before login, like the other menus' reports, so the walk report shows how long the run took.
     started_at = datetime.now(timezone.utc).isoformat()
-    collectives = _parse_collectives(creds)
+    collectives = parse_collectives(creds)
     require_collectives(collectives)
     prepare_collectives(creds, collectives, need_ssh=False, need_snmp=True)
 

@@ -1,4 +1,3 @@
-import os
 import sys
 import warnings
 
@@ -72,6 +71,12 @@ def warn_insecure_transport() -> None:
             f"{warn('WARNING', stream=sys.stderr)}: INSECURE_API=True — Controller CA file not required; API certificate is not verified.",
             file=sys.stderr,
         )
+    if API_TRUST_SYSTEM_STORE and not insecure_api_enabled():
+        print(
+            f"{warn('WARNING', stream=sys.stderr)}: API_TRUST_SYSTEM_STORE=True — every root in this computer's "
+            "certificate store is trusted for the Controller API, not only the certs/ file.",
+            file=sys.stderr,
+        )
     if DEBUG:
         print(
             f"{warn('WARNING', stream=sys.stderr)}: DEBUG=True — hostnames, engine IDs, and hash lengths print "
@@ -113,8 +118,16 @@ DRY_RUN = False
 SKIP_CREDENTIAL_WALK = False
 # API only. Does not change SSH host keys or STIG checks. Default off.
 # True: do not require certs/<host>.pem and do not verify the Controller cert.
-# A release zip (app/vendor/RELEASE) ignores this and still requires the file.
+# Works in a release zip too (menu S asks y then YES; every start warns).
 INSECURE_API = False
+# Trust the Controller API the way sdpctl does (api/sdpctl_trust.py): every root
+# in this computer's certificate store plus each Controller's certs/ file, which
+# then becomes optional. On a domain host that includes the enterprise root, and
+# the root of a TLS-inspection device, which can then read the API traffic.
+# Weaker than one pinned CA per Controller, so off by default; menu S asks
+# before turning it on, and while on a WARNING stays under the menu header and
+# run reports record it.
+API_TRUST_SYSTEM_STORE = False
 # CNSA-grade crypto only, for SSH and the Controller API. On by default: live runs
 # against both v24 and v25 collectives connected under it. A box or Controller that
 # cannot meet it fails to connect, with a reason; set False only for such a box. SSH allows
@@ -429,10 +442,14 @@ PYTHON_RECOMMENDED_MIN = (3, 14)
 # True: accept any SSH host key, SNMP pw min 8, skip STIG cz pw. Does not skip the Controller CA.
 # False: reject unknown SSH host keys, SNMP pw min 15, STIG cz pw.
 def insecure_api_enabled() -> bool:
-    """True when INSECURE_API is set and app/vendor/RELEASE is absent. A release zip has that file and cannot skip the CA."""
-    marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor", "RELEASE")
-    if os.path.isfile(marker):
-        return False
+    """True when INSECURE_API is set, in a git clone and in a release zip alike.
+
+    A release zip used to ignore it, while menu S still let it be turned on and
+    the header read "INSECURE_API on", so the operator could not tell it had no
+    effect. The operator owns the choice; the guards are menu S's y-then-YES, a
+    WARNING on every start (kept under the menu header) and a note in each run
+    report. It never changes SSH host-key checks or the STIG rules.
+    """
     return bool(INSECURE_API)
 
 

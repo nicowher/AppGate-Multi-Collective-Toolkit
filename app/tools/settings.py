@@ -26,6 +26,7 @@ EDITABLE = (
     ("DEBUG", bool, "step traces and JSON dump on console"),
     ("LAB_MODE", bool, "SSH host keys, passphrase floor, STIG cz password"),
     ("INSECURE_API", bool, "skip the Controller CA file; API only, not SSH"),
+    ("API_TRUST_SYSTEM_STORE", bool, "also trust this computer's certificate store for the API (like sdpctl)"),
     ("CNSA_STRICT", bool, "SSH and Controller TLS use only CNSA-grade algorithms; warn on SHA256 NTP keys"),
     ("DRY_RUN", bool, "force preview; skip pin/push/purge/walk"),
     ("SKIP_CREDENTIAL_WALK", bool, "skip walk after SNMP credential push"),
@@ -144,7 +145,7 @@ def _parse_int(raw: str, current: int, name: str = "") -> int:
 
 
 # Settings that should be off in production (True is yellow), and on (False is yellow).
-_OFF_IN_PRODUCTION = ("DEBUG", "LAB_MODE", "INSECURE_API", "DRY_RUN")
+_OFF_IN_PRODUCTION = ("DEBUG", "LAB_MODE", "INSECURE_API", "DRY_RUN", "API_TRUST_SYSTEM_STORE")
 _ON_IN_PRODUCTION = ("CNSA_STRICT",)
 
 
@@ -185,6 +186,14 @@ def main() -> bool:
                 # answer asks again (core.utils.confirm_typed_yes); N, Q or Enter cancels.
                 if not first_ok or not confirm_typed_yes(
                     "      Type YES to skip Controller certificate checks (N cancels): "
+                ):
+                    print("      Save cancelled.")
+                    continue
+            if values.get("API_TRUST_SYSTEM_STORE") and not getattr(config, "API_TRUST_SYSTEM_STORE", False):
+                # Weaker than one pinned CA per Controller, so it gets a yes like CNSA_STRICT off.
+                if not prompt_yes(
+                    "      API_TRUST_SYSTEM_STORE=True trusts every root in this computer's certificate store for the "
+                    "Controller API (including a TLS-inspection device's root). Continue? [y/N]: "
                 ):
                     print("      Save cancelled.")
                     continue

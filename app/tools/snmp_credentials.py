@@ -71,7 +71,7 @@ from core.ui import boxes, run_summary, step_banner
 from core.prompts import (
     require_collectives,
     CREDENTIALS_PATH,
-    _parse_collectives,
+    parse_collectives,
     collective_for_target,
     prepare_collectives,
     snmp_config,
@@ -240,7 +240,7 @@ def main() -> None:
     try:
         warn_insecure_transport()
         creds = load_credentials(CREDENTIALS_PATH)
-        collectives = _parse_collectives(creds)
+        collectives = parse_collectives(creds)
         require_collectives(collectives)
         # need_snmp loads snmp_users / snmp_system / snmp_extra_lines into col["snmp"]
         # (E21 on a bad value, E25 when a collective has no users).

@@ -36,6 +36,14 @@ def write_json_report(prefix: str, payload: Dict[str, Any]) -> None:
 
     Callers must omit passwords, tokens, and Kul hex. This function dumps payload as-is.
     """
+    import config as _config
+
+    if _config.insecure_api_enabled() and isinstance(payload, dict):
+        # A run made without checking the Controller certificate says so in its record.
+        payload = {**payload, "insecure_api": True}
+    if getattr(_config, "API_TRUST_SYSTEM_STORE", False) and isinstance(payload, dict):
+        # A run that trusted the system store (not only the pinned CA) says so too.
+        payload = {**payload, "api_trust_system_store": True}
     text = json.dumps(payload, indent=2)
     if DEBUG:
         print("\n----- BEGIN RUN REPORT -----", file=sys.stderr)

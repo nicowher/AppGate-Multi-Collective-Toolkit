@@ -83,7 +83,7 @@ _STDIN_WAIT_NAMES = frozenset(
         "unix_getpass",
         "fallback_getpass",
         "prompt_until_valid",
-        "_require",
+        "require_value",
         "_ask_cancel_job",
     }
 )
@@ -579,6 +579,27 @@ def _startup_setup() -> bool:
     return code == 0
 
 
+def _warn_insecure_api() -> None:
+    """Once at start: a standing WARNING under the menu header while INSECURE_API is on.
+
+    It now works in a release zip too, so the operator must see on every menu
+    that the Controller certificate is not being checked.
+    """
+    import config as _config
+
+    if getattr(_config, "API_TRUST_SYSTEM_STORE", False) and not _config.insecure_api_enabled():
+        from core.screen import notice
+
+        notice(standing=True, text="API_TRUST_SYSTEM_STORE is on: every root in this computer's certificate store "
+               "is trusted for the Controller API (including a TLS-inspection device's root, which can then read "
+               "the API traffic). Turn it off in menu S when it is not needed.")
+    if _config.insecure_api_enabled():
+        from core.screen import notice
+
+        notice(standing=True, text="INSECURE_API is on: the Controller certificate is not checked, so the API "
+               "password goes to whatever answers on the admin port. Turn it off in menu S when it is not needed.")
+
+
 def _warn_missing_vendor_files() -> None:
     """Once at start: name files the bundled packages list but vendor/site lacks.
 
@@ -632,6 +653,7 @@ def _cli(argv: Optional[List[str]] = None) -> None:
     noninteractive = bool(args) and bool(_normalize_menu_choice(args[0]))
     _warn_pin_mismatch()
     _warn_missing_vendor_files()
+    _warn_insecure_api()
     from core.screen import flush_notices, hold, leave_pages
 
     if noninteractive:

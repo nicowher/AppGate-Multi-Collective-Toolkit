@@ -280,7 +280,7 @@ def require_ca_file(host: str) -> str:
     path = next((item for item in paths if os.path.isfile(item)), "")
     if not path:
         raise CaPinError(
-            f"No CA file for {host}. Copy the AppGate .cer to {paths[0]}."
+            f"No CA file for {host}. Put the root CA of the certificate the Controller presents on its admin port (the Appgate SDP CA with AppGate's default admin certificate) at {paths[0]}."
         )
     _reject_loose(path)
     try:

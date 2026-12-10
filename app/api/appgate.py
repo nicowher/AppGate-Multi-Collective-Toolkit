@@ -77,7 +77,7 @@ from .errors import AppliancePutError
 from .inventory import InventoryMixin
 from .ntp import NtpMixin
 from .snmp import SnmpMixin
-from .tls import _cnsa_context_for, _cnsa_tls_refused, _disable_tls_verify, _http
+from .tls import _cnsa_context_for, _cnsa_tls_refused, _disable_tls_verify, _http, trust_system_store
 
 def _privilege_name(value: Any) -> str:
     """A privilege type or target name for comparing: no spaces, underscores or case.
@@ -146,6 +146,89 @@ def _is_connect_failure(exc: BaseException) -> bool:
     """True when nothing answered (DNS, connect timeout, refused): later calls to that address would only wait again."""
     return isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout)) and not \
         isinstance(exc, requests.exceptions.SSLError)
+
+
+class ControllerTlsError(RuntimeError):
+    """The Controller answered but its certificate could not be used; nothing was sent.
+
+    code is the error code the caller prints (E06 for a CA that does not match
+    the presented chain, E18 for a key below the floor), so a certificate
+    problem is never reported as a login failure (E02) with a password hint.
+    """
+
+    def __init__(self, message: str, code: str, hint: str = "") -> None:
+        """message is the reason; code E06 or E18; hint the next step."""
+        super().__init__(message)
+        self.code = code
+        self.hint = hint
+
+
+def _cert_key_too_weak(exc: Any) -> bool:
+    """True when OpenSSL refused the Controller certificate's key size ("key too weak" / "key too small")."""
+    text = str(exc).lower()
+    return "key too weak" in text or "key too small" in text
+
+
+def _cert_untrusted(exc: Any) -> bool:
+    """True when the presented chain does not lead to the CA file (wrong CA, or a re-signing device in the path)."""
+    text = str(exc).lower()
+    return ("self-signed certificate in certificate chain" in text or "self signed certificate in certificate chain" in text
+            or "unable to get local issuer certificate" in text or "unable to verify the first certificate" in text
+            or "self-signed certificate" in text or "self signed certificate" in text)
+
+
+def _name_of(name: Any) -> str:
+    """The CN of an x509 Name, else its full text."""
+    try:
+        from cryptography.x509.oid import NameOID
+
+        cns = name.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if cns:
+            return _strip_controls(str(cns[0].value))
+    except Exception:  # noqa: BLE001 - any name is better than none
+        pass
+    return _strip_controls(name.rfc4514_string()) if hasattr(name, "rfc4514_string") else "?"
+
+
+def _presented_certificate(host: str) -> Tuple[str, str]:
+    """(subject CN, issuer CN) of the certificate the Controller presents on the admin port, or ("", "").
+
+    Read with verification off, only to name it in an error: no request,
+    password or token is sent, and the result is never trusted. It shows which
+    CA really signed port APPGATE_ADMIN_PORT's certificate (a site PKI root, or
+    a device in the path re-signing HTTPS) when the CA file does not match.
+    """
+    try:
+        from cryptography import x509
+
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, APPGATE_ADMIN_PORT), timeout=API_TIMEOUT) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                der = tls.getpeercert(binary_form=True)
+        if not der:
+            return "", ""
+        cert = x509.load_der_x509_certificate(der)
+        return _name_of(cert.subject), _name_of(cert.issuer)
+    except Exception:  # noqa: BLE001 - only used to name the cause; the error is reported anyway
+        return "", ""
+
+
+def _ca_file_subject(path: str) -> str:
+    """The CN of the first certificate in a CA file (PEM or DER), or ""."""
+    try:
+        from cryptography import x509
+
+        with open(path, "rb") as fh:
+            data = fh.read()
+        try:
+            cert = x509.load_pem_x509_certificate(data)
+        except ValueError:
+            cert = x509.load_der_x509_certificate(data)
+        return _name_of(cert.subject)
+    except Exception:  # noqa: BLE001 - naming only
+        return ""
 
 
 def _cert_name_mismatch(exc: Any) -> bool:
@@ -314,6 +397,9 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             return False
         if self._ca_bundle:
             return self._ca_bundle
+        if trust_system_store():
+            # No certs/ file: the system store is the trust (API_TRUST_SYSTEM_STORE, like sdpctl).
+            return True
         raise CaPinError("Controller CA file was not loaded. Refusing to call the API.")
 
     def _set_endpoint(self, host: str) -> None:
@@ -545,6 +631,9 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         no_ca: List[str] = []
         # Plain "<address> (<reason>)" for each address that did not answer.
         failures: List[str] = []
+        # The first certificate problem (CA mismatch, weak key), reported in
+        # place of "Could not reach" when no address worked (ControllerTlsError).
+        tls_problem: Optional[ControllerTlsError] = None
         for host in self.endpoints:
             self._set_endpoint(host)
             if not insecure_api_enabled():
@@ -554,6 +643,9 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                 except CaPinError as exc:
                     if pinned and not exc.fatal:
                         self._ca_bundle = pinned
+                    elif not exc.fatal and trust_system_store():
+                        # No certs/ file for this address: the system store is used instead.
+                        self._ca_bundle = ""
                     else:
                         last_connect_error = exc
                         if exc.fatal:
@@ -616,12 +708,22 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                     )
             except requests.exceptions.SSLError as exc:
                 last_connect_error = exc
-                if _cnsa_tls_refused(exc):
+                if _cert_key_too_weak(exc):
+                    # The certificate key itself is below the floor: a TLS
+                    # setting, not a password or network problem.
+                    tls_problem = tls_problem or self._weak_key_problem(host)
+                    print(f"      {host}: {tls_problem.args[0]}", file=sys.stderr)
+                elif _cnsa_tls_refused(exc):
                     print_error(
                         "E18",
                         f"{host} does not offer CNSA-grade TLS (TLS 1.2, ECDHE AES-256-GCM, P-384, "
                         "RSA keys of 3072 bits or more). CNSA_STRICT is on.",
                     )
+                elif _cert_untrusted(exc):
+                    # The chain the Controller sends does not lead to the CA file:
+                    # name both, so a wrong file or a re-signing device is plain.
+                    tls_problem = tls_problem or self._untrusted_problem(host)
+                    print(f"      {host}: {tls_problem.args[0]}", file=sys.stderr)
                 elif _cert_name_mismatch(exc):
                     print(f"      TLS: the certificate from {host} does not list that name; trying the next address.",
                           file=sys.stderr)
@@ -725,9 +827,13 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
             # print(f"DEBUG login: no CA file for {no_ca}")
             raise CaPinError(
                 f"No CA file for {' or '.join(no_ca)}; nothing was contacted and no password was sent. "
-                f"Copy the Controller's AppGate .cer into {os.path.dirname(ca_candidates(no_ca[0])[0])} as {files} "
+                f"Put the root CA of the certificate the Controller presents on its admin port (the Appgate SDP CA with "
+                f"AppGate's default admin certificate) into {os.path.dirname(ca_candidates(no_ca[0])[0])} as {files} "
                 "(one is enough)"
             )
+        if tls_problem is not None:
+            # The Controller answered; its certificate was the problem. Nothing was sent.
+            raise tls_problem
         if failures:
             # Each address once, with its reason; the FQDN was repeated before
             # ("Could not reach Controller X: X: name does not resolve").
@@ -735,6 +841,63 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
         raise RuntimeError(
             f"Could not reach Controller {self.fqdn or self.fallback_ip}: {last_connect_error}"
         )
+
+    def _weak_key_problem(self, host: str) -> ControllerTlsError:
+        """E18: the Controller certificate's key is below what this connection accepts; names the key when it can be read."""
+        try:
+            info = self._peer_tls_unverified(host)
+            key = f"{info['kind']} {info['size']}".strip()
+        except Exception:  # noqa: BLE001 - the reason is enough without the key name
+            key = ""
+        what = f"its certificate key ({key})" if key else "its certificate key"
+        if cnsa_strict():
+            return ControllerTlsError(
+                f"{what} is below the CNSA minimum (RSA-3072 or P-384). No password was sent.", "E18",
+                "Reissue the Controller's admin certificate with RSA-3072+ or P-384, or turn CNSA_STRICT off in menu S "
+                "(relaxes TLS and SSH for every Controller and box).")
+        return ControllerTlsError(
+            f"{what} is below what this computer's TLS settings accept. No password was sent.", "E18",
+            "Reissue the Controller's admin certificate with a larger key, or check this host's crypto policy "
+            "(update-crypto-policies --show on RHEL).")
+
+    def _untrusted_problem(self, host: str) -> ControllerTlsError:
+        """E06: the presented chain does not lead to the CA file; names the certificate's issuer and the file's CA."""
+        subject, issuer = _presented_certificate(host)
+        ca_path = self._ca_bundle if isinstance(self._ca_bundle, str) else ""
+        ca_name = _ca_file_subject(ca_path) if ca_path else ""
+        file_part = (f"the CA file {os.path.basename(ca_path)} is {ca_name or 'another CA'}" if ca_path
+                     else "the CA file does not match")
+        if issuer:
+            reason = (f"port {APPGATE_ADMIN_PORT} presents a certificate for {subject or '?'} issued by {issuer}; "
+                      f"{file_part}, which did not sign it. No password was sent.")
+        else:
+            reason = (f"the certificate on port {APPGATE_ADMIN_PORT} is not signed by the CA file ({file_part}). "
+                      "No password was sent.")
+        return ControllerTlsError(
+            reason, "E06",
+            f"Put the root CA of the certificate port {APPGATE_ADMIN_PORT} presents in certs/ (menu C, Controller CA "
+            f"file); check it with: openssl s_client -connect {host}:{APPGATE_ADMIN_PORT} -showcerts. If the "
+            "Controller itself presents a certificate from your CA file's CA, a device on the network is re-signing "
+            "HTTPS: ask for this host's traffic to the Controller to be exempted from TLS inspection.")
+
+    def _peer_tls_unverified(self, host: str) -> Dict[str, Any]:
+        """The presented certificate's key type and size, read with verification off (naming only, nothing sent)."""
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+        from cryptography import x509
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+        with socket.create_connection((host, APPGATE_ADMIN_PORT), timeout=API_TIMEOUT) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                der = tls.getpeercert(binary_form=True)
+        pub = x509.load_der_x509_certificate(der).public_key()
+        if isinstance(pub, rsa.RSAPublicKey):
+            return {"kind": "RSA", "size": pub.key_size}
+        if isinstance(pub, ec.EllipticCurvePublicKey):
+            return {"kind": "EC", "size": pub.curve.name}
+        return {"kind": type(pub).__name__, "size": ""}
 
     def _say_unreachable(self, host: str, exc: BaseException) -> None:
         """One plain line per address that did not answer; "trying <next>" only when another address is left."""

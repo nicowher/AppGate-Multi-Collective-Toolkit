@@ -731,7 +731,7 @@ class ThirdEasyBatchTests(unittest.TestCase):
             self.assertTrue(row.get("keyType"))
 
     def test_non_object_collective_halts(self) -> None:
-        from core.prompts import _parse_collectives
+        from core.prompts import parse_collectives as _parse_collectives
         from core.utils import HaltError
 
         with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()):

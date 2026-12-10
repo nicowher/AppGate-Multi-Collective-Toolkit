@@ -284,7 +284,8 @@ class CollectivePages:
         if not expected:
             return ""
         # print(f"DEBUG creds editor: no CA file for {fqdn or hosts[0]}")
-        return (f"No CA file yet for {clean_for_terminal(fqdn or hosts[0])}: copy the Controller's .cer to "
+        return (f"No CA file yet for {clean_for_terminal(fqdn or hosts[0])}: put the root CA of the certificate the "
+                f"Controller presents on its admin port (the Appgate SDP CA with AppGate's default admin certificate) at "
                 f"certs/{expected}, or use 4) Controller CA file on its page. Tools stop with E06 until then.")
 
     @staticmethod
@@ -317,6 +318,15 @@ class CollectivePages:
         if not os.path.isfile(source):
             print("      No file at that path.", file=sys.stderr)
             return
+        try:
+            # Shown before it is installed, the way sdpctl shows it at configure:
+            # compare the thumbprint with the CA in the Admin UI or your PKI.
+            from api.sdpctl_trust import certificate_details, read_pem_file
+
+            details = certificate_details(read_pem_file(source))
+            print("      " + details.replace("\n", "\n      ").rstrip())
+        except (ValueError, ImportError) as exc:
+            print(f"      Could not read the certificate details: {exc}", file=sys.stderr)
         try:
             dest = install_ca_file(fqdn, source)
         except (CaPinError, FilePermError, OSError) as exc:

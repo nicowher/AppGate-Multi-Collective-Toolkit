@@ -35,22 +35,39 @@ _cnsa_local = threading.local()
 _cnsa_contexts: Dict[Any, ssl.SSLContext] = {}
 
 
+def trust_system_store() -> bool:
+    """API_TRUST_SYSTEM_STORE, read from config each call (a config.py without it means off)."""
+    import config as _config
+
+    return bool(getattr(_config, "API_TRUST_SYSTEM_STORE", False))
+
+
 def _cnsa_context_for(verify: Any) -> ssl.SSLContext:
-    """One CNSA context per CA file, so each Controller trusts only its own CA.
+    """One context per CA file (and mode), so each Controller trusts only its own CA.
 
     urllib3 loads the verify file into the context it is given. A single shared
     context would collect every Controller's CA, and collective 1's CA would then
     be trusted for collective 2. The pool key includes the context, so each CA
-    also gets its own connection pool.
+    also gets its own connection pool. With API_TRUST_SYSTEM_STORE on, the
+    context is built the way sdpctl builds it (api.sdpctl_trust: the system
+    roots plus the CA file), on the CNSA context when CNSA_STRICT is on.
     """
-    key = verify if isinstance(verify, str) else bool(verify)
+    strict, system = cnsa_strict(), trust_system_store()
+    key = (verify if isinstance(verify, str) else bool(verify), strict, system)
     ctx = _cnsa_contexts.get(key)
     if ctx is None:
-        ctx = _cnsa_context(verify_off=(key is False))
-        if isinstance(verify, str):
-            ctx.load_verify_locations(cafile=verify)
+        verify_off = key[0] is False
+        if system:
+            from api.sdpctl_trust import http_transport_context
+
+            ctx = http_transport_context(verify if isinstance(verify, str) else None, verify_off,
+                                         base=_cnsa_context(verify_off=verify_off) if strict else None)
+        else:
+            ctx = _cnsa_context(verify_off=verify_off)
+            if isinstance(verify, str):
+                ctx.load_verify_locations(cafile=verify)
         _cnsa_contexts[key] = ctx
-        # print(f"DEBUG cnsa: TLS context for {('CA file' if isinstance(verify, str) else verify)!r}")
+        # print(f"DEBUG tls: context strict={strict} system={system} ca_file={isinstance(verify, str)}")
     return ctx
 
 
@@ -93,7 +110,7 @@ def _cnsa_tls_refused(exc: BaseException) -> bool:
     return cnsa_strict() and any(
         word in text for word in ("handshake failure", "no shared cipher", "unsupported protocol",
                                   "wrong version number", "no ciphers available", "sslv3 alert",
-                                  "key too small", "ca md too weak")
+                                  "key too small", "key too weak", "ca md too weak")
     )
 
 
@@ -154,9 +171,13 @@ def _http():
 
 
 def _http_inner():
-    """The plain transport: requests, or this thread's CNSA-only session."""
+    """The plain transport: requests, or this thread's session with the toolkit's own TLS contexts.
+
+    Plain requests trusts only its own CA bundle (certifi), never the
+    operating system's store, so API_TRUST_SYSTEM_STORE also uses the session.
+    """
     # A config.py from before this setting gets the strict default too.
-    if not cnsa_strict():
+    if not cnsa_strict() and not trust_system_store():
         return requests
     session = getattr(_cnsa_local, "session", None)
     if session is None:

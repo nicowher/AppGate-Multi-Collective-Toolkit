@@ -1,8 +1,8 @@
 """Shared credential / Controller prompts used by more than one tool.
 
 Lives in ``core/``. Step 0 for SNMP credentials and walk-inventory: turn
-credentials.json into a numbered Controller list. `_require` never exits on
-bad input (re-prompt). `_parse_collectives` prefers collectives[]; old
+credentials.json into a numbered Controller list. `require_value` never exits on
+bad input (re-prompt). `parse_collectives` prefers collectives[]; old
 single-controller files still work. A duplicate FQDN halts: two rows with the
 same name would log in twice and the later exclude number would not match
 the row the operator sees.
@@ -53,7 +53,7 @@ COLLECTIVE_OPTIONAL_STR = (
 COLLECTIVE_SNMP_KEYS = ("snmp_users", "snmp_system", "snmp_extra_lines")
 
 
-def _require(
+def require_value(
     creds: dict,
     field: str,
     prompt: str,
@@ -260,7 +260,7 @@ def _row_from_item(item: dict) -> Dict[str, Any]:
     return row
 
 
-def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
+def parse_collectives(creds: dict) -> List[Dict[str, Any]]:
     """Turn credentials into a numbered list of Controllers.
 
     Prefer collectives[]. Required: fqdn (prompted). agip optional but preferred
@@ -292,14 +292,14 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
 
     def _add(i: int, row: Dict[str, Any]) -> None:
         """Validate one collective row and ask for a missing FQDN, so a bad row stops here instead of failing at login."""
-        fqdn = _require(
+        fqdn = require_value(
             row,
             "fqdn",
             f"Collective {i} Controller FQDN",
             validator=is_valid_host,
             validator_msg="Enter the Controller admin FQDN (e.g. ctrl-a.example.com).",
         )
-        agip = _require(
+        agip = require_value(
             row,
             "agip",
             f"Collective {i} Controller IP (fallback)",
@@ -314,9 +314,9 @@ def _parse_collectives(creds: dict) -> List[Dict[str, Any]]:
             row["api_password"] = (
                 _optional_str(creds, "api_password") or str(creds.get("admin_password") or "")
             )
-        user = _require(row, "api_username", f"Collective {i} API Username")
+        user = require_value(row, "api_username", f"Collective {i} API Username")
         label = f"{fqdn} - {agip}" if agip else fqdn
-        password = _require(
+        password = require_value(
             row, "api_password", f"Collective {i} ({label}) API Password",
             sensitive=True,
         )
@@ -535,7 +535,7 @@ def _require_new_password(bucket: dict, label: str) -> str:
     changes only boxes that reject it (bringing stragglers in line). The STIG
     rules still apply outside LAB_MODE."""
     while True:
-        value = _require(
+        value = require_value(
             bucket, "ssh_password_new", f"{label} New SSH Password", sensitive=True
         )
         if LAB_MODE:
@@ -621,11 +621,11 @@ def _fill_secret_fields(
     skip = skip or set()
     if need_ssh:
         if "ssh_username" not in skip:
-            bucket["ssh_username"] = _require(
+            bucket["ssh_username"] = require_value(
                 bucket, "ssh_username", f"{label} SSH Username"
             )
         if "ssh_password" not in skip:
-            bucket["ssh_password"] = _require(
+            bucket["ssh_password"] = require_value(
                 bucket, "ssh_password", f"{label} SSH Password", sensitive=True
             )
     if need_new_password and "ssh_password_new" not in skip:
@@ -842,3 +842,9 @@ def _prepare_collectives(
                 col, f"Collective {col.get('index', '?')} only", **flags
             )
     return collectives
+
+
+# The old private names, kept for one release so an outside script that imported
+# them keeps working. The tools use parse_collectives and require_value.
+_parse_collectives = parse_collectives
+_require = require_value

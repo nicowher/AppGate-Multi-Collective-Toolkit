@@ -218,6 +218,11 @@ def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
                 return
             from core.vendor import is_local_load_error, load_failure_hint
 
+            if getattr(exc, "code", "") in ("E06", "E18") and getattr(exc, "hint", None) is not None:
+                # A certificate problem (ControllerTlsError): its own code and next
+                # step, not "LOGIN FAILED" with a password hint.
+                print_error(exc.code, f"[{idx}] {exc}", exc.hint)
+                return
             if is_local_load_error(exc):
                 # A file on this computer could not be read or loaded (for
                 # example fapolicyd refused part of a package): nothing reached
@@ -281,7 +286,9 @@ def _ca_hints(*, permission: bool) -> tuple:
             "may change it (Windows: icacls <path> /remove:g *S-1-5-32-545 for BUILTIN\\Users, and the same "
             "for any other group listed). No password was sent.",
         )
-    return ("Copy the AppGate .cer to the path in the E06 line. No password was sent.",
+    return ("Put the root CA of the certificate the Controller presents on its admin port at the path in the E06 "
+            "line: the Appgate SDP CA with AppGate's default admin certificate, otherwise your PKI's root (check with "
+            "openssl s_client -connect <controller>:8443 -showcerts). No password was sent.",
             "INSECURE_API=True skips the file. LAB_MODE does not.")
 
 
