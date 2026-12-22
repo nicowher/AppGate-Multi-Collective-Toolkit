@@ -12,6 +12,7 @@ from typing import Optional
 from config import DEBUG, SSH_PORT, SSH_PROBE_HEAD_START, SSHBRUTE_WARN_AT, SSHBRUTE_WINDOW_SEC
 from core.batch import stop_pool_early
 from core.inventory import STATUS_FAILED
+from core.utils import clean_for_terminal
 
 from .client import (
     _addr_is_ip,
@@ -180,8 +181,9 @@ def _find_ssh_address(target, probe: Optional[dict] = None) -> bool:
             target.detail = f"{host}: " + "SSH host key prompt needs a terminal"
             return False
         changed = _any_stored_key(host) is not None
+        # Cleaned as a second guard: the address comes from the Controller's NIC list.
         print(
-            f"      {target.label()}: {'changed' if changed else 'unknown'} SSH host key for {host}",
+            f"      {target.label()}: {'changed' if changed else 'unknown'} SSH host key for {clean_for_terminal(host)}",
             file=sys.stderr,
         )
         print(f"      {key.get_name()} {_host_key_fingerprint(key)}", file=sys.stderr)

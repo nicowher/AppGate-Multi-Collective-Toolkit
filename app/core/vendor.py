@@ -241,21 +241,38 @@ def ensure_vendor_site() -> None:
         not os.path.isdir(VENDOR_SITE) or not _dir_has_entries(VENDOR_SITE)
     ):
         os.makedirs(VENDOR_SITE, exist_ok=True)
-        pins = _pinned_wheels()
-        names = [name for name in sorted(os.listdir(VENDOR_WHEELS)) if name.endswith(".whl")]
-        shadowed = _shadowed_abi3_wheels(names)
-        for name in names:
-            if name in shadowed:
-                continue
-            ident = _wheel_name_version(name)
-            allowed = pins.get(ident) or set()
-            path = os.path.join(VENDOR_WHEELS, name)
-            # print(f"DEBUG wheel: name={name!r} pinned={bool(allowed)}")
-            if not allowed or _file_sha256(path) not in allowed:
-                raise ValueError(f"Refusing wheel not in the pin: {name}")
-            _extract_wheel(path, VENDOR_SITE)
+        _unpack_pinned_wheels(VENDOR_SITE)
     if os.path.isdir(VENDOR_SITE):
         add_vendor_site_to_path()
+
+
+def _unpack_pinned_wheels(dest: str) -> int:
+    """Unpack every pinned wheel in vendor/wheels into dest. Returns how many; a wheel not in the pin stops it.
+
+    One rule for the first start and for menu U: each wheel's hash must be in
+    the pin, and of several abi3 builds of one package only the oldest is
+    unpacked (it runs on every later Python; see _shadowed_abi3_wheels). The
+    per-version builds (cffi, charset_normalizer) sit side by side, so the
+    folder serves every supported Python that menu D fetched wheels for.
+    """
+    if not os.path.isdir(VENDOR_WHEELS):
+        return 0
+    pins = _pinned_wheels()
+    names = [name for name in sorted(os.listdir(VENDOR_WHEELS)) if name.endswith(".whl")]
+    shadowed = _shadowed_abi3_wheels(names)
+    count = 0
+    for name in names:
+        if name in shadowed:
+            continue
+        ident = _wheel_name_version(name)
+        allowed = pins.get(ident) or set()
+        path = os.path.join(VENDOR_WHEELS, name)
+        # print(f"DEBUG wheel: name={name!r} pinned={bool(allowed)}")
+        if not allowed or _file_sha256(path) not in allowed:
+            raise ValueError(f"Refusing wheel not in the pin: {name}")
+        _extract_wheel(path, dest)
+        count += 1
+    return count
 
 
 def vendor_has_wheels() -> bool:
@@ -456,6 +473,15 @@ def upgrade_vendor_packages() -> str:
     os.makedirs(VENDOR_STAGING, exist_ok=True)
     try:
         _pip_pinned([], PIP_UPGRADE_TIMEOUT, target=VENDOR_STAGING)
+        # pip installs builds for the running Python only (under 3.15 that is
+        # the cp315-only cryptography). The swap replaces the whole vendor/site,
+        # so add every other version's builds from vendor/wheels the way the
+        # first start does; otherwise the same folder stops loading on 3.14.
+        added = _unpack_pinned_wheels(VENDOR_STAGING)
+        if not added:
+            print(f"      WARNING: vendor/site.new holds builds for Python {sys.version_info.major}."
+                  f"{sys.version_info.minor} only (vendor/wheels is empty). Run menu D to add the other "
+                  "supported versions before using this folder with another Python.", file=sys.stderr)
     except BaseException:
         shutil.rmtree(VENDOR_STAGING, ignore_errors=True)
         raise

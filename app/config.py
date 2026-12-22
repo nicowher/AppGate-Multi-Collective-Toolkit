@@ -431,6 +431,21 @@ PIP_UPGRADE_TIMEOUT = 300
 PKG_INSTALL_TIMEOUT = 300
 
 # ============================================================================
+# Toolkit Updater (menu U in a release zip)
+# ============================================================================
+# Where menu U looks for the latest release. Checked only when the operator
+# asks (never at start-up): production hosts may not reach GitHub at all.
+UPDATE_GITHUB_REPO = "nicowher/AppGate-Multi-Collective-Toolkit"
+# Seconds for each GitHub request (the release list and each download read).
+UPDATE_HTTP_TIMEOUT = 30
+# Limits on what menu U accepts, so a wrong or hostile file cannot fill the
+# disk: the download, the unpacked size, and the number of entries in the zip.
+# A release zip is about 20 MB packed and 80 MB unpacked.
+UPDATE_MAX_DOWNLOAD_MB = 200
+UPDATE_MAX_UNPACKED_MB = 800
+UPDATE_MAX_ZIP_ENTRIES = 30000
+
+# ============================================================================
 # Offline vendor cache (relative to this repo)
 # ============================================================================
 # Menu option D / python app/main.py d — then copy app/vendor/ to air-gap hosts.

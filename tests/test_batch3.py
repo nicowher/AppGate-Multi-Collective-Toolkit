@@ -1114,8 +1114,10 @@ class SixthBatchTests(unittest.TestCase):
             def _pip(extra, timeout, target=""):
                 open(os.path.join(target, "new.txt"), "w").close()
 
+            # No wheels to add: this test is about the staging and swap, not the unpack.
             with mock.patch.object(vendor, "VENDOR_SITE", site), \
                     mock.patch.object(vendor, "VENDOR_STAGING", site + ".new"), \
+                    mock.patch.object(vendor, "VENDOR_WHEELS", os.path.join(folder, "no-wheels")), \
                     mock.patch.object(vendor, "_pip_pinned", _pip), mock.patch("sys.stderr", io.StringIO()):
                 staged = vendor.upgrade_vendor_packages()
                 self.assertTrue(os.path.isfile(os.path.join(site, "old.txt")))

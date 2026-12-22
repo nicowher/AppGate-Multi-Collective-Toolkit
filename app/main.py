@@ -16,13 +16,23 @@ import time
 from typing import List, Optional
 
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# A toolkit update or rollback staged by menu U is swapped in first, before
+# core.vendor puts vendor/site on sys.path: once a bundled package is loaded,
+# Windows keeps its files open and app/vendor/site cannot be moved.
+from core.update_swap import read_version as _read_release_version  # noqa: E402
+from core.update_swap import run_pending as _run_pending_update  # noqa: E402
+
+_update_exit = _run_pending_update()
+if _update_exit is not None:
+    sys.exit(_update_exit)
 # core.vendor puts vendor/site on sys.path when it loads (first in a release
 # zip, last in a git clone; see add_vendor_site_to_path). It uses only the
 # standard library and config, so it is safe before the version check.
 from core.vendor import is_release  # noqa: E402
 from core.pycheck import check_python  # noqa: E402
 
-# Pack script drops vendor/RELEASE into the GitHub zip only (gitignored). Hides D/U.
+# Pack script drops vendor/RELEASE into the GitHub zip only (gitignored). Hides D;
+# U becomes the toolkit updater there (git pull is the update in a clone).
 IS_RELEASE = is_release()
 # Before the toolkit's own imports: an unsupported Python stops here with E15
 # and the reason, not with a traceback from a bundled package.
@@ -181,25 +191,25 @@ def _wait_for_background() -> None:
 
 
 def _menu_select_hint() -> str:
-    """A release zip has no D/U menu, so the hint must not offer it."""
-    return "1, 2, 3, 4, 5, 6, C, S, or Q" if IS_RELEASE else "1, 2, 3, 4, 5, 6, C, S, D, U, or Q"
+    """A release zip has no D menu (its packages are bundled), so the hint must not offer it."""
+    return "1, 2, 3, 4, 5, 6, C, S, U, or Q" if IS_RELEASE else "1, 2, 3, 4, 5, 6, C, S, D, U, or Q"
 
 
 def _normalize_menu_choice(raw: str) -> str:
     """Map user/argv token to 1|2|3|4|5|6|c|s|d|u|q (empty if unknown). c = credentials, s = settings."""
     choice = MENU_CHOICE_ALIASES.get((raw or "").strip().lower(), "")
-    if IS_RELEASE and choice in ("d", "u"):
+    if IS_RELEASE and choice == "d":
         return ""
     return choice
 
 
 def _version() -> str:
-    """The release version from vendor/RELEASE, or "(source)" in a git clone."""
-    try:
-        with open(os.path.join(_APP_DIR, "vendor", "RELEASE"), encoding="utf-8") as fh:
-            return fh.read().strip()[:20] or "(source)"
-    except OSError:
-        return "(source)"
+    """The release version from vendor/RELEASE, or "(source)" in a git clone.
+
+    The same reader as the updater (core.update_swap.read_version), so the
+    menu title and menu U never disagree about the version.
+    """
+    return _read_release_version(os.path.dirname(_APP_DIR))[:20] or "(source)"
 
 
 def _status_line() -> str:
@@ -266,7 +276,9 @@ def _prompt_menu_choice() -> str:
     print(f"  {step('6)')} Allowed sources       {dim('(who can reach this box)')}")
     print(f"  {step('C)')} Credentials           {dim('(set up credentials.json)')}")
     print(f"  {step('S)')} Settings              {dim('(DEBUG, LAB_MODE, timeouts)')}")
-    if not IS_RELEASE:
+    if IS_RELEASE:
+        print(f"  {step('U)')} Update toolkit        {dim('(new version or roll back)')}")
+    else:
         print(f"  {step('D)')} Download deps         {dim('(prefetch vendor wheels)')}")
         print(f"  {step('U)')} Update deps           {dim('(reinstall pinned set)')}")
     print(f"  {step('Q)')} Quit")
@@ -329,7 +341,9 @@ def _dispatch_tool(choice: str) -> int:
         return 0
     if choice == "u":
         if IS_RELEASE:
-            return 1
+            # 0 when an update or rollback is staged: the menu loop restarts to apply it.
+            from tools.updater import main as updater_main
+            return 0 if updater_main() else -1
         from tools.download_deps import upgrade_main
         upgrade_main()
         return 0
@@ -380,6 +394,20 @@ def _after_settings_save(noninteractive: bool) -> None:
         print("      Relaunch the toolkit so the new settings take effect.")
         sys.exit(0)
     print("      Settings saved. Restarting the toolkit so they take effect...")
+    sys.exit(RESTART_EXIT_CODE)
+
+
+def _after_update_staged(noninteractive: bool) -> None:
+    """Menu U staged an update or rollback: restart, so the swap runs before any bundled package loads.
+
+    Same path as a settings save: through a launcher the toolkit exits with
+    RESTART_EXIT_CODE and starts again in the same window; without one it
+    exits and the swap happens at the next start.
+    """
+    if noninteractive or not os.environ.get(_LAUNCHER_ENV):
+        print("      Start the toolkit again to switch versions.")
+        sys.exit(0)
+    print("      Restarting the toolkit to switch versions...")
     sys.exit(RESTART_EXIT_CODE)
 
 
@@ -707,9 +735,12 @@ def _cli(argv: Optional[List[str]] = None) -> None:
                 code = _run_selected_tool(choice, rest)
         if choice == "s" and code == 0:
             _after_settings_save(noninteractive)
+        if choice == "u" and IS_RELEASE and code == 0:
+            _after_update_staged(noninteractive)
         if choice == "c" and code == 0:
             _forget_session_state()
-        if choice in ("c", "s"):
+        # Menu U in a release is a small menu of its own (B goes back), like C and S.
+        if choice in ("c", "s") or (choice == "u" and IS_RELEASE):
             if noninteractive:
                 sys.exit(0 if code < 0 else code)
             print()

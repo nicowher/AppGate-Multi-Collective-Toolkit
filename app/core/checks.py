@@ -165,13 +165,18 @@ def normalize_allow_source(entry: Any) -> Dict[str, Any]:
     ):
         raise ValueError("allowSources netmask must be a whole number (for example 24)")
     mask = int(str(raw_mask).strip())
-    address = format_scoped_ip(str(entry.get("address") or ""))
-    host, sep, zone = address.partition("%")
-    # A zone is printed in the menu 6 preview and sent in the PUT, so it must be
-    # a plain interface name (format_scoped_ip keeps the text as given).
-    # print(f"DEBUG allow: zone_ok={is_valid_zone(zone) if sep else None}")
-    if sep and not is_valid_zone(zone):
+    raw_address = str(entry.get("address") or "").strip()
+    # The zone is checked as typed, before format_scoped_ip trims it: a zone of
+    # only spaces or a newline was trimmed away and the row kept with no zone,
+    # while the host check refused the same text. A zone is printed in the
+    # menu 6 preview and sent in the PUT, so it must be a plain interface name.
+    unbracketed = raw_address[1:-1] if raw_address.startswith("[") and raw_address.endswith("]") else raw_address
+    _host_raw, sep, zone_raw = unbracketed.partition("%")
+    # print(f"DEBUG allow: zone_ok={is_valid_zone(zone_raw) if sep else None}")
+    if sep and not is_valid_zone(zone_raw):
         raise ValueError("allowSources address has an interface zone that is not a plain interface name")
+    address = format_scoped_ip(raw_address)
+    host, sep, zone = address.partition("%")
     try:
         parsed = ipaddress.ip_address(host)
     except ValueError:
@@ -201,7 +206,9 @@ def format_scoped_ip(raw: str) -> str:
 
     Formatting only: the zone text is kept as given. Operator input is checked
     first by is_valid_host or normalize_allow_source, which refuse a zone that
-    is not a plain interface name (is_valid_zone).
+    is not a plain interface name (is_valid_zone). Addresses from the
+    Controller go through controller_scoped_ip, which drops a zone that rule
+    refuses.
     """
     text = (raw or "").strip()
     if text.startswith("[") and text.endswith("]"):
@@ -216,6 +223,23 @@ def format_scoped_ip(raw: str) -> str:
     if ip.is_link_local and sep and zone:
         return f"{ip}%{zone}"
     return str(ip)
+
+
+def controller_scoped_ip(raw: str) -> str:
+    """format_scoped_ip for an address the Controller sent: a zone that is not a plain interface name is dropped.
+
+    The Controller's NIC list is not operator input, so it is not refused, but
+    its zone used to be kept as given and printed raw on the SSH host-key
+    line, where an escape sequence could rewrite the console. The bare
+    address is kept; a link-local address without its zone simply fails to
+    connect, like any other dead NIC address.
+    """
+    text = format_scoped_ip(raw)
+    host, sep, zone = text.partition("%")
+    if sep and not is_valid_zone(zone):
+        # print("DEBUG host: dropped a Controller zone that is not an interface name")
+        return host
+    return text
 
 
 def is_ip(value: str) -> bool:

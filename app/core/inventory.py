@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.utils import clean_for_terminal, prompt_yes
-from core.checks import format_scoped_ip, is_ip
+from core.checks import controller_scoped_ip, is_ip
 from config import (
     APPLIANCE_FUNCTION_NAMES,
     HEALTH_STATUS_KEYS,
@@ -326,7 +326,7 @@ def _normalize_health_label(raw: str) -> str:
 
 def _canon_ip(raw: str) -> str:
     """Compare peer and NIC addresses as the same IP. A link-local zone stays, or two scopes look like one address."""
-    return format_scoped_ip(raw)
+    return controller_scoped_ip(raw)
 
 
 def _ip_rank(ip: str) -> int:
@@ -391,7 +391,7 @@ def appliance_ssh_host(appliance: Dict[str, Any]) -> str:
             return host
         for ip in _block_ips(admin):
             if ip:
-                return format_scoped_ip(ip)
+                return controller_scoped_ip(ip)
     fqdn, ips = appliance_hosts(appliance)
     return fqdn or (ips[0] if ips else "")
 
@@ -402,7 +402,7 @@ def appliance_admin_ip(appliance: Dict[str, Any]) -> str:
     if not isinstance(admin, dict):
         return ""
     for ip in _block_ips(admin):
-        text = format_scoped_ip(ip)
+        text = controller_scoped_ip(ip)
         if text and is_ip(text):
             return text
     return ""
@@ -426,8 +426,12 @@ def appliance_hosts(appliance: Dict[str, Any]) -> Tuple[str, List[str]]:
     ips: List[str] = []
 
     def add_ip(raw: str) -> None:
-        """Keep one canonical copy of each IP, so the address search does not probe the same NIC twice."""
-        ip = format_scoped_ip(raw)
+        """Keep one canonical copy of each IP, so the address search does not probe the same NIC twice.
+
+        controller_scoped_ip drops a zone that is not a plain interface name,
+        so nothing from the Controller's NIC list reaches the host-key line raw.
+        """
+        ip = controller_scoped_ip(raw)
         if ip and is_ip(ip) and ip not in ips:
             ips.append(ip)
 

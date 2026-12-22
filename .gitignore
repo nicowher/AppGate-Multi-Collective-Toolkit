@@ -21,3 +21,9 @@ kilo.json
 
 # Hand-written user guide draft (kept local until it is finished)
 AppGate Multi-Collective Toolkit User Guide.docx
+# Menu U's working folder in an install (staged update, previous version for rollback).
+.update/
+# Release zips carry the untouched config.py here for menu U's settings merge.
+app/.release-config.py
+# The release signing private key (encrypted). Never committed or packaged.
+signing-key/
