@@ -595,7 +595,8 @@ def prompt_exclusions(
         s_raw = ""
         if skipped_count:
             parts = [p.strip() for p in raw.split(",") if p.strip()]
-            s_parts = [p for p in parts if re.fullmatch(r"\+?s\d+", p, re.IGNORECASE)]
+            # S1, +S1 and S ranges (+S1-S32); the include prompt expands the range.
+            s_parts = [p for p in parts if re.fullmatch(r"\+?s\d+(?:\s*-\s*s?\d+)?", p, re.IGNORECASE)]
             if s_parts:
                 s_raw = ",".join(p.lstrip("+") for p in s_parts)
                 raw = ",".join(p for p in parts if p not in s_parts)

@@ -148,6 +148,16 @@ def _is_connect_failure(exc: BaseException) -> bool:
         isinstance(exc, requests.exceptions.SSLError)
 
 
+# Next step for a 403 at login: the password was right, so pointing at it (the
+# 401 advice) sent operators to the wrong fix. Admin Roles come from Policies,
+# and a Policy whose criteria name a different user gives this one nothing.
+LOGIN_FORBIDDEN_HINT = (
+    "The password was accepted. In the Admin UI, check the Policy that should give this account its Admin Role: "
+    "its criteria must match this user name (for example user.username is <name>) on this identity provider, "
+    "and the Admin Role must have the rights the tools need."
+)
+
+
 class ControllerTlsError(RuntimeError):
     """The Controller answered but its certificate could not be used; nothing was sent.
 
@@ -1035,9 +1045,11 @@ class AppGateClient(InventoryMixin, SnmpMixin, NtpMixin, AllowSourcesMixin):
                 reason = msg
             raise RuntimeError(f"API login refused (HTTP 401): {reason}")
         if code == 403:
+            # The Controller's text usually ends in its own period; strip it so
+            # the line does not read "rights.." once ours is added.
             raise RuntimeError(
-                f"API login refused (HTTP 403) for {_username}: {msg}. The account signed in but is denied "
-                "admin access; check its Admin Role"
+                f"API login refused (HTTP 403) for {_username}: {msg.rstrip(' .')}. The account signed in but is "
+                "denied admin access; check its Admin Role"
             )
         raise RuntimeError(f"Login failed (HTTP {code}): {msg}")
 

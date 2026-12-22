@@ -115,12 +115,12 @@ class SkippedBoxTests(unittest.TestCase):
         self.assertIn("Skipped for health", out.getvalue())
 
     def test_skipped_default_is_none(self) -> None:
-        """Enter, a bad token or a No include nothing."""
+        """Enter, a bad token then Enter, or a No include nothing."""
         from core import run
 
         box = Target(appliance_id="c1", hostname="ctrl", collective=1, health="warning",
                      skip_reason="not healthy (warning)")
-        for answers in (["",], ["S9"], ["S1", "n"]):
+        for answers in (["",], ["S9", ""], ["S1", "n"]):
             with mock.patch("builtins.input", side_effect=answers), mock.patch("sys.stdout", io.StringIO()),                     mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(run._offer_skipped([box]), [])
 

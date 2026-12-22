@@ -188,6 +188,7 @@ class InventoryMixin:
         fallback_ip: str = "",
         collective_fqdn: str = "",
         skipped_out: Optional[List[Target]] = None,
+        skip_status: Optional[tuple] = None,
     ) -> List[Target]:
         """Activated appliances this token can view, tagged with *collective* index.
 
@@ -195,6 +196,8 @@ class InventoryMixin:
         skipped_out with its skip_reason, when the caller passes that list; it
         was simply dropped before, so a Controller at "warning" vanished from
         every table and menu 4 could not tell its collective was incomplete.
+        skip_status: the health values to set aside; None means
+        APPLIANCE_SKIP_STATUS (read-only tools pass APPLIANCE_SKIP_STATUS_READONLY).
         """
         raw = self.get_appliances()
         status_by_id = self.get_appliance_status()
@@ -209,7 +212,7 @@ class InventoryMixin:
                 continue
             try:
                 target = self._appliance_target(
-                    appliance, status_by_id, collective, collective_fqdn, fallback_ip
+                    appliance, status_by_id, collective, collective_fqdn, fallback_ip, skip_status
                 )
             except (AttributeError, TypeError, ValueError, KeyError) as exc:
                 # One odd appliance must not drop every box of this Controller.
@@ -246,6 +249,7 @@ class InventoryMixin:
         collective: int,
         collective_fqdn: str,
         fallback_ip: str,
+        skip_status: Optional[tuple] = None,
     ) -> Optional[Target]:
         """One appliance row to a Target, or None when it is skipped (not activated, unhealthy, no address).
 
@@ -278,7 +282,8 @@ class InventoryMixin:
             )
         # An unhealthy box is built in full and marked, not dropped: the caller
         # shows it as skipped and may include it after a confirm.
-        skip_reason = "" if is_selectable(health, APPLIANCE_SKIP_STATUS) else f"not healthy ({health})"
+        skip_list = APPLIANCE_SKIP_STATUS if skip_status is None else skip_status
+        skip_reason = "" if is_selectable(health, skip_list) else f"not healthy ({health})"
         ssh_fqdn, ssh_ips = appliance_hosts(appliance)
         # Admin hostname first, then admin IP. The other NIC IPs stay in ssh_ips as fallbacks.
         ssh_host = appliance_ssh_host(appliance)

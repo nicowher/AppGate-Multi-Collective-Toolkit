@@ -75,6 +75,10 @@ class LoginCheck:
             text = str(exc)
             if "No CA file" in text or "not a CA" in text or "Could not verify permissions" in text:
                 print_error("E06", f"API test: {exc}", "Use 4) Controller CA file on this collective to install it.")
+            elif "HTTP 403" in text:
+                from api.appgate import LOGIN_FORBIDDEN_HINT
+
+                print_error("E02", f"API test: {exc}", LOGIN_FORBIDDEN_HINT)
             else:
                 print_error("E02", f"API test: {exc}", f"Check the API username and password, and port {APPGATE_ADMIN_PORT} /admin.")
             return False

@@ -25,6 +25,7 @@ from core.ui import boxes, run_summary, step_banner
 from core.inventory import STATUS_FAILED, STATUS_OK
 from core.run import fail_box, login_collectives, print_result, select_appliances
 from config import (
+    APPLIANCE_SKIP_STATUS_READONLY,
     DEBUG,
     WALK_CONCURRENCY,
     WRITE_RUN_REPORT,
@@ -204,7 +205,8 @@ def _walk_inventory(creds: dict) -> int:
     prepare_collectives(creds, collectives, need_ssh=False, need_snmp=True)
 
     clients = login_collectives(collectives, step="[1/3]")
-    selected = select_appliances(clients, step="[2/3]")
+    # A walk is read-only: only boxes that cannot answer are set aside, not those at warning.
+    selected = select_appliances(clients, step="[2/3]", skip_status=APPLIANCE_SKIP_STATUS_READONLY)
 
     # print("DEBUG walk-inventory:", [t.label() for t in selected])
     if DEBUG:

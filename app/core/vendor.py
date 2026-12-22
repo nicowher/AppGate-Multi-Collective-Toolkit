@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import warnings
 import zipfile
 from typing import Dict
 
@@ -61,6 +62,28 @@ def _wheel_name_version(filename: str) -> tuple:
 def is_release() -> bool:
     """True in a GitHub release zip: the pack step drops vendor/RELEASE there (gitignored in the source tree)."""
     return os.path.isfile(os.path.join(VENDOR_DIR, "RELEASE"))
+
+
+def quiet_requests_charset_warning() -> None:
+    """Hide requests' "Unable to find acceptable character detection dependency" warning.
+
+    requests warns when neither chardet nor charset_normalizer imports. On a
+    fapolicyd or noexec host that is a side effect of the same refused files
+    that E15 reports, but the warning (printed with its own source line, once
+    per import attempt) came first and looked like a separate missing package.
+    The toolkit reads JSON, so requests works without either package; a real
+    load failure is still reported as E15 naming the file. Runs when this
+    module is imported, which is before any tool imports requests.
+    """
+    warnings.filterwarnings(
+        "ignore",
+        message=r"Unable to find acceptable character detection dependency",
+        module=r"requests(\..*)?$",
+    )
+    # print("DEBUG vendor: requests charset warning filtered")
+
+
+quiet_requests_charset_warning()
 
 
 def add_vendor_site_to_path() -> None:

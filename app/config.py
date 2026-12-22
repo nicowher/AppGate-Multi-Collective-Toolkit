@@ -255,6 +255,16 @@ APPLIANCE_SKIP_STATUS = (
     "inactive",
     "warning",
 )
+# Read-only tools (menu 2 walk) set aside only boxes that cannot answer. A walk
+# changes nothing, and a box at "warning" usually still answers SNMP, so a fleet
+# that is all at warning still walks without an include step. Tools that change
+# a box keep APPLIANCE_SKIP_STATUS: a box at warning may be mid-sync.
+APPLIANCE_SKIP_STATUS_READONLY = (
+    "offline",
+    "not active",
+    "not_active",
+    "inactive",
+)
 # Minutes after an appliance change in which a "warning" or "busy" health is noted as
 # probably the short sync every change causes (the box is still set aside; the note
 # only helps decide whether to include it).

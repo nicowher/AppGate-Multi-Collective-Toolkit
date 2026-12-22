@@ -242,7 +242,11 @@ def login_collectives(collectives: list, *, step: str = "[1/N]") -> ClientMap:
                     f"From this computer: DNS for the FQDN, routing, and any firewall to port {APPGATE_ADMIN_PORT}. "
                     "No password was sent to an address that did not answer.",
                 )
-            elif "HTTP 401" in text or "HTTP 403" in text:
+            elif "HTTP 403" in text:
+                from api.appgate import LOGIN_FORBIDDEN_HINT
+
+                hints = (LOGIN_FORBIDDEN_HINT,)
+            elif "HTTP 401" in text:
                 hints = ("Fix api_username / api_password for this collective in menu C, then run again.",)
             else:
                 hints = (
@@ -293,7 +297,11 @@ def _ca_hints(*, permission: bool) -> tuple:
 
 
 def select_appliances(
-    clients: ClientMap, *, step: str = "[2/N]", inventory_out: Optional[List[Target]] = None
+    clients: ClientMap,
+    *,
+    step: str = "[2/N]",
+    inventory_out: Optional[List[Target]] = None,
+    skip_status: Optional[tuple] = None,
 ) -> List[Target]:
     """GET /appliances + status, exclude prompt. Halt if none left.
 
@@ -302,10 +310,15 @@ def select_appliances(
     operator excluded) and the ones skipped for their health, so a caller can
     tell a whole collective from part of one. Skipped boxes are listed after
     the table and can be included after a confirm.
+    skip_status: health values to set aside (None = APPLIANCE_SKIP_STATUS);
+    only read-only tools pass a shorter list.
     """
     step_banner(step, "Read appliances from every Controller")
     inventory: List[Target] = []
     skipped: List[Target] = []
+    # Passed only when set, so a caller that never asks keeps the default list.
+    extra = {} if skip_status is None else {"skip_status": skip_status}
+    # print(f"DEBUG inventory: skip_status={skip_status!r}")
     for idx, client in sorted(clients.items()):
         try:
             inventory.extend(
@@ -314,6 +327,7 @@ def select_appliances(
                     fallback_ip=client.fallback_ip,
                     collective_fqdn=client.fqdn,
                     skipped_out=skipped,
+                    **extra,
                 )
             )
         except Exception as exc:
@@ -344,6 +358,15 @@ def select_appliances(
     else:
         selected = _offer_skipped(skipped)
     if not selected:
+        if skipped:
+            # Every box left was one set aside for health and none was included,
+            # so "Enter keeps all" would be wrong here: Enter includes none.
+            halt(
+                "E04",
+                "Nothing left after exclusions",
+                f"Include skipped boxes with +S1-S{len(skipped)} (or some of them), "
+                "or check their health in the Admin UI.",
+            )
         halt("E04", "Nothing left after exclusions", "Press Enter to keep all.")
     print(f"      Selected {len(selected)} appliance(s)")
     return selected
@@ -386,35 +409,108 @@ def _recent_change_note(target: Target) -> str:
     return f"  (changed {max(1, round(minutes))} min ago; often a short sync)"
 
 
+# More boxes than this in an include confirm are summed up by health instead of named one by one.
+SKIPPED_CONFIRM_NAME_MAX = 10
+# S1, s1-s32, s1-32: one skipped box or a range of them (an S on the right side is optional).
+_S_TOKEN = re.compile(r"s(\d+)(?:\s*-\s*s?(\d+))?", re.IGNORECASE)
+
+
+def _skipped_row_keys(skipped: List[Target]) -> List[set]:
+    """Every name an operator might type for skipped box n: n, Sn, its label, FQDN, IP or id.
+
+    The include prompt then takes the same names as the appliance table, so
+    select_rows can parse it with the same + / - and range rules.
+    """
+    keys = []
+    for n, t in enumerate(skipped, 1):
+        row = {str(n), f"s{n}", t.label().lower(), (t.ssh_fqdn or "").lower(), (t.ssh_ip or "").lower(),
+               (t.appliance_id or "").lower()}
+        row.discard("")
+        keys.append(row)
+    return keys
+
+
+def _skipped_answer(raw: str) -> str:
+    """Rewrite an include answer for select_rows: S ranges become row ranges, and no leading sign means +.
+
+    S1-S32 is turned into 1-32 so expand_exclude_tokens can expand it. Without a
+    sign the old answer (S1,S3) still means "include these", so a + is added
+    in front instead of refusing it as the appliance prompt does.
+    """
+    parts = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        sign = ""
+        if part[0] in "+-":
+            sign, part = part[0], part[1:].strip()
+        m = _S_TOKEN.fullmatch(part)
+        if m:
+            part = m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")
+        parts.append(sign + part)
+    if parts and parts[0][:1] not in ("+", "-"):
+        parts[0] = "+" + parts[0]
+    return ",".join(parts)
+
+
 def _offer_skipped(skipped: List[Target], *, listed: bool = False, preset: str = "") -> List[Target]:
     """Let the operator include boxes set aside for their health, after a confirm. listed: already printed under the table.
 
     They used to vanish behind one "skip ..." line, so a Controller at
     "warning" could never be configured and nobody noticed why. Default is
     none: a box in that state may not respond, so including it is a choice.
+    The answer works like the other add / remove prompts (select_rows):
+    +S1-S32 includes those, -S5 includes every skipped box but S5, and a
+    wrong answer is asked again. Before, only single S tokens worked and one
+    typo dropped the whole answer, so 32 boxes at "warning" meant 32 tokens.
     """
     if not skipped:
         return []
     if not listed:
         _print_skipped(skipped)
+    from core.checks import select_rows
+
+    keys = _skipped_row_keys(skipped)
     # preset: S tokens already typed at the appliance prompt (only skipped boxes); the confirm below still applies.
-    raw = preset or input("      Include skipped boxes? (e.g. S1 or S1,S3; Enter for none): ").strip()
-    if not raw:
+    raw = preset.strip()
+    while True:
+        if not raw:
+            raw = input(
+                f"      Include skipped boxes? (+S1-S{len(skipped)} all, +S1,S3 some, -S2 all but S2; "
+                "Enter for none; Q cancels): "
+            ).strip()
+        if not raw:
+            return []
+        if raw.lower() in ("q", "quit"):
+            print("      Cancelled.")
+            raise SystemExit(0)
+        answer = _skipped_answer(raw)
+        # print(f"DEBUG select: skipped answer {raw!r} -> {answer!r}")
+        try:
+            kept, unmatched, _only = select_rows(answer, keys)
+        except ValueError as exc:
+            print(f"      {exc}", file=sys.stderr)
+            raw = ""
+            continue
+        if unmatched:
+            print(f"      Not a skipped box: {', '.join(unmatched)}. Nothing was included; enter the list again.",
+                  file=sys.stderr)
+            raw = ""
+            continue
+        break
+    picked = [skipped[i] for i in kept]
+    if not picked:
+        print("      None included.")
         return []
-    picked: List[Target] = []
-    bad = []
-    for part in raw.replace(" ", "").split(","):
-        token = part.lower().lstrip("s")
-        if token.isdigit() and 1 <= int(token) <= len(skipped):
-            target = skipped[int(token) - 1]
-            if target not in picked:
-                picked.append(target)
-        elif part:
-            bad.append(part)
-    if bad:
-        print(f"      Not a skipped box: {', '.join(bad)}. None included.", file=sys.stderr)
-        return []
-    names = ", ".join(f"{t.label()} ({t.health})" for t in picked)
+    if len(picked) <= SKIPPED_CONFIRM_NAME_MAX:
+        names = ", ".join(f"{t.label()} ({t.health})" for t in picked)
+    else:
+        # A list of 32 names pushes the question off the screen; the S list above already names them.
+        counts: Dict[str, int] = {}
+        for t in picked:
+            counts[str(t.health or "unknown")] = counts.get(str(t.health or "unknown"), 0) + 1
+        names = f"{len(picked)} skipped boxes (" + ", ".join(f"{n} {h}" for h, n in sorted(counts.items())) + ")"
     if not prompt_yes(f"      Include {names}? It may not respond or may fail part way. [y/N]: "):
         print("      None included.")
         return []
