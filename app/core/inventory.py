@@ -499,6 +499,33 @@ def _display(text: str) -> str:
     return clean_for_terminal(text)
 
 
+def appliance_name_keys(targets: List[Target]) -> List[set]:
+    """Every name an operator may type for each box, without its row number: label, FQDN, IP, id, N.hostname, hostname.
+
+    One list for the appliance prompt and the include prompt for skipped
+    boxes, so a box answers to the same names at both. A hostname that two
+    boxes in *targets* share is left out and must be typed as N.hostname.
+    """
+    host_counts = Counter(t.hostname.lower() for t in targets)
+    out: List[set] = []
+    for t in targets:
+        keys = {
+            t.label().lower(),
+            (t.ssh_fqdn or "").lower(),
+            (t.ssh_ip or "").lower(),
+            (t.appliance_id or "").lower(),
+        }
+        # The full appliance name as N.name, because the label may show a shorter one.
+        if t.hostname:
+            keys.add(f"{t.collective}.{t.hostname}".lower())
+        # A hostname two collectives share is not a key; it must be typed as N.hostname.
+        if t.hostname and host_counts[t.hostname.lower()] == 1:
+            keys.add(t.hostname.lower())
+        keys.discard("")
+        out.append(keys)
+    return out
+
+
 def prompt_exclusions(
     targets: List[Target],
     after_table: Optional[Callable[[], None]] = None,
@@ -512,7 +539,7 @@ def prompt_exclusions(
     as N.hostname.
 
     skipped_count: boxes set aside for their health (listed as S1, S2, ...).
-    With any, S tokens (S1, +S1) name skipped boxes, alone (S1,S3 runs just
+    With any, S tokens and S ranges (S1, +S1, +S1-S32) name skipped boxes, alone (S1,S3 runs just
     those) or beside rows (+1,+S1), and a selection that leaves no healthy box asks whether to run only
     skipped boxes. Before, a box skipped for health could be run only together
     with a healthy one, so repairing the one box a change had just broken also
@@ -558,26 +585,8 @@ def prompt_exclusions(
         # table, before the exclude prompt, so the operator sees them first.
         after_table()
     host_counts = Counter(t.hostname.lower() for t in targets)
-
-    def _row_keys(i: int, t: Target) -> set:
-        """Every name an operator might type for this row (number, label, FQDN, IP, id), so exclude accepts any of them."""
-        keys = {
-            str(i),
-            t.label().lower(),
-            t.ssh_fqdn.lower(),
-            t.ssh_ip.lower(),
-            t.appliance_id.lower(),
-        }
-        # The full appliance name as N.name, because the label may show a shorter one.
-        if t.hostname:
-            keys.add(f"{t.collective}.{t.hostname}".lower())
-        # A hostname two collectives share is not a key; it must be typed as N.hostname.
-        if host_counts[t.hostname.lower()] == 1:
-            keys.add(t.hostname.lower())
-        keys.discard("")
-        return keys
-
-    row_keys = [_row_keys(i, t) for i, t in enumerate(targets, 1)]
+    row_keys = [{str(i)} | names for i, names in enumerate(appliance_name_keys(targets), 1)]
+    all_names = set().union(*appliance_name_keys(targets)) if targets else set()
     print(f"\n      {SELECT_HELP} Rows, ranges, or N.hostname.")
     while True:
         raw = input("      Appliances (Enter for all; Q cancels): ").strip()
@@ -596,7 +605,13 @@ def prompt_exclusions(
         if skipped_count:
             parts = [p.strip() for p in raw.split(",") if p.strip()]
             # S1, +S1 and S ranges (+S1-S32); the include prompt expands the range.
-            s_parts = [p for p in parts if re.fullmatch(r"\+?s\d+(?:\s*-\s*s?\d+)?", p, re.IGNORECASE)]
+            # A token that is an appliance's own name (a box called s100) stays an
+            # appliance pick; before, it was always taken as a skipped box.
+            s_parts = [
+                p for p in parts
+                if re.fullmatch(r"\+?s\d+(?:\s*-\s*s?\d+)?", p, re.IGNORECASE)
+                and p.lstrip("+").strip().lower() not in all_names
+            ]
             if s_parts:
                 s_raw = ",".join(p.lstrip("+") for p in s_parts)
                 raw = ",".join(p for p in parts if p not in s_parts)

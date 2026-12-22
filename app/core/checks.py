@@ -30,6 +30,23 @@ def has_control_chars(text: str) -> bool:
     return any(is_control_char(ch) for ch in text or "")
 
 
+# Link-local zone: an interface name or number (eth0, ens192, 12). Linux caps an
+# interface name at 15 characters. Python's address parser takes any zone text,
+# so without this a zone could carry a newline, an escape sequence or a bidi mark.
+_ZONE_RE = re.compile(r"[A-Za-z0-9._-]{1,15}")
+
+
+def is_valid_zone(zone: str) -> bool:
+    """True for a zone that is a plain interface name or number, at most 15 characters.
+
+    The one zone rule for the host check, the allowed-sources row check and
+    anything else that keeps a %zone. The parser alone accepted a zone with
+    control or format characters, so a pasted or hand-edited value could pass
+    the host check and then rewrite the console where it was printed.
+    """
+    return bool(_ZONE_RE.fullmatch(zone or ""))
+
+
 # FQDN: labels of letters/digits/hyphen, at least one dot, TLD 2+ letters.
 _FQDN_RE = re.compile(
     r"(?i)^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
@@ -149,7 +166,12 @@ def normalize_allow_source(entry: Any) -> Dict[str, Any]:
         raise ValueError("allowSources netmask must be a whole number (for example 24)")
     mask = int(str(raw_mask).strip())
     address = format_scoped_ip(str(entry.get("address") or ""))
-    host = address.split("%", 1)[0]
+    host, sep, zone = address.partition("%")
+    # A zone is printed in the menu 6 preview and sent in the PUT, so it must be
+    # a plain interface name (format_scoped_ip keeps the text as given).
+    # print(f"DEBUG allow: zone_ok={is_valid_zone(zone) if sep else None}")
+    if sep and not is_valid_zone(zone):
+        raise ValueError("allowSources address has an interface zone that is not a plain interface name")
     try:
         parsed = ipaddress.ip_address(host)
     except ValueError:
@@ -175,12 +197,18 @@ def normalize_allow_source(entry: Any) -> Dict[str, Any]:
 
 
 def format_scoped_ip(raw: str) -> str:
-    """Keep a zone only on a link-local address. A global address must not carry one."""
+    """Keep a zone only on a link-local address. A global address must not carry one.
+
+    Formatting only: the zone text is kept as given. Operator input is checked
+    first by is_valid_host or normalize_allow_source, which refuse a zone that
+    is not a plain interface name (is_valid_zone).
+    """
     text = (raw or "").strip()
     if text.startswith("[") and text.endswith("]"):
         text = text[1:-1]
     host, sep, zone = text.partition("%")
     host, zone = host.strip(), zone.strip()
+    # print(f"DEBUG host: zone_len={len(zone)} controls={has_control_chars(zone)}")
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -207,12 +235,22 @@ def is_ip(value: str) -> bool:
 
 
 def is_valid_host(value: str) -> bool:
-    """True if value is IPv4, IPv6 (optional brackets), or an FQDN."""
+    """True if value is IPv4, IPv6 (optional brackets), or an FQDN.
+
+    A link-local %zone must be a plain interface name (is_valid_zone). Python's
+    parser accepts any zone text, so a pasted NTP hostname or Controller
+    address with an escape sequence or bidi mark in the zone used to pass here
+    and was then printed and sent as typed.
+    """
     text = (value or "").strip()
+    # print(f"DEBUG host: len={len(text)} controls={has_control_chars(text)} scoped={'%' in text}")
     if not text:
         return False
     if text.startswith("[") and text.endswith("]"):
         text = text[1:-1]
+    _addr, sep, zone = text.partition("%")
+    if sep and not is_valid_zone(zone):
+        return False
     try:
         ipaddress.ip_address(text)
         return True

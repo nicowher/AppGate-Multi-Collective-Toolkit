@@ -63,7 +63,8 @@ class SkippedIncludeTests(unittest.TestCase):
     def test_bad_answer_asks_again(self) -> None:
         picked, _, err = _offer(_sick(3), ["S9", "+", "S2", "y"])
         self.assertEqual(picked, ["w2"])
-        self.assertIn("Not a skipped box: +9", err)
+        self.assertIn("Not a skipped box: S9.", err)
+        self.assertNotIn("+9", err)
 
     def test_bad_preset_asks_again(self) -> None:
         picked, _, _ = _offer(_sick(3), ["S1", "y"], preset="S7")
@@ -218,6 +219,68 @@ class ReadOnlySkipTests(unittest.TestCase):
     def test_walk_uses_read_only_list(self) -> None:
         with open(os.path.join(ROOT, "app", "tools", "snmp_walk.py"), encoding="utf-8") as fh:
             self.assertIn("skip_status=APPLIANCE_SKIP_STATUS_READONLY", fh.read())
+
+
+class SharedNamesTests(unittest.TestCase):
+    """Both prompts take the same names; an appliance called s100 is not a skipped-box pick; typed text is echoed."""
+
+    def test_include_prompt_takes_hostname_and_n_hostname(self) -> None:
+        boxes = [Target(appliance_id="id-a", hostname="IM2-I-APGTC-01V", ssh_fqdn="a.example.com", collective=1,
+                        health="warning"),
+                 Target(appliance_id="id-b", hostname="NB3-C-APGTC-01b", ssh_fqdn="b.example.com", collective=2,
+                        health="warning")]
+        self.assertEqual(_offer(boxes, ["+im2-i-apgtc-01v", "y"])[0], ["id-a"])
+        self.assertEqual(_offer(boxes, ["+2.NB3-C-APGTC-01b", "y"])[0], ["id-b"])
+
+    def test_hostname_like_s_token_is_an_appliance(self) -> None:
+        from core import inventory
+
+        rows = [Target(appliance_id="a1", hostname="s100", collective=1), Target(appliance_id="a2", hostname="a2")]
+        got = {}
+        with mock.patch("builtins.input", lambda *_: "+s100"), mock.patch("sys.stdout", io.StringIO()):
+            picked = inventory.prompt_exclusions(rows, skipped_count=3, skipped_pick=got)
+        self.assertEqual([t.appliance_id for t in picked], ["a1"])
+        self.assertNotIn("raw", got)
+
+    def test_typed_text_in_error(self) -> None:
+        _picked, _out, err = _offer(_sick(3), ["-S40", ""])
+        self.assertIn("Not a skipped box: -S40.", err)
+
+
+class ZoneTests(unittest.TestCase):
+    """A link-local zone must be a plain interface name at every host check."""
+
+    BAD = ["fe80::1%eth0\nx", "fe80::1%\x1b[2J", "fe80::1%\u202eabc", "fe80::1%" + "a" * 16, "fe80::1%a b",
+           "[fe80::1%a;b]"]
+
+    def test_host_check(self) -> None:
+        from core import checks
+
+        for good in ("fe80::1%eth0", "[fe80::1%12]", "fe80::1%ens192.10", "192.0.2.1", "ntp.example.com"):
+            self.assertTrue(checks.is_valid_host(good), good)
+        for bad in self.BAD:
+            self.assertFalse(checks.is_valid_host(bad), repr(bad))
+
+    def test_allowed_sources_row(self) -> None:
+        from core import checks
+
+        self.assertEqual(checks.normalize_allow_source({"address": "fe80::1%eth0", "netmask": 64})["address"],
+                         "fe80::1%eth0")
+        for bad in self.BAD:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                checks.normalize_allow_source({"address": bad, "netmask": 64})
+
+    def test_ntp_prompt_asks_again(self) -> None:
+        from core import prompts
+
+        answers = iter(["fe80::1%\x1b[2J", "ntp.example.com", "", "", ""])
+        err = io.StringIO()
+        with mock.patch.object(prompts, "resolve_ntp_servers", lambda *a: []), \
+                mock.patch("builtins.input", lambda *_: next(answers)), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
+            servers = prompts.ensure_ntp_servers({"index": 1}, {})
+        self.assertEqual([r["hostname"] for r in servers], ["ntp.example.com"])
+        self.assertIn("Enter an IP address or an FQDN", err.getvalue())
 
 
 if __name__ == "__main__":

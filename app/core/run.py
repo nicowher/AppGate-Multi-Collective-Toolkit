@@ -14,7 +14,16 @@ from config import API_LOGIN_CONCURRENCY, APPGATE_ADMIN_PORT, SSH_LOG_PREVIEW
 from core.color import fail as color_fail
 from core.color import ok as color_ok
 from core.inventory import STATUS_FAILED, STATUS_PENDING, STATUS_PREVIEW, Target, mark_label_collisions, prompt_exclusions
-from core.utils import HaltError, OperatorStop, debug_log, halt, print_error, prompt_choice, prompt_yes
+from core.utils import (
+    HaltError,
+    OperatorStop,
+    clean_for_terminal,
+    debug_log,
+    halt,
+    print_error,
+    prompt_choice,
+    prompt_yes,
+)
 from core.ui import step_banner
 
 ClientMap = Dict[int, AppGateClient]
@@ -416,42 +425,45 @@ _S_TOKEN = re.compile(r"s(\d+)(?:\s*-\s*s?(\d+))?", re.IGNORECASE)
 
 
 def _skipped_row_keys(skipped: List[Target]) -> List[set]:
-    """Every name an operator might type for skipped box n: n, Sn, its label, FQDN, IP or id.
+    """Names the include prompt accepts for skipped box n: n and Sn, plus every name the appliance table accepts.
 
-    The include prompt then takes the same names as the appliance table, so
-    select_rows can parse it with the same + / - and range rules.
+    The names come from inventory.appliance_name_keys, the same helper the
+    appliance prompt uses, so a box answers to the same hostname, N.hostname,
+    label, FQDN, IP or id at both prompts.
     """
-    keys = []
-    for n, t in enumerate(skipped, 1):
-        row = {str(n), f"s{n}", t.label().lower(), (t.ssh_fqdn or "").lower(), (t.ssh_ip or "").lower(),
-               (t.appliance_id or "").lower()}
-        row.discard("")
-        keys.append(row)
-    return keys
+    from core.inventory import appliance_name_keys
+
+    return [{str(n), f"s{n}"} | names for n, names in enumerate(appliance_name_keys(skipped), 1)]
+
+
+def _skipped_answer_parts(raw: str) -> List[Tuple[str, str]]:
+    """Each comma part of an include answer as (what was typed, rewritten for select_rows).
+
+    S1-S32 becomes 1-32 so expand_exclude_tokens can expand it, and no sign on
+    the first part means + (the old answer S1,S3 still means include). The
+    typed text is kept so an error names what the operator entered, not "+9"
+    for S9.
+    """
+    pairs: List[Tuple[str, str]] = []
+    for part in raw.split(","):
+        typed = part.strip()
+        if not typed:
+            continue
+        sign, body = "", typed
+        if body[0] in "+-":
+            sign, body = body[0], body[1:].strip()
+        m = _S_TOKEN.fullmatch(body)
+        if m:
+            body = m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")
+        pairs.append((typed, sign + body))
+    if pairs and pairs[0][1][:1] not in ("+", "-"):
+        pairs[0] = (pairs[0][0], "+" + pairs[0][1])
+    return pairs
 
 
 def _skipped_answer(raw: str) -> str:
-    """Rewrite an include answer for select_rows: S ranges become row ranges, and no leading sign means +.
-
-    S1-S32 is turned into 1-32 so expand_exclude_tokens can expand it. Without a
-    sign the old answer (S1,S3) still means "include these", so a + is added
-    in front instead of refusing it as the appliance prompt does.
-    """
-    parts = []
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        sign = ""
-        if part[0] in "+-":
-            sign, part = part[0], part[1:].strip()
-        m = _S_TOKEN.fullmatch(part)
-        if m:
-            part = m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")
-        parts.append(sign + part)
-    if parts and parts[0][:1] not in ("+", "-"):
-        parts[0] = "+" + parts[0]
-    return ",".join(parts)
+    """The include answer rewritten for select_rows (see _skipped_answer_parts)."""
+    return ",".join(rewritten for _typed, rewritten in _skipped_answer_parts(raw))
 
 
 def _offer_skipped(skipped: List[Target], *, listed: bool = False, preset: str = "") -> List[Target]:
@@ -485,7 +497,8 @@ def _offer_skipped(skipped: List[Target], *, listed: bool = False, preset: str =
         if raw.lower() in ("q", "quit"):
             print("      Cancelled.")
             raise SystemExit(0)
-        answer = _skipped_answer(raw)
+        pairs = _skipped_answer_parts(raw)
+        answer = ",".join(rewritten for _typed, rewritten in pairs)
         # print(f"DEBUG select: skipped answer {raw!r} -> {answer!r}")
         try:
             kept, unmatched, _only = select_rows(answer, keys)
@@ -494,7 +507,10 @@ def _offer_skipped(skipped: List[Target], *, listed: bool = False, preset: str =
             raw = ""
             continue
         if unmatched:
-            print(f"      Not a skipped box: {', '.join(unmatched)}. Nothing was included; enter the list again.",
+            # select_rows reports "<sign><part>" from the rewritten answer; show the typed text instead.
+            typed_by_body = {rewritten.lstrip("+-").strip().lower(): typed for typed, rewritten in pairs}
+            shown = [clean_for_terminal(typed_by_body.get(u[1:].strip().lower(), u)) for u in unmatched]
+            print(f"      Not a skipped box: {', '.join(shown)}. Nothing was included; enter the list again.",
                   file=sys.stderr)
             raw = ""
             continue
