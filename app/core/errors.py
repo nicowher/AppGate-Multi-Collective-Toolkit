@@ -42,6 +42,8 @@ CODES: Dict[str, Tuple[str, str]] = {
     "E27": ("Could not read the box's current settings for the preview", "The change is not offered for that box. Run the menu again; for SNMP, Add does not need the current file."),
     "E28": ("SSH host-key store open to other users", "Restrict certs/ and certs/known_hosts (or the SSH_KNOWN_HOSTS file and its folder) to your account, then run again."),
     "E29": ("Toolkit update refused", "Nothing was changed. Check the named file or step (signature, checksum, zip, Python version), then try menu U again."),
+    "E30": ("STIG hardening stopped on a box", "Read the reason: assign and enable the STIG customization, harden with menu 3, or set the cz password (menu 4), then run menu 7 again."),
+    "E31": ("Reboot did not complete", "The box did not go down or come back in time. Check it in the Admin UI; the remaining reboots were not started."),
 }
 
 

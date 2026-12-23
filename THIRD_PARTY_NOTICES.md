@@ -4,6 +4,8 @@
 
 Parts of `app/api/sdpctl_trust.py` are ported from sdpctl (https://github.com/appgate/sdpctl): `httpTransport` in `pkg/factory/http.go`, and `ReadPemFile` and `CertificateDetails` in `pkg/configuration/configuration.go`.
 
+Menu 7's reboot order and waits follow sdpctl's `appliance upgrade complete`: `app/core/stig_plan.py` ports the batch plan (`NewUpgradePlan`, `calculateBatches`, `createBatches` in `pkg/appliance/upgrade.go`), and `app/api/inventory.py` (`set_maintenance`, `wait_change`, `appliance_state`) and `app/tools/stig.py` follow its maintenance-mode, change and ready-state handling (`pkg/appliance/api.go`, `pkg/appliance/change/change.go`, `pkg/appliance/status.go`, `pkg/appliance/functions.go`).
+
 ```
 MIT License
 

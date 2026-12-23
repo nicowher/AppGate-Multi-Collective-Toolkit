@@ -5,7 +5,8 @@ api/allow_sources.py), so the client class keeps login, rights, paging and the
 PUT safety rules, and the list-to-Target rules live here.
 """
 import sys
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -63,6 +64,77 @@ def _merge_self_ips(nic_ips: List[str], status: Dict[str, Any]) -> List[str]:
 
 class InventoryMixin:
     """Appliance list and health. Mixed into AppGateClient so it reuses that client's token, paging and CA pin."""
+
+    def appliance_state(self, appliance_id: str) -> Tuple[str, str]:
+        """(state, health) of one appliance from GET /appliances/status, ("", "") when it is not listed.
+
+        Menu 7 waits on these after a reboot, as sdpctl does: ready means state
+        controller_ready or appliance_ready, and a Controller must not be busy.
+        """
+        item = self.get_appliance_status().get(str(appliance_id)) or {}
+        state = item.get("state") if isinstance(item.get("state"), str) else ""
+        health = item.get("status") if isinstance(item.get("status"), str) else ""
+        return state.strip().lower(), health.strip().lower()
+
+    def set_maintenance(self, appliance_id: str, enabled: bool) -> str:
+        """Turn a Controller's maintenance mode on or off (POST /appliances/{id}/maintenance). Returns the change id.
+
+        sdpctl puts each Controller in maintenance mode before rebooting it and
+        takes it out after. The Controller answers with a change id; wait_change
+        waits for that change to finish.
+        """
+        response = _http().post(
+            f"{self.base_url}/appliances/{appliance_id}/maintenance",
+            headers=self.headers,
+            json={"enabled": bool(enabled)},
+            verify=self._verify(),
+            timeout=API_TIMEOUT,
+            allow_redirects=False,
+        )
+        if response.status_code not in (200, 202):
+            body = _strip_controls(redact_preview(response.text or "", DEBUG_BODY_PREVIEW))
+            raise RuntimeError(f"maintenance mode {'on' if enabled else 'off'} refused (HTTP {response.status_code}): {body}")
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        # print(f"DEBUG maintenance: {appliance_id} enabled={enabled} change={payload.get('id')!r}")
+        return str(payload.get("id") or "") if isinstance(payload, dict) else ""
+
+    def wait_change(self, appliance_id: str, change_id: str, timeout: int, poll: int = 3) -> None:
+        """Wait for an appliance change to finish (GET /appliances/{id}/change/{changeId}), as sdpctl RetryUntilCompleted.
+
+        Done when status is completed and result success. A result of failure
+        stops at once; running past timeout seconds raises.
+        """
+        if not change_id:
+            return
+        deadline = time.monotonic() + max(1, int(timeout))
+        while True:
+            response = _http().get(
+                f"{self.base_url}/appliances/{appliance_id}/change/{change_id}",
+                headers=self.headers,
+                verify=self._verify(),
+                timeout=API_TIMEOUT,
+                allow_redirects=False,
+            )
+            payload: Any = {}
+            if response.status_code == 200:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = {}
+            payload = payload if isinstance(payload, dict) else {}
+            status = str(payload.get("status") or "").lower()
+            result = str(payload.get("result") or "").lower()
+            if result == "failure":
+                details = _strip_controls(str(payload.get("details") or ""))[:200]
+                raise RuntimeError(f"appliance change failed: {details or 'no details'}")
+            if status == "completed" and result == "success":
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"appliance change not completed after {timeout} s (status {status or 'unknown'})")
+            time.sleep(max(1, int(poll)))
 
     def get_appliances(self) -> list:
         """Every appliance this token can view. Paginate if JSON range says so."""
@@ -309,5 +381,8 @@ class InventoryMixin:
             self_ips=_merge_self_ips(ssh_ips, status_by_id.get(aid, {})),
             skip_reason=skip_reason,
             updated=str(appliance.get("updated") or "") if isinstance(appliance.get("updated"), str) else "",
+            # Text only: a site object or list from an odd Controller reply is ignored, not shown.
+            site_id=appliance.get("site") if isinstance(appliance.get("site"), str) else "",
+            site_name=_strip_display(appliance.get("siteName")) if isinstance(appliance.get("siteName"), str) else "",
         )
 

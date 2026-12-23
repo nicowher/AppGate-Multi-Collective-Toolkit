@@ -222,6 +222,9 @@ MENU_CHOICE_ALIASES = {
     "allowed": "6",
     "allowed-sources": "6",
     "allow-sources": "6",
+    "7": "7",
+    "stig": "7",
+    "stig-harden": "7",
     # C = credentials (menu C, credentials.json), S = settings (menu S, config.py).
     "c": "c",
     "credential": "c",
@@ -398,6 +401,34 @@ ACAS_SUDOERS_FILE = "/etc/sudoers"
 ACAS_SUDOERS_MARK_BEGIN = "# BEGIN ACAS-SCAN"
 ACAS_SUDOERS_MARK_END = "# END ACAS-SCAN"
 ACAS_MODES = ("unharden", "deharden", "harden", "reharden")
+
+# ============================================================================
+# STIG hardening (menu 7)
+# ============================================================================
+# Seconds the hardening script may take on one box (it sets up to 11 cz-config values).
+STIG_SSH_TIMEOUT = 180
+# Files and folders the STIG customization provides. Checked before anything
+# changes: the script stops without them (the customization is assigned in the
+# Admin UI, which this menu does not do).
+STIG_CUSTOMIZATION_DIR = "/opt/customization"
+STIG_BANNER_FILE = "/usr/share/stigdata/dod_banner.txt"
+# Kernel options added to kernel/cmdlineOptions, each only when missing.
+STIG_KERNEL_OPTIONS = ("audit=1", "module_blacklist=usb_storage")
+# The reboot command, as the SOP's hardening script runs it (as root).
+STIG_REBOOT_COMMAND = "/sbin/reboot"
+# Reboot batches (sdpctl's --max-unavailable): at most this many gateways, and
+# this many LogForwarders, per site are rebooted at the same time. Controllers
+# always go one at a time, the primary first.
+STIG_MAX_UNAVAILABLE = 1
+# After a reboot: seconds to see the box go down, then to see it ready again
+# (Controller state controller_ready / appliance_ready, not busy, SSH answering).
+STIG_DOWN_WAIT = 180
+STIG_READY_WAIT = 600
+# Seconds between status reads while waiting (sdpctl: 10 s growing to 20 s).
+STIG_POLL_MIN = 10
+STIG_POLL_MAX = 20
+# Seconds to wait for a Controller's maintenance-mode change to complete.
+STIG_MAINTENANCE_WAIT = 120
 API_TIMEOUT = 12
 # Controllers logged in to at the same time in step 1. One that does not answer
 # then holds up only itself, not every other collective.

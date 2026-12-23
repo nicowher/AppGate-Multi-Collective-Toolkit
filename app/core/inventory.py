@@ -129,6 +129,10 @@ class Target:
     # The Controller's last-change time for this appliance (ISO 8601, "" when not
     # given): a box set aside for "warning" right after a change is usually syncing.
     updated: str = ""
+    # The appliance's site (id and name, "" when not given). Menu 7 reboots at
+    # most STIG_MAX_UNAVAILABLE gateways per site at once, so a site keeps serving.
+    site_id: str = ""
+    site_name: str = ""
 
     def label(self) -> str:
         """Human handle: 1.ctrl-a (collective index + hostname).

@@ -1,7 +1,7 @@
 """AppGate Multi-Collective Toolkit — CLI menu.
 
 OS launchers only run this file so menu/args stay in one place (not duplicated
-in .bat/.sh). ``cli()`` shows the menu or dispatches 1-6/c/s/d/u/q (c credentials, s settings).
+in .bat/.sh). ``cli()`` shows the menu or dispatches 1-7/c/s/d/u/q (c credentials, s settings).
 
 Why a menu here, not in each launcher: Windows .bat, Linux .sh, and macOS
 .command stay thin wrappers. HaltError from a tool returns to this menu
@@ -192,11 +192,11 @@ def _wait_for_background() -> None:
 
 def _menu_select_hint() -> str:
     """A release zip has no D menu (its packages are bundled), so the hint must not offer it."""
-    return "1, 2, 3, 4, 5, 6, C, S, U, or Q" if IS_RELEASE else "1, 2, 3, 4, 5, 6, C, S, D, U, or Q"
+    return "1-7, C, S, U, or Q" if IS_RELEASE else "1-7, C, S, D, U, or Q"
 
 
 def _normalize_menu_choice(raw: str) -> str:
-    """Map user/argv token to 1|2|3|4|5|6|c|s|d|u|q (empty if unknown). c = credentials, s = settings."""
+    """Map user/argv token to 1|2|3|4|5|6|7|c|s|d|u|q (empty if unknown). c = credentials, s = settings."""
     choice = MENU_CHOICE_ALIASES.get((raw or "").strip().lower(), "")
     if IS_RELEASE and choice == "d":
         return ""
@@ -252,7 +252,7 @@ def _status_line() -> str:
 
 
 def _prompt_menu_choice() -> str:
-    """Interactive main menu: 1-6, C, S, D/U (not in a release zip) and Q. Launchers only start this file."""
+    """Interactive main menu: 1-7, C, S, D/U (not in a release zip) and Q. Launchers only start this file."""
     from core.batch import drain_background_output
     from core.color import dim, fail, heading, step
 
@@ -274,6 +274,7 @@ def _prompt_menu_choice() -> str:
     print(f"  {step('4)')} Update SSH password   {dim('(appliance login)')}")
     print(f"  {step('5)')} NTP servers           {dim('(Controller API)')}")
     print(f"  {step('6)')} Allowed sources       {dim('(who can reach this box)')}")
+    print(f"  {step('7)')} STIG hardening        {dim('(cz-config settings, then reboots)')}")
     print(f"  {step('C)')} Credentials           {dim('(set up credentials.json)')}")
     print(f"  {step('S)')} Settings              {dim('(DEBUG, LAB_MODE, timeouts)')}")
     if IS_RELEASE:
@@ -324,6 +325,10 @@ def _dispatch_tool(choice: str) -> int:
     if choice == "6":
         from tools.allowed_sources import main as allow_main
         allow_main()
+        return 0
+    if choice == "7":
+        from tools.stig import main as stig_main
+        stig_main()
         return 0
     if choice == "c":
         # Credentials: 0 after a save, -1 when nothing was saved. Either way the
@@ -440,7 +445,7 @@ def _debug_run_header() -> None:
 
 
 def _run_selected_tool(choice: str, rest: List[str]) -> int:
-    """Run one menu choice (1-6, C, S, D, U) under the Ctrl+C confirm handler, and return its exit code.
+    """Run one menu choice (1-7, C, S, D, U) under the Ctrl+C confirm handler, and return its exit code.
 
     rest becomes sys.argv[1:] for that tool. SystemExit from tools is converted
     to a return code so the interactive menu can continue.
@@ -463,7 +468,7 @@ def _run_selected_tool(choice: str, rest: List[str]) -> int:
         if DEBUG:
             print(f"      DEBUG cli: choice={choice} rest={rest!r}", file=sys.stderr)
             _debug_run_header()
-        if choice in ("1", "3", "4", "5"):
+        if choice in ("1", "3", "4", "5", "7"):
             # One SSH login per box for the whole run (see ssh_session_pool).
             from ssh.client import ssh_session_pool
 
@@ -523,7 +528,7 @@ def cli(argv: Optional[List[str]] = None) -> None:
     """Entry for OS launchers.
 
     No args  → interactive menu (return to menu after each tool).
-    First arg 1-6|c|s|d|u|walk|acas|ntp|setup|settings|deps → run that tool once; remaining args go to Python.
+    First arg 1-7|c|s|d|u|walk|acas|ntp|stig|setup|settings|deps → run that tool once; remaining args go to Python.
 
     Closed input (Ctrl+D, Ctrl+Z then Enter on Windows, or an empty pipe) ends the
     toolkit with a message. No later prompt can be answered, so it is a cancel, and
