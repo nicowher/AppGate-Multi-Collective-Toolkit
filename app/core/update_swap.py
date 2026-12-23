@@ -46,8 +46,7 @@ from typing import Dict, FrozenSet, List, Optional, Tuple
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_ROOT = os.path.dirname(APP_DIR)
-# The next start runs code from this folder. Menu U creates it with the process
-# umask and does not restrict it to this account, unlike reports and credentials.
+# The next start runs code from this folder. Menu U creates it for this account only.
 UPDATE_DIR = os.path.join(REPO_ROOT, ".update")
 STAGED_DIR = os.path.join(UPDATE_DIR, "staged")
 PREVIOUS_DIR = os.path.join(UPDATE_DIR, "previous")

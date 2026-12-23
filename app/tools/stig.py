@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, List
 
 from config import (
+    API_TIMEOUT,
     DEBUG,
     SSH_CONCURRENCY,
     SSH_PORT,
@@ -67,7 +68,7 @@ from core.run import (
 )
 from core.stig_plan import plan_reboots
 from core.ui import boxes, step_banner
-from core.utils import clean_for_terminal, load_credentials, print_error, prompt_yes, run_tool
+from core.utils import clean_for_terminal, load_credentials, print_error, prompt_yes, resolve_with_timeout, run_tool
 from ssh.client import run_ssh_batch, ssh_password_for
 from ssh.prime import iter_primed_targets
 from ssh.stig import StigHarden, describe, parse_result
@@ -156,28 +157,54 @@ def _ssh_answers(target: Target) -> bool:
 
 
 class _Waiter:
-    """Status reads for one collective's reboots, logging in again if the Controller's session ended.
+    """Status reads for one collective's reboots: one GET /appliances/status shared by the whole batch.
 
-    The primary Controller is the API endpoint: while it reboots every read
-    fails, which is "not back yet", and its session may not survive the reboot.
+    Every box in a batch used to read the whole status list on every poll; now
+    the first read is kept for _STATUS_REUSE_SEC and the others take it. The
+    primary Controller is the API endpoint: while it reboots every read
+    fails, which is "not back yet", and its session may not survive the
+    reboot, so a 401/403 logs in again.
     """
 
     def __init__(self, client, relogin: Callable[[], None]) -> None:
         self.client = client
         self.relogin = relogin
+        self._lock = threading.Lock()
+        self._at = 0.0
+        self._rows: Dict[str, dict] = {}
+        self._ok = False
+
+    def _rows_now(self):
+        """The status rows by appliance id, read at most once per _STATUS_REUSE_SEC; None when unreachable."""
+        with self._lock:
+            if time.monotonic() - self._at < _STATUS_REUSE_SEC:
+                return self._rows if self._ok else None
+            self._at = time.monotonic()
+            try:
+                self._rows = self.client.get_appliance_status()
+                self._ok = True
+            except Exception as exc:  # noqa: BLE001 - a Controller that is rebooting answers with anything
+                self._ok = False
+                if "401" in str(exc) or "403" in str(exc):
+                    try:
+                        self.relogin()
+                    except Exception:  # noqa: BLE001 - try again at the next poll
+                        pass
+                # print(f"DEBUG stig wait: status read failed {type(exc).__name__}")
+            return self._rows if self._ok else None
 
     def state(self, target: Target):
         """(state, health), or ("", "") when the Controller cannot be asked right now."""
-        try:
-            return self.client.appliance_state(target.appliance_id)
-        except Exception as exc:  # noqa: BLE001 - a Controller that is rebooting answers with anything
-            if "401" in str(exc) or "403" in str(exc):
-                try:
-                    self.relogin()
-                except Exception:  # noqa: BLE001 - try again at the next poll
-                    pass
-            # print(f"DEBUG stig wait: state read failed {type(exc).__name__}")
+        from api.inventory import status_state
+
+        rows = self._rows_now()
+        if rows is None:
             return "", ""
+        return status_state(rows.get(str(target.appliance_id)) or {})
+
+
+# Seconds one status read serves every box of a batch (well under STIG_POLL_MIN).
+_STATUS_REUSE_SEC = 5
 
 
 def _wait(what: str, done: Callable[[], bool], limit: int) -> bool:
@@ -221,49 +248,136 @@ def _reboot_one(target: Target, session: StigHarden, waiter: _Waiter, controller
                            f"health {health or 'unknown'})")
 
 
+def _maintenance(client, target: Target, enabled: bool) -> None:
+    """Turn a Controller's maintenance mode on or off and wait for the change; no change id is a failure."""
+    change = client.set_maintenance(target.appliance_id, enabled)
+    client.wait_change(target.appliance_id, change, STIG_MAINTENANCE_WAIT)
+
+
+def _reboot_box(target: Target, client, waiter: _Waiter, primary_id: str, collectives: list,
+                errors: Dict[str, str], maint_left: Dict[str, str]) -> None:
+    """One box in a batch worker: maintenance on (other Controllers), reboot and wait, maintenance off in a finally.
+
+    Maintenance mode used to be turned off only when everything succeeded, so a
+    failed reboot or a failed "off" step left the Controller in maintenance and
+    the error only said "reboot did not complete". Now every Controller it was
+    turned on for is turned off again whatever happened, and a failure to do
+    so is reported on its own (maint_left).
+    """
+    controller = "controller" in [f.lower() for f in target.functions]
+    maintenance = controller and target.appliance_id != primary_id
+    turned_on = False
+    try:
+        if maintenance:
+            _maintenance(client, target, True)
+            turned_on = True
+        _reboot_one(target, _session(target, collectives), waiter, controller)
+        _REBOOTS[target.appliance_id] = "rebooted"
+        print_result(target, "rebooted and ready")
+    except Exception as exc:  # noqa: BLE001 - one box's failure stops the plan, reported by the caller
+        errors[target.appliance_id] = clean_for_terminal(str(exc))[:300]
+    finally:
+        if turned_on:
+            try:
+                _maintenance(client, target, False)
+            except Exception as exc:  # noqa: BLE001 - reported as its own problem below
+                # print(f"DEBUG stig: maintenance off failed {type(exc).__name__}")
+                maint_left[target.appliance_id] = clean_for_terminal(str(exc))[:300]
+
+
+def _report_maintenance_left(batch: List[Target], maint_left: Dict[str, str]) -> None:
+    """Name every Controller still in maintenance mode, and how to take it out."""
+    for target in batch:
+        if target.appliance_id in maint_left:
+            _REBOOTS[target.appliance_id] = (_REBOOTS.get(target.appliance_id, "") + "; maintenance mode still on").lstrip("; ")
+            print_error("E31", f"{target.label()}: maintenance mode is still on ({maint_left[target.appliance_id]})",
+                        "Turn it off in the Admin UI (the appliance's maintenance switch) or with sdpctl appliance "
+                        "maintenance disable, once the Controller is back.")
+
+
+def _join_batch(workers: List[threading.Thread], batch: List[Target]) -> str:
+    """Wait for a batch in short slices so Ctrl+C gets through. Returns "done", "stopped" or "abandoned".
+
+    Thread.join() with no timeout does not let Ctrl+C through on Windows, so a
+    batch (up to STIG_DOWN_WAIT + STIG_READY_WAIT) could not be stopped. A
+    confirmed stop lets the boxes already rebooting finish: their wait is what
+    allows maintenance mode to be turned off safely ("stopped"). A second
+    Ctrl+C stops waiting for them too ("abandoned"); the caller still records
+    and reports everything before the stop goes up, which a bare re-raise here
+    used to skip.
+    """
+    from core.utils import OperatorStop
+
+    stopped = False
+    while any(w.is_alive() for w in workers):
+        try:
+            for w in workers:
+                w.join(0.5)
+        except (OperatorStop, KeyboardInterrupt):
+            if stopped:
+                left = [t.label() for t, w in zip(batch, workers) if w.is_alive()]
+                print(f"\n      Stopped waiting. Still rebooting: {', '.join(left)}. A Controller among them may "
+                      "still be in maintenance mode: check it in the Admin UI.", file=sys.stderr)
+                return "abandoned"
+            stopped = True
+            names = ", ".join(t.label() for t, w in zip(batch, workers) if w.is_alive())
+            print(f"\n      Stopping after this batch: waiting for the boxes already rebooting ({names}) to come "
+                  "back, so maintenance mode can be turned off. Ctrl+C again stops waiting.", file=sys.stderr)
+    return "stopped" if stopped else "done"
+
+
 def _reboot_collective(targets: List[Target], client, primary_id: str, collectives: list,
                        relogin: Callable[[], None]) -> List[Target]:
-    """Reboot one collective's boxes batch by batch. Returns the boxes not rebooted when it had to stop."""
+    """Reboot one collective's boxes batch by batch. Returns the boxes not rebooted when it had to stop.
+
+    Raises OperatorStop after a confirmed Ctrl+C, once the batch in progress
+    has finished; the boxes of later batches are marked not rebooted first.
+    """
+    from core.utils import OperatorStop
+
     waiter = _Waiter(client, relogin)
     batches = plan_reboots(targets, primary_id, STIG_MAX_UNAVAILABLE)
     for n, batch in enumerate(batches, 1):
         names = ", ".join(t.label() for t in batch)
         print(f"\n      Batch {n} of {len(batches)}: {names}", flush=True)
         errors: Dict[str, str] = {}
-
-        def _one(target: Target) -> None:
-            controller = "controller" in [f.lower() for f in target.functions]
-            maintenance = controller and target.appliance_id != primary_id
-            try:
-                if maintenance:
-                    client.wait_change(target.appliance_id, client.set_maintenance(target.appliance_id, True),
-                                       STIG_MAINTENANCE_WAIT)
-                _reboot_one(target, _session(target, collectives), waiter, controller)
-                if maintenance:
-                    client.wait_change(target.appliance_id, client.set_maintenance(target.appliance_id, False),
-                                       STIG_MAINTENANCE_WAIT)
-                _REBOOTS[target.appliance_id] = "rebooted"
-                print_result(target, "rebooted and ready")
-            except Exception as exc:  # noqa: BLE001 - one box's failure stops the plan, reported below
-                errors[target.appliance_id] = clean_for_terminal(str(exc))[:300]
-
-        workers = [threading.Thread(target=_one, args=(t,), daemon=True) for t in batch]
+        maint_left: Dict[str, str] = {}
+        workers = [threading.Thread(target=_reboot_box, daemon=True,
+                                    args=(t, client, waiter, primary_id, collectives, errors, maint_left))
+                   for t in batch]
         for w in workers:
             w.start()
-        for w in workers:
-            w.join()
-        if errors:
-            for target in batch:
-                if target.appliance_id in errors:
-                    _REBOOTS[target.appliance_id] = "failed: " + errors[target.appliance_id]
-                    print_error("E31", f"{target.label()}: reboot did not complete: {errors[target.appliance_id]}",
-                                "Check the box in the Admin UI; the reboots stopped here so no other box goes down with it.")
-            return [t for later in batches[n:] for t in later]
+        ended = _join_batch(workers, batch)
+        if ended == "abandoned":
+            for t, w in zip(batch, workers):
+                if w.is_alive():
+                    _REBOOTS[t.appliance_id] = "still rebooting when the operator stopped waiting"
+        for target in batch:
+            if target.appliance_id in errors:
+                _REBOOTS[target.appliance_id] = "failed: " + errors[target.appliance_id]
+                print_error("E31", f"{target.label()}: reboot did not complete: {errors[target.appliance_id]}",
+                            "Check the box in the Admin UI; the reboots stopped here so no other box goes down with it.")
+        _report_maintenance_left(batch, maint_left)
+        later = [t for b in batches[n:] for t in b]
+        if ended != "done":
+            for t in later:
+                _REBOOTS[t.appliance_id] = "not rebooted (stopped by the operator)"
+            if later:
+                print("      Not rebooted (stopped): " + ", ".join(t.label() for t in later), file=sys.stderr)
+            raise OperatorStop
+        if errors or maint_left:
+            return later
     return []
 
 
-def _reboots(changed: List[Target], clients: dict, collectives: list) -> None:
-    """Step 4b: plan, confirm, then reboot the boxes that changed, one collective at a time."""
+def _reboots(changed: List[Target], clients: dict, collectives: list, inventory: List[Target]) -> None:
+    """Step 4b: plan, confirm, then reboot the boxes that changed, one collective at a time.
+
+    A collective whose primary Controller cannot be identified (by name or
+    address, in the whole inventory) gets no automatic Controller reboot: the
+    toolkit would otherwise put the Controller it talks to into maintenance
+    mode. Those Controllers are listed for a reboot by hand.
+    """
     if not changed:
         print("\n      No box changed, so none needs a reboot.")
         return
@@ -272,24 +386,48 @@ def _reboots(changed: List[Target], clients: dict, collectives: list) -> None:
         by_col.setdefault(t.collective, []).append(t)
     print("\n      Reboot plan (the changes take effect at the reboot):")
     plans = {}
+    manual: List[Target] = []
     for idx, targets in sorted(by_col.items()):
         client = clients[idx]
-        primary = _primary_id(targets, client)
+        primary = _primary_id([t for t in inventory if t.collective == idx] or targets, client)
+        if not primary:
+            ctrls = [t for t in targets if "controller" in [f.lower() for f in t.functions]]
+            if ctrls:
+                manual += ctrls
+                targets = [t for t in targets if t not in ctrls]
+                print(f"        [{idx}] the Controller this toolkit is logged in to was not found in the inventory, "
+                      "so no Controller is rebooted automatically; reboot these by hand: "
+                      + ", ".join(t.label() for t in ctrls))
         plans[idx] = (targets, primary)
         for n, batch in enumerate(plan_reboots(targets, primary, STIG_MAX_UNAVAILABLE), 1):
             print(f"        [{idx}] batch {n}: {', '.join(t.label() for t in batch)}")
-    if not prompt_yes(f"\n      Reboot {boxes(len(changed))} now, batch by batch? [y/N]: "):
+    for t in manual:
+        _REBOOTS[t.appliance_id] = "not rebooted (primary Controller not identified; reboot by hand)"
+    auto = [t for targets, _p in plans.values() for t in targets]
+    if not auto:
+        return
+    if not prompt_yes(f"\n      Reboot {boxes(len(auto))} now, batch by batch? [y/N]: "):
         print("      Not rebooted. Reboot them later; the settings take effect at the next reboot.")
-        for t in changed:
+        for t in auto:
             _REBOOTS[t.appliance_id] = "not rebooted (declined)"
         return
     for idx, (targets, primary) in sorted(plans.items()):
+        if not targets:
+            continue
         col = next(c for c in collectives if int(c["index"]) == idx)
 
         def _relogin(client=clients[idx], col=col) -> None:
             client.login(col["api_username"], col["api_password"])
 
-        left = _reboot_collective(targets, clients[idx], primary, collectives, _relogin)
+        try:
+            left = _reboot_collective(targets, clients[idx], primary, collectives, _relogin)
+        except KeyboardInterrupt:
+            # A stop (OperatorStop is a KeyboardInterrupt): collectives not reached get an entry too.
+            for later_idx, (later_targets, _p) in sorted(plans.items()):
+                if later_idx > idx:
+                    for t in later_targets:
+                        _REBOOTS[t.appliance_id] = "not rebooted (stopped by the operator)"
+            raise
         if left:
             for t in left:
                 _REBOOTS[t.appliance_id] = "not rebooted (stopped after a failed reboot)"
@@ -297,14 +435,42 @@ def _reboots(changed: List[Target], clients: dict, collectives: list) -> None:
             return
 
 
+def _resolve(host: str) -> set:
+    """Every address a host name resolves to (an IP gives itself); empty when it does not resolve in API_TIMEOUT.
+
+    Uses core.utils.resolve_with_timeout, the time-limited lookup SSH and SNMP
+    share: a bare getaddrinfo has no limit, and this runs after the settings
+    were changed, so a stuck resolver held the operator before the reboot
+    confirm. Past the limit the primary Controller is not found, and
+    Controllers go to the manual list.
+    """
+    if not host:
+        return set()
+    infos = resolve_with_timeout(host, None, API_TIMEOUT)
+    # print(f"DEBUG stig: resolve {host!r} ok={infos is not None}")
+    return {info[4][0].split("%")[0].lower() for info in (infos or [])}
+
+
 def _primary_id(targets: List[Target], client) -> str:
-    """The Controller the toolkit is logged in to (sdpctl FindPrimaryController): its FQDN or IP matches the API host."""
+    """The Controller the toolkit is logged in to (sdpctl FindPrimaryController). "" when none matches.
+
+    Matched by name first (the collective FQDN or IP against a Controller's
+    appliance name, admin FQDN or admin IP), then by address: a collective
+    FQDN that is a DNS alias or another domain than the appliance's own name
+    matched nothing, and the toolkit then put its own Controller into
+    maintenance mode.
+    """
     api_hosts = {h.lower() for h in (getattr(client, "fqdn", ""), getattr(client, "agip", "")) if h}
-    for t in targets:
-        if "controller" not in [f.lower() for f in t.functions]:
-            continue
+    ctrls = [t for t in targets if "controller" in [f.lower() for f in t.functions]]
+    for t in ctrls:
         names = {t.hostname.lower(), (t.ssh_fqdn or "").lower(), (t.ssh_ip or "").lower()}
         if names & api_hosts:
+            return t.appliance_id
+    api_addrs = set().union(*(_resolve(h) for h in api_hosts)) if api_hosts else set()
+    # print(f"DEBUG stig: primary by address, {len(api_addrs)} API address(es)")
+    for t in ctrls:
+        own = {a.split("%")[0].lower() for a in [t.ssh_ip] + list(t.ssh_ips) + list(t.self_ips) if a}
+        if own & api_addrs:
             return t.appliance_id
     return ""
 
@@ -325,6 +491,10 @@ def _emit_report(collectives: list, selected: List[Target], *, dry_run: bool, st
         "targets": [
             {
                 **report_target_fields(t, hide_addresses=False),
+                # Addresses in their own fields, as menu 3's report lists them.
+                "ssh_fqdn": t.ssh_fqdn,
+                "ssh_ip": t.ssh_ip,
+                "ssh_endpoints": t.ssh_endpoints(),
                 "site": t.site_name or t.site_id,
                 "functions": list(t.functions),
                 "settings": _RESULTS.get(t.appliance_id, {}),
@@ -347,13 +517,16 @@ def main() -> None:
     prepare_collectives(creds, collectives)
 
     clients = login_collectives(collectives, step="[1/4]")
-    selected = select_appliances(clients, step="[2/4]")
+    # The whole inventory, not only the selection: the primary Controller must
+    # be found even when it was not selected or did not change.
+    inventory: List[Target] = []
+    selected = select_appliances(clients, step="[2/4]", inventory_out=inventory)
     changed: List[Target] = []
 
     def _apply_and_reboot(confirmed: List[Target]) -> None:
         _apply(confirmed, collectives)
         changed.extend(t for t in confirmed if t.status == STATUS_OK and _RESULTS.get(t.appliance_id, {}).get("changed"))
-        _reboots(changed, clients, collectives)
+        _reboots(changed, clients, collectives, inventory)
 
     preview_then_apply(
         selected,

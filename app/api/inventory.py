@@ -18,7 +18,7 @@ from config import (
     DEBUG_BODY_PREVIEW,
     STATUS_RIGHT_MIN_PEER,
 )
-from core.checks import is_ip
+from core.checks import is_ip, is_valid_host
 from core.inventory import (
     Target,
     appliance_admin_ip,
@@ -62,6 +62,13 @@ def _merge_self_ips(nic_ips: List[str], status: Dict[str, Any]) -> List[str]:
     return out
 
 
+def status_state(item: Dict[str, Any]) -> Tuple[str, str]:
+    """(state, health) from one GET /appliances/status row, lower-case; "" for a missing or non-text field."""
+    state = item.get("state") if isinstance(item.get("state"), str) else ""
+    health = item.get("status") if isinstance(item.get("status"), str) else ""
+    return state.strip().lower(), health.strip().lower()
+
+
 class InventoryMixin:
     """Appliance list and health. Mixed into AppGateClient so it reuses that client's token, paging and CA pin."""
 
@@ -71,10 +78,7 @@ class InventoryMixin:
         Menu 7 waits on these after a reboot, as sdpctl does: ready means state
         controller_ready or appliance_ready, and a Controller must not be busy.
         """
-        item = self.get_appliance_status().get(str(appliance_id)) or {}
-        state = item.get("state") if isinstance(item.get("state"), str) else ""
-        health = item.get("status") if isinstance(item.get("status"), str) else ""
-        return state.strip().lower(), health.strip().lower()
+        return status_state(self.get_appliance_status().get(str(appliance_id)) or {})
 
     def set_maintenance(self, appliance_id: str, enabled: bool) -> str:
         """Turn a Controller's maintenance mode on or off (POST /appliances/{id}/maintenance). Returns the change id.
@@ -98,17 +102,24 @@ class InventoryMixin:
             payload = response.json()
         except ValueError:
             payload = {}
-        # print(f"DEBUG maintenance: {appliance_id} enabled={enabled} change={payload.get('id')!r}")
-        return str(payload.get("id") or "") if isinstance(payload, dict) else ""
+        change = str(payload.get("id") or "") if isinstance(payload, dict) else ""
+        # print(f"DEBUG maintenance: {appliance_id} enabled={enabled} change={change!r}")
+        if not change:
+            # Without the id there is no way to know when the change is done, and
+            # a reboot must not start while maintenance mode may not be in effect.
+            raise RuntimeError(f"maintenance mode {'on' if enabled else 'off'}: the Controller returned no change id")
+        return change
 
     def wait_change(self, appliance_id: str, change_id: str, timeout: int, poll: int = 3) -> None:
         """Wait for an appliance change to finish (GET /appliances/{id}/change/{changeId}), as sdpctl RetryUntilCompleted.
 
         Done when status is completed and result success. A result of failure
-        stops at once; running past timeout seconds raises.
+        stops at once; running past timeout seconds raises. An empty id is an
+        error, not "done": treating it as done let a reboot start while the
+        maintenance change could still be running.
         """
         if not change_id:
-            return
+            raise RuntimeError("no change id to wait for")
         deadline = time.monotonic() + max(1, int(timeout))
         while True:
             response = _http().get(
@@ -363,6 +374,12 @@ class InventoryMixin:
         ssh_ip = admin_ip or (ssh_host if is_ip(ssh_host) else (ssh_ips[0] if ssh_ips else ""))
         if ssh_host and not is_ip(ssh_host):
             ssh_fqdn = ssh_host
+        # An admin hostname that is not a valid FQDN (a control character, a
+        # bidi mark) is dropped and the admin IP is used: it was printed raw in
+        # the address column and on the host-key line, and SSH could not resolve it.
+        if ssh_fqdn and not is_valid_host(ssh_fqdn):
+            # print("DEBUG list_targets: dropped an admin hostname that is not a valid FQDN")
+            ssh_fqdn = ""
         # print(f"DEBUG list_targets: {name} admin={ssh_fqdn!r} admin_ip={admin_ip!r} ips={ssh_ips!r}")
         if not ssh_fqdn and not ssh_ip:
             print(f"      skip {name}: no FQDN or IP for SSH", file=sys.stderr)

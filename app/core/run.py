@@ -691,9 +691,16 @@ def print_result(target: Target, extra: str = "", *, ok: bool = True, word: str 
     else:
         label = "OK    " if ok else "Failed"
         status = color_ok(label) if ok else color_fail(label)
-    host = target.ssh_fqdn or target.ssh_ip
+    # The host column comes from the Controller (admin hostname or address), so
+    # it is cleaned like the detail below; list_targets already drops an admin
+    # hostname that is not a valid FQDN.
+    host = clean_for_terminal(target.ssh_fqdn or target.ssh_ip or "")
     if not ok and not word and target.code and not (extra or "").startswith(target.code):
         # The code first, so the line can be looked up in the error table.
         extra = f"{target.code} {extra}".rstrip()
+    # Cleaned once here for every menu: the detail can hold text from a box or
+    # a Controller (a script's output, an error body), and an escape sequence in
+    # it would otherwise reach the console.
+    extra = clean_for_terminal(extra or "")
     tail = f"  {extra}" if extra else ""
     print(f"      {status}  {target.label():<32} {host:<22}{tail}".rstrip())

@@ -8,9 +8,12 @@ collective without taking a whole site or the Controller cluster down:
   1. the primary Controller (the one the toolkit is logged in to) alone;
   2. every other Controller, one at a time;
   3. everything else in batches: gateways grouped by site, at most
-     max_unavailable of one site's gateways in a batch; LogForwarders grouped
-     by site the same way; telemetry aggregators one at a time; every other
-     box spread over the batches to even them out.
+     max_unavailable of one site's gateways in a batch; LogForwarders and
+     Connectors grouped by site the same way (so the two halves of an HA
+     Connector pair, which sit in one site, never reboot together; sdpctl
+     groups them by their shared virtual IP, which the inventory does not
+     keep); telemetry aggregators one at a time; every other box spread over
+     the batches to even them out.
 
 Each collective is planned on its own. The caller reboots one batch, waits
 until every box in it is back, then starts the next.
@@ -23,7 +26,7 @@ from core.inventory import Target
 def _role(t: Target) -> str:
     """The function that decides a box's place in the order (a Controller first, whatever else it runs)."""
     funcs = [f.lower() for f in (t.functions or [])]
-    for role in ("controller", "gateway", "logforwarder", "telemetryaggregator"):
+    for role in ("controller", "gateway", "logforwarder", "connector", "telemetryaggregator"):
         if role in funcs:
             return role
     return "other"
@@ -53,7 +56,7 @@ def plan_reboots(targets: Sequence[Target], primary_id: str = "", max_unavailabl
     batches += [[t] for t in primary]
     batches += [[t] for t in controllers if t not in primary]
 
-    by_site: Dict[str, Dict[str, List[Target]]] = {"gateway": {}, "logforwarder": {}}
+    by_site: Dict[str, Dict[str, List[Target]]] = {"gateway": {}, "logforwarder": {}, "connector": {}}
     telemetry: List[Target] = []
     other: List[Target] = []
     for t in ordered:
@@ -76,7 +79,7 @@ def plan_reboots(targets: Sequence[Target], primary_id: str = "", max_unavailabl
                     rest.append([])
                 rest[i].extend(piece)
 
-    for role in ("gateway", "logforwarder"):
+    for role in ("gateway", "logforwarder", "connector"):
         _spread([_chunks(group, size) for _site, group in sorted(by_site[role].items())])
     _spread([[[t] for t in telemetry]])
     if other and not rest:

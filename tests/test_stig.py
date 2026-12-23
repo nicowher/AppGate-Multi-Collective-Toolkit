@@ -225,7 +225,7 @@ class RebootLoopTests(unittest.TestCase):
         self.tool = tool
         tool._REBOOTS.clear()
         for name, value in (("STIG_POLL_MIN", 0), ("STIG_POLL_MAX", 0), ("STIG_DOWN_WAIT", 1), ("STIG_READY_WAIT", 1),
-                            ("STIG_MAINTENANCE_WAIT", 1)):
+                            ("STIG_MAINTENANCE_WAIT", 1), ("_STATUS_REUSE_SEC", 0)):
             p = mock.patch.object(tool, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -233,7 +233,7 @@ class RebootLoopTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def _client(self, never_back=()):
+    def _client(self, never_back=(), off_fails=()):
         calls = []
 
         class Client:
@@ -245,18 +245,21 @@ class RebootLoopTests(unittest.TestCase):
 
             def set_maintenance(self, aid, enabled):
                 calls.append(("maint", aid, enabled))
+                if not enabled and aid in off_fails:
+                    raise RuntimeError("HTTP 500")
                 return "chg"
 
             def wait_change(self, aid, cid, timeout):
                 calls.append(("wait", aid))
 
-            def appliance_state(self, aid):
-                if aid in self.down and aid not in never_back:
-                    self.down.discard(aid)
-                    return "appliance_ready", "healthy"
-                if aid in never_back:
-                    return "booting", "offline"
-                return "appliance_ready", "healthy"
+            def get_appliance_status(self):
+                rows = {}
+                for aid in ("ctrl-a", "ctrl-b", "ctrl-c", "gw1", "gw2"):
+                    if aid in never_back and aid in self.down:
+                        rows[aid] = {"state": "booting", "status": "offline"}
+                    else:
+                        rows[aid] = {"state": "appliance_ready", "status": "healthy"}
+                return rows
 
         client = Client()
 
@@ -309,6 +312,181 @@ class RebootLoopTests(unittest.TestCase):
         client, _Session, _calls = self._client()
         boxes = [_box("ctrl-b", ["controller"]), _box("ctrl-a", ["controller"]), _box("gw1", ["gateway"])]
         self.assertEqual(self.tool._primary_id(boxes, client), "ctrl-a")
+
+
+class SafetyTests(RebootLoopTests):
+    """Maintenance always turned off, a missing change id refused, Ctrl+C stops after the batch, primary by address."""
+
+    def _ssh_toggler(self):
+        seen = {}
+
+        def ssh_answers(target):
+            seen[target.appliance_id] = seen.get(target.appliance_id, 0) + 1
+            return seen[target.appliance_id] > 1
+        return ssh_answers
+
+    def test_maintenance_off_after_a_failed_reboot(self) -> None:
+        client, Session, calls = self._client(never_back=("ctrl-b",))
+        boxes = [_box("ctrl-a", ["controller"]), _box("ctrl-b", ["controller"])]
+        with mock.patch.object(self.tool, "_session", lambda t, c: Session()), \
+                mock.patch.object(self.tool, "_ssh_answers", self._ssh_toggler()), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            self.tool._reboot_collective(boxes, client, "ctrl-a", [], lambda: None)
+        self.assertIn(("maint", "ctrl-b", False), calls)
+
+    def test_failed_maintenance_off_is_named(self) -> None:
+        client, Session, calls = self._client(off_fails=("ctrl-b",))
+        boxes = [_box("ctrl-a", ["controller"]), _box("ctrl-b", ["controller"]), _box("gw1", ["gateway"])]
+        out = io.StringIO()
+        with mock.patch.object(self.tool, "_session", lambda t, c: Session()), \
+                mock.patch.object(self.tool, "_ssh_answers", self._ssh_toggler()), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
+            left = self.tool._reboot_collective(boxes, client, "ctrl-a", [], lambda: None)
+        self.assertIn("maintenance mode is still on", out.getvalue())
+        self.assertEqual([t.hostname for t in left], ["gw1"])
+        self.assertIn("maintenance mode still on", self.tool._REBOOTS["ctrl-b"])
+
+    def test_missing_change_id_refused(self) -> None:
+        from api.inventory import InventoryMixin
+
+        client = InventoryMixin()
+        client.base_url, client.headers = "https://ctrl.example.com:8443/admin", {}
+        client._verify = lambda: True
+        reply = mock.Mock(status_code=202, text="{}")
+        reply.json.return_value = {}
+        with mock.patch("api.inventory._http", lambda: mock.Mock(post=lambda *a, **k: reply)):
+            with self.assertRaisesRegex(RuntimeError, "no change id"):
+                client.set_maintenance("ctrl-b", True)
+        with self.assertRaisesRegex(RuntimeError, "no change id"):
+            client.wait_change("ctrl-b", "", 1)
+
+    def test_ctrl_c_stops_after_the_batch(self) -> None:
+        from core.utils import OperatorStop
+
+        client, Session, calls = self._client()
+        boxes = [_box("ctrl-a", ["controller"]), _box("gw1", ["gateway"]), _box("gw2", ["gateway"], "s1")]
+        real_join = self.tool._join_batch
+        first = {"done": False}
+
+        def join_once_stopped(workers, batch):
+            if not first["done"]:
+                first["done"] = True
+                for w in workers:
+                    w.join()
+                return "stopped"  # as if Ctrl+C was confirmed during this batch
+            return real_join(workers, batch)
+
+        with mock.patch.object(self.tool, "_session", lambda t, c: Session()), \
+                mock.patch.object(self.tool, "_ssh_answers", self._ssh_toggler()), \
+                mock.patch.object(self.tool, "_join_batch", join_once_stopped), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(OperatorStop):
+                self.tool._reboot_collective(boxes, client, "ctrl-a", [], lambda: None)
+        self.assertEqual([c[1] for c in calls if c[0] == "reboot"], ["ctrl-a"])
+        self.assertIn("stopped by the operator", self.tool._REBOOTS["gw1"])
+
+    def test_join_batch_turns_ctrl_c_into_a_stop(self) -> None:
+        from core.utils import OperatorStop
+        import threading
+
+        done = threading.Event()
+        worker = threading.Thread(target=done.wait, daemon=True)
+        worker.start()
+        raised = {"n": 0}
+        real_join = threading.Thread.join
+
+        def join(self_thread, timeout=None):
+            if raised["n"] == 0:
+                raised["n"] = 1
+                done.set()
+                raise OperatorStop
+            return real_join(self_thread, timeout)
+
+        with mock.patch.object(threading.Thread, "join", join), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(self.tool._join_batch([worker], [_box("gw1", ["gateway"])]), "stopped")
+
+    def test_primary_by_address_and_manual_controllers(self) -> None:
+        client, _Session, _calls = self._client()
+        client.fqdn = "alias.example.org"
+        ctrl = _box("ctrl-a", ["controller"])
+        ctrl.ssh_ips = ["192.0.2.10"]
+        with mock.patch.object(self.tool, "_resolve", lambda h: {"192.0.2.10"}):
+            self.assertEqual(self.tool._primary_id([ctrl], client), "ctrl-a")
+        with mock.patch.object(self.tool, "_resolve", lambda h: set()):
+            self.assertEqual(self.tool._primary_id([ctrl], client), "")
+            out = io.StringIO()
+            with mock.patch.object(self.tool, "prompt_yes", lambda *a, **k: False), mock.patch("sys.stdout", out):
+                self.tool._reboots([ctrl, _box("gw1", ["gateway"])], {1: client}, [], [ctrl])
+        self.assertIn("reboot these by hand", out.getvalue())
+        self.assertIn("reboot by hand", self.tool._REBOOTS["ctrl-a"])
+        self.assertEqual(self.tool._REBOOTS["gw1"], "not rebooted (declined)")
+
+
+class StopAndInputTests(RebootLoopTests):
+    """A second Ctrl+C still records every box; a slow DNS lookup is bounded; a bad admin hostname is dropped."""
+
+    def test_abandoned_batch_marks_everything(self) -> None:
+        from core.utils import OperatorStop
+
+        client, Session, calls = self._client()
+        col2 = _box("gw9", ["gateway"])
+        col2.collective = 2
+        boxes = [_box("ctrl-a", ["controller"]), _box("gw1", ["gateway"])]
+        with mock.patch.object(self.tool, "_session", lambda t, c: Session()), \
+                mock.patch.object(self.tool, "_ssh_answers", lambda t: True), \
+                mock.patch.object(self.tool, "_join_batch", lambda workers, batch: "abandoned"), \
+                mock.patch.object(self.tool, "prompt_yes", lambda *a, **k: True), \
+                mock.patch.object(self.tool, "_primary_id", lambda targets, client: "ctrl-a"), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(OperatorStop):
+                self.tool._reboots(boxes + [col2], {1: client, 2: client},
+                                   [{"index": 1, "api_username": "u", "api_password": "p"},
+                                    {"index": 2, "api_username": "u", "api_password": "p"}], boxes + [col2])
+        self.assertIn("stopped by the operator", self.tool._REBOOTS["gw1"])
+        self.assertIn("stopped by the operator", self.tool._REBOOTS["gw9"])
+
+    def test_resolve_is_bounded(self) -> None:
+        with mock.patch.object(self.tool, "resolve_with_timeout", lambda host, port, timeout: None):
+            self.assertEqual(self.tool._resolve("slow.example.com"), set())
+        with mock.patch.object(self.tool, "resolve_with_timeout",
+                               lambda host, port, timeout: [(2, 1, 6, "", ("192.0.2.5", 0))]):
+            self.assertEqual(self.tool._resolve("ctrl.example.com"), {"192.0.2.5"})
+
+    def test_bad_admin_hostname_dropped_and_host_cleaned(self) -> None:
+        from api import appgate
+        from core.run import print_result
+
+        client = appgate.AppGateClient("ctrl.example.com", api_version="24")
+        rows = [{"id": "x", "name": "box", "adminInterface": {"hostname": "evil\x1b[2J.example.com"},
+                 "networking": {"nics": [{"name": "eth0", "ipv4": {"static": [{"address": "192.0.2.7"}]}}]}}]
+        with mock.patch.object(client, "get_appliances", lambda: list(rows)), \
+                mock.patch.object(client, "get_appliance_status", lambda: {"x": {"status": "healthy"}}), \
+                mock.patch("sys.stderr", io.StringIO()):
+            targets = client.list_targets(collective=1, skipped_out=[])
+        self.assertEqual(targets[0].ssh_fqdn, "")
+        box = _box("gw1", ["gateway"])
+        box.ssh_fqdn = "bad\x1b[31m.example.com"
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            print_result(box, "ok")
+        self.assertNotIn("\x1b", out.getvalue())
+
+
+class PlanConnectorTests(unittest.TestCase):
+    def test_connector_pair_split(self) -> None:
+        pair = [_box("conn-a", ["connector"], "s9"), _box("conn-b", ["connector"], "s9")]
+        batches = plan_reboots(pair, max_unavailable=1)
+        self.assertEqual([len(b) for b in batches], [1, 1])
+
+
+class ResultLineTests(unittest.TestCase):
+    def test_print_result_cleans_the_detail(self) -> None:
+        from core.run import print_result
+
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            print_result(_box("gw1", ["gateway"]), "bad \x1b[2J text", ok=False)
+        self.assertNotIn("\x1b", out.getvalue())
 
 
 class MenuTests(unittest.TestCase):

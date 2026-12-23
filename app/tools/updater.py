@@ -355,8 +355,7 @@ def check_github(current: str) -> bool:
     if not prompt_yes(f"\n      Download and check {tag}? [y/N]: "):
         print("      Nothing downloaded.")
         return False
-    # The next start runs code from this folder. It is created with the process
-    # umask and is not restricted to this account, unlike reports and credentials.
+    # The next start runs code from this folder, so it is created for this account only.
     _private_update_dir()
     work = os.path.join(UPDATE_DIR, "download")
     shutil.rmtree(work, ignore_errors=True)
@@ -398,7 +397,7 @@ def from_zip_file(current: str) -> bool:
         sums = fh.read(64 * 1024 + 1)
     with open(sig_path, encoding="utf-8", errors="replace") as fh:
         sig = fh.read(16 * 1024)
-    # Same folder as a GitHub download: not restricted to this account.
+    # Same folder as a GitHub download: this account only.
     _private_update_dir()
     # Check and unpack a copy under .update: checking the file where it was put and
     # reopening it to unpack let anyone who can write that folder swap it in between.

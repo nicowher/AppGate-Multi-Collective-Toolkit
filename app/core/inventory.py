@@ -387,7 +387,12 @@ def _block_ips(block: Dict[str, Any]) -> List[str]:
 
 
 def appliance_ssh_host(appliance: Dict[str, Any]) -> str:
-    """Admin interface only. A port-22 probe of the other NICs is what fills SSHBRUTE."""
+    """Admin interface only. A port-22 probe of the other NICs is what fills SSHBRUTE.
+
+    A hostname is returned as the Controller sent it; list_targets drops one
+    that is not a valid FQDN, and the result line and the host-key prompt
+    clean what they print.
+    """
     admin = appliance.get("adminInterface") or {}
     if isinstance(admin, dict):
         host = (admin.get("hostname") or "").strip()
